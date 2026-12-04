@@ -1,0 +1,177 @@
+name: Build
+
+# Every push to these branches is tested and packaged. Pushing a tag such as v0.1.0 also publishes the package
+# as a GitHub release.
+on:
+  push:
+    branches: [main, feat/rust-port]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    # The oldest supported distribution: the binary needs this glibc, SDL 3 and PipeWire or newer.
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      # The fonts are for the digit reader's tests.
+      - name: Install build dependencies
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=20 \
+            ca-certificates curl git gcc libc6-dev clang pkg-config \
+            libpipewire-0.3-dev libsdl3-dev fonts-dejavu-core fonts-liberation
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --component clippy,rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-debian-13-${{ hashFiles('rust/Cargo.lock') }}
+
+      - name: Check and test
+        run: |
+          sh -n equicord-plugin/install.sh
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="$(echo "$GITHUB_SHA" | cut -c 1-7)"
+          fi
+          name="r08-twin-$version-x86_64"
+          mkdir -p "dist/$name/equicord-plugin/r08Twin"
+          install -m 0755 target/release/r08-twin "dist/$name/"
+          install -m 0644 README.md "dist/$name/"
+          install -m 0644 assets/controllers/LICENSE "dist/$name/LICENSE-controller-pictures"
+          install -m 0755 equicord-plugin/install.sh "dist/$name/equicord-plugin/"
+          install -m 0644 equicord-plugin/README.md "dist/$name/equicord-plugin/"
+          install -m 0644 equicord-plugin/r08Twin/* "dist/$name/equicord-plugin/r08Twin/"
+          cd dist
+          tar --owner=0 --group=0 -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          tar -tvzf "$name.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: r08-twin-x86_64
+          path: rust/dist/*.tar.gz*
+          if-no-files-found: error
+
+  plugin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Test the Discord plugin
+        working-directory: rust
+        run: node --test equicord-plugin/test/*.test.ts
+
+  # The one binary has to run everywhere: install the packages that the README names on each distribution, then start the
+  # program as far as it goes without a screen.
+  distros:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:13
+            install: apt-get update && apt-get install -y libpipewire-0.3-0t64 libsdl3-0 desktop-file-utils
+          - image: ubuntu:26.04
+            install: apt-get update && apt-get install -y libpipewire-0.3-0t64 libsdl3-0 desktop-file-utils
+          - image: fedora:latest
+            install: dnf install -y tar gzip pipewire-libs SDL3 desktop-file-utils
+          - image: opensuse/tumbleweed
+            install: zypper --non-interactive install tar gzip libpipewire-0_3-0 libSDL3-0 desktop-file-utils
+          - image: archlinux:latest
+            install: pacman -Syu --noconfirm libpipewire sdl3 desktop-file-utils
+    container: ${{ matrix.image }}
+    timeout-minutes: 25
+    steps:
+      - name: Install the packages
+        run: ${{ matrix.install }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: r08-twin-x86_64
+      - name: Unpack
+        run: |
+          sha256sum -c ./*.sha256
+          mkdir app
+          tar xf ./*.tar.gz -C app --strip-components=1
+      - name: Check the program
+        run: |
+          if ldd app/r08-twin | grep 'not found'; then
+            echo "::error::the binary needs libraries that ${{ matrix.image }} does not provide"
+            exit 1
+          fi
+          ./app/r08-twin --help
+      - name: Check the menu entry
+        run: |
+          export XDG_DATA_HOME="$PWD/data"
+          ./app/r08-twin --install
+          entry=data/applications/r08-twin-rust.desktop
+          cat "$entry"
+          desktop-file-validate "$entry"
+          test -x "$(sed -n 's/^Exec="\([^"]*\)".*/\1/p' "$entry")"
+          test -s data/icons/hicolor/256x256/apps/r08-twin-rust.png
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, plugin, distros]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: r08-twin-x86_64
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*.tar.gz ./*.sha256

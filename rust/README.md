@@ -24,7 +24,23 @@ distribution's is too old) and:
 | Debian 13, recent Ubuntu | `sudo apt install build-essential clang pkg-config libpipewire-0.3-dev libsdl3-dev` |
 | openSUSE | `sudo zypper install gcc clang pkgconf pipewire-devel SDL3-devel` |
 
-Debian 12 has no SDL 3 package. To *run* the finished program, only the PipeWire and SDL 3 libraries are needed; GStreamer is not.
+Debian 12 and Ubuntu 24.04 have no SDL 3 package. To *run* the finished program, only the PipeWire and SDL 3 libraries are
+needed, and the DejaVu Sans or Liberation Sans font, which the digit reader starts from; GStreamer is not.
+
+### Finished builds
+
+GitHub builds and tests the app on every push (`.github/workflows/build.yml`) and keeps the package on the run's page under
+**Actions**. It holds the program for x86-64 and the Discord plugin, and needs Debian 13, Ubuntu 26.04 or something equally new:
+
+| Distribution | Packages |
+|---|---|
+| Arch, CachyOS, Manjaro | `sudo pacman -S --needed libpipewire sdl3 ttf-dejavu` |
+| Fedora | `sudo dnf install pipewire-libs SDL3 dejavu-sans-fonts` |
+| Debian 13, Ubuntu 26.04 | `sudo apt install libpipewire-0.3-0t64 libsdl3-0 fonts-dejavu-core` |
+| openSUSE | `sudo zypper install libpipewire-0_3-0 libSDL3-0 dejavu-fonts` |
+
+To publish a release, set the version in `Cargo.toml`, build once so that `Cargo.lock` follows, commit, and push a tag with the
+same version, such as `v0.1.0`.
 
 The picture comes from one of these:
 
