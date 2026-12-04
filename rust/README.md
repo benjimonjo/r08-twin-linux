@@ -4,7 +4,20 @@ A Rust reimplementation inspired by the Python app in this repository. It reads 
 stream, shows a live 3D twin, works out the fewest jog-panel presses to a target pose, and checks every move against
 the read-out. A small Equicord plugin connects it to the robot's button panels in Discord.
 
-## Try it
+## Install
+
+```bash
+curl -fsSL https://github.com/benjimonjo/r08-twin-linux/releases/latest/download/install.sh | sh
+```
+
+This downloads the latest release, checks it, and puts it into `~/.local/share/r08-twin-rust`, with a menu entry and the command
+`r08-twin-rust` in `~/.local/bin`. If PipeWire, SDL 3 or the font is missing, it installs the packages, which asks for your
+password. It needs x86-64 and Debian 13, Ubuntu 26.04, Fedora, openSUSE Tumbleweed, Arch or something equally new.
+
+Run it again to update. To remove the app but keep its settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.0` installs that
+version. The Discord plugin is built separately, see `equicord-plugin/README.md`.
+
+## Try it without installing
 
 ```bash
 cargo run --release -- --sim
@@ -30,7 +43,8 @@ needed, and the DejaVu Sans or Liberation Sans font, which the digit reader star
 ### Finished builds
 
 GitHub builds and tests the app on every push (`.github/workflows/build.yml`) and keeps the package on the run's page under
-**Actions**. It holds the program for x86-64 and the Discord plugin, and needs Debian 13, Ubuntu 26.04 or something equally new:
+**Actions**. It holds the program for x86-64 and the Discord plugin. `sh install.sh --file PACKAGE.tar.gz` installs one. To
+run it without installing, these are needed:
 
 | Distribution | Packages |
 |---|---|
@@ -104,6 +118,15 @@ control panel's text, and chat from the robot's channel and the streams' channel
 **Ask local AI for a pose** on the Move tab uses [Ollama](https://ollama.com), which is optional. If it is not running, the app
 starts it when you press **Suggest**, and stops it again when you close the app. An Ollama that was already running is left
 alone. The model and address are in Setup; get a model with `ollama pull qwen2.5:7b-instruct`.
+
+The AI gets your question, the current pose and everything on the Map tab, so "5 inches above Plate 1" works. With **Show it the
+camera** it also gets one picture of the robot stream. That needs a model that can see, such as `ollama pull qwen3.5:4b`. If the
+model in Setup cannot, the smallest installed one that can answers instead, and the Log tab says so. The picture goes to the AI
+address in Setup, which is your own computer unless you change it.
+
+It only fills in the target fields. The app does the sums, and lifts a target that is below the top of a mapped object. The model
+can still be wrong, above all about things that are only in the picture, as the camera is not calibrated. Check the numbers and the
+3D view before you start.
 
 ## Game controller
 

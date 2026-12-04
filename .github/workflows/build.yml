@@ -65,6 +65,7 @@ jobs:
       - name: Check and test
         run: |
           sh -n equicord-plugin/install.sh
+          sh -n install.sh
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
@@ -90,12 +91,15 @@ jobs:
           cd dist
           tar --owner=0 --group=0 -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          cp ../install.sh .
           tar -tvzf "$name.tar.gz"
 
       - uses: actions/upload-artifact@v7
         with:
           name: r08-twin-x86_64
-          path: rust/dist/*.tar.gz*
+          path: |
+            rust/dist/*.tar.gz*
+            rust/dist/install.sh
           if-no-files-found: error
 
   plugin:
@@ -110,7 +114,7 @@ jobs:
         working-directory: rust
         run: node --test equicord-plugin/test/*.test.ts
 
-  # The one binary has to run everywhere: install the packages that the README names on each distribution, then start the
+  # The one binary has to run everywhere: let the installer add what is missing on each distribution, then start the
   # program as far as it goes without a screen.
   distros:
     needs: build
@@ -120,44 +124,47 @@ jobs:
       matrix:
         include:
           - image: debian:13
-            install: apt-get update && apt-get install -y libpipewire-0.3-0t64 libsdl3-0 desktop-file-utils
+            install: apt-get update && apt-get install -y desktop-file-utils
           - image: ubuntu:26.04
-            install: apt-get update && apt-get install -y libpipewire-0.3-0t64 libsdl3-0 desktop-file-utils
+            install: apt-get update && apt-get install -y desktop-file-utils
           - image: fedora:latest
-            install: dnf install -y tar gzip pipewire-libs SDL3 desktop-file-utils
+            install: dnf install -y tar gzip findutils desktop-file-utils
           - image: opensuse/tumbleweed
-            install: zypper --non-interactive install tar gzip libpipewire-0_3-0 libSDL3-0 desktop-file-utils
+            install: zypper --non-interactive install tar gzip findutils desktop-file-utils
           - image: archlinux:latest
-            install: pacman -Syu --noconfirm libpipewire sdl3 desktop-file-utils
+            install: pacman -Syu --noconfirm desktop-file-utils
     container: ${{ matrix.image }}
     timeout-minutes: 25
     steps:
-      - name: Install the packages
+      - name: Install the tools for this test
         run: ${{ matrix.install }}
       - uses: actions/download-artifact@v8
         with:
           name: r08-twin-x86_64
-      - name: Unpack
+      - name: Run the installer
         run: |
           sha256sum -c ./*.sha256
-          mkdir app
-          tar xf ./*.tar.gz -C app --strip-components=1
+          export XDG_DATA_HOME="$PWD/data"
+          sh install.sh --file ./*.tar.gz
       - name: Check the program
         run: |
-          if ldd app/r08-twin | grep 'not found'; then
+          if ldd data/r08-twin-rust/r08-twin | grep 'not found'; then
             echo "::error::the binary needs libraries that ${{ matrix.image }} does not provide"
             exit 1
           fi
-          ./app/r08-twin --help
+          ~/.local/bin/r08-twin-rust --help
       - name: Check the menu entry
         run: |
-          export XDG_DATA_HOME="$PWD/data"
-          ./app/r08-twin --install
           entry=data/applications/r08-twin-rust.desktop
           cat "$entry"
           desktop-file-validate "$entry"
           test -x "$(sed -n 's/^Exec="\([^"]*\)".*/\1/p' "$entry")"
           test -s data/icons/hicolor/256x256/apps/r08-twin-rust.png
+      - name: Uninstall
+        run: |
+          export XDG_DATA_HOME="$PWD/data"
+          sh install.sh --uninstall
+          test -z "$(find data ~/.local/bin -name 'r08-twin*')"
 
   release:
     if: github.ref_type == 'tag'
@@ -174,4 +181,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*.tar.gz ./*.sha256
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*.tar.gz ./*.sha256 install.sh
