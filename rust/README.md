@@ -14,7 +14,7 @@ This downloads the latest release, checks it, and puts it into `~/.local/share/r
 `r08-twin-rust` in `~/.local/bin`. If PipeWire, SDL 3 or the font is missing, it installs the packages, which asks for your
 password. It needs x86-64 and Debian 13, Ubuntu 26.04, Fedora, openSUSE Tumbleweed, Arch or something equally new.
 
-Run it again to update. To remove the app but keep its settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.0` installs that
+Run it again to update. To remove the app but keep its settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.1` installs that
 version. The Discord plugin is built separately, see `equicord-plugin/README.md`.
 
 ## Try it without installing
@@ -181,6 +181,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `chat.rs` | Chat from Discord, and positions named in it |
 | `core.rs` | Background threads that tie these together |
 | `capture.rs`, `x11.rs` | Screen share through the portal and PipeWire, or from the X server |
+| `cloth.rs` | The tarp over the turntable, as a cloth simulation that sleeps while the arm stands still |
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
 | `bindings.rs` | Saved sets of controller bindings, and their files |
 | `gamepad.rs`, `pad_view.rs` | Game controller, and the page with its picture |
@@ -201,7 +202,8 @@ node --test equicord-plugin/test/
 
 The decals and covers on the model are the meshes in `assets/robot`, traced and estimated from photos of the robot. If the
 covers change, edit `assets/robot/make.py` and run `python3 rust/assets/robot/make.py` from the repository root (needs
-numpy and opencv-python), then build again.
+numpy, scipy and opencv-python), then build again. The tarp is simulated in `src/cloth.rs`, where its size and stiffness are; after
+changing them, run `cargo test --release drop_the_sheet -- --ignored` to drape it anew.
 
 ## Not carried over
 

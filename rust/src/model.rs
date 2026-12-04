@@ -39,12 +39,8 @@ static MESHES: [&[u8]; PARTS] = [
 ];
 
 /// Decals and covers with the number of their part, made by `assets/robot/make.py` from photos of the robot.
-static EXTRAS: [(usize, &[u8]); 4] = [
-    (1, include_bytes!("../assets/robot/link1.ply")),
-    (2, include_bytes!("../assets/robot/link2.ply")),
-    (3, include_bytes!("../assets/robot/link3.ply")),
-    (7, include_bytes!("../assets/robot/balancer.ply")),
-];
+static EXTRAS: [(usize, &[u8]); 2] =
+    [(2, include_bytes!("../assets/robot/link2.ply")), (3, include_bytes!("../assets/robot/link3.ply"))];
 
 /// The pins that the balancing cylinder and its rod turn on: behind joint 2 in frame 1, and on the upper arm in frame 2.
 /// Both are measured from the meshes, and the parts' own origins are on them.
@@ -389,11 +385,7 @@ mod tests {
             (x.clone().fold(f64::MAX, f64::min), x.fold(f64::MIN, f64::max))
         };
         let parts = robot_parts();
-        // The main cover does not move with the cylinder, so it has to stay beside it.
-        let bare = parse_ply(MESHES[7], false).unwrap();
-        let left_of_cover = parse_ply(EXTRAS[0].1, true).unwrap().iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
-        assert!(bare.iter().all(|v| v.pos[1] > left_of_cover));
-        let (cylinder, rod) = (ends(&bare), ends(&parts[8]));
+        let (cylinder, rod) = (ends(&parts[7]), ends(&parts[8]));
         for j2 in lo[1] as i32..=hi[1] as i32 {
             let fk = crate::kinematics::forward(&[0.7, (j2 as f64).to_radians(), 0.3, 0.0, 0.0, 0.0]);
             let at = part_frames(&fk);

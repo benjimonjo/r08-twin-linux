@@ -4,6 +4,7 @@ pub mod bindings;
 pub mod bridge;
 pub mod capture;
 pub mod chat;
+pub mod cloth;
 pub mod common;
 pub mod config;
 pub mod core;

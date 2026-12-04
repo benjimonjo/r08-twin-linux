@@ -3,6 +3,7 @@ use crate::kinematics::{Joints, forward};
 use crate::model::{self, Vertex, View};
 use eframe::glow::{self, HasContext};
 use nalgebra::Matrix4;
+use std::sync::Arc;
 
 pub struct Scene {
     pub view: View,
@@ -10,6 +11,8 @@ pub struct Scene {
     /// Target pose, drawn translucent: joints and colour.
     pub ghost: Option<(Joints, [f32; 3])>,
     pub objects: Vec<Vertex>,
+    /// The sheet over the turntable, in its frame, and a number that changes with it.
+    pub sheet: (Arc<Vec<Vertex>>, u64),
     pub axes: bool,
 }
 
@@ -50,6 +53,8 @@ pub struct Renderer {
     floor: Mesh,
     axes: Mesh,
     objects: Mesh,
+    sheet: Mesh,
+    sheet_version: Option<u64>,
 }
 
 fn bytes(v: &[Vertex]) -> &[u8] {
@@ -95,6 +100,8 @@ impl Renderer {
                 floor: upload(gl, &model::floor_lines())?,
                 axes: upload(gl, &model::axis_lines())?,
                 objects: upload(gl, &[])?,
+                sheet: upload(gl, &[])?,
+                sheet_version: None,
             })
         }
     }
@@ -148,6 +155,14 @@ impl Renderer {
                 }
             };
             draw_robot(&scene.joints);
+            let (sheet, version) = &scene.sheet;
+            if self.sheet_version != Some(*version) {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.sheet.vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(sheet), glow::STREAM_DRAW);
+                (self.sheet.len, self.sheet_version) = (sheet.len() as i32, Some(*version));
+            }
+            set_model(&forward(&scene.joints).frames[1]);
+            draw(&self.sheet, glow::TRIANGLES);
             if let Some((q, c)) = &scene.ghost {
                 gl.uniform_4_f32(at("tint").as_ref(), c[0], c[1], c[2], 0.45);
                 // Slightly behind the real arm, so parts that have not moved keep their own colour.

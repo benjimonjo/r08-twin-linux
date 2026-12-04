@@ -1,6 +1,7 @@
 //! The window.
 use crate::bindings::{self, Bindings};
 use crate::capture::{Capture, CaptureState, Source};
+use crate::cloth::Cloth;
 use crate::common::*;
 use crate::config::{self, Config, DiscordStream, Waypoint};
 use crate::core::{self, Core, SharedCore};
@@ -9,7 +10,7 @@ use crate::gamepad::{self, Layer, PadConfig, PadMode};
 use crate::guide::{Level, Mode};
 use crate::kinematics::{self as k, IkSolution, Joints};
 use crate::limits;
-use crate::model::{self, Camera};
+use crate::model::{self, Camera, Vertex};
 use crate::objects::{Object, parse_points};
 use crate::pad_view::PadView;
 use crate::planner::{describe_plan, fmt_step, plan_presses};
@@ -92,6 +93,9 @@ pub struct App {
     /// Where the config lives. `None` when it must not be written.
     dir: Option<PathBuf>,
     renderer: Option<Arc<Mutex<Renderer>>>,
+    cloth: Cloth,
+    /// What to draw of it, and its version then.
+    sheet: (Arc<Vec<Vertex>>, u64),
     camera: Camera,
     tab: Tab,
 
@@ -215,6 +219,7 @@ impl App {
             }
         }
 
+        let cloth = Cloth::new();
         let renderer = cc.gl.as_ref().and_then(|gl| match Renderer::new(gl) {
             Ok(r) => Some(Arc::new(Mutex::new(r))),
             Err(e) => {
@@ -237,6 +242,8 @@ impl App {
             save_at: 0.0,
             dir,
             renderer,
+            sheet: (Arc::new(cloth.vertices()), cloth.version),
+            cloth,
             camera: Camera::default(),
             tab: Tab::Move,
             q_vis: [0.0, 0.0, 0.0, 0.0, -0.6, 0.0],
@@ -620,6 +627,7 @@ impl App {
                 .as_ref()
                 .map(|(_, s)| (s.q, [ghost_color.r(), ghost_color.g(), ghost_color.b()].map(|c| c as f32 / 255.0))),
             objects,
+            sheet: self.sheet.clone(),
             axes: self.cfg.settings.show_axes,
         };
         let p = ui.painter_at(rect);
@@ -1623,6 +1631,10 @@ impl eframe::App for App {
             self.trail.drain(..extra);
         }
         let mut moving = self.animate(core.live.as_ref(), dt);
+        moving |= self.cloth.update(self.q_vis[1], dt);
+        if self.sheet.1 != self.cloth.version {
+            self.sheet = (Arc::new(self.cloth.vertices()), self.cloth.version);
+        }
         if self.follow {
             let off = k::forward(&self.q_vis).tip - self.camera.target;
             self.camera.target += off * (1.0 - (-dt * 3.0).exp());
