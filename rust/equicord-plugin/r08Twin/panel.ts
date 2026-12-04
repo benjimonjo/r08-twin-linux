@@ -18,6 +18,9 @@ export const BUTTON_IDS: ReadonlySet<string> = new Set([
 
 export const ABORT_IDS: ReadonlySet<string> = new Set(["robot:abort", "robot_panel:abort"]);
 
+/** The robot's Discord server. Panels anywhere else are ignored. */
+export const ROBOT_GUILD = "990738288765698169";
+
 /** One button that tells each panel apart. */
 export const PANEL_PROBES = { main: "move:x_plus", safe: "robot_panel:go_to_safe_j23" } as const;
 
@@ -50,6 +53,13 @@ export function listButtons(components: any[] | undefined): PanelButton[] {
 export function findMessage(messages: any[], customId: string): any | undefined {
     return messages.findLast(m => m?.author?.bot && listButtons(m.components).some(b => b.customId === customId));
 }
+
+/**
+ * The channel you are looking at shows a jog panel: is it the one to use from now on? `known` is the panel used so far,
+ * `gone` that it is no longer there. An older panel, such as one left behind in a former channel, does not count.
+ */
+export const isNewerPanel = (found: string, known: string, gone: boolean) =>
+    gone || !known || BigInt(found) >= BigInt(known);
 
 /** Visible text of a panel message: content, embeds and text components. The step size is in there. */
 export function messageText(message: any): string {
@@ -84,11 +94,23 @@ export function findElement(page: Page, message: any, customId: string): HTMLBut
     const elements = renderedButtons(page, message.id);
     if (index < 0) return "the panel has no such button";
     if (!elements.length) return "the panel is not on screen; open the robot's channel in Discord";
-    if (elements.length !== buttons.length) return "the panel looks different from what was expected";
-    const element = elements[index];
-    if (!squash(element.textContent).includes(squash(buttons[index].label)))
-        return "the panel buttons are not in the expected order";
-    return element;
+    // Pictures and the like can add buttons of their own before or after the panel's, so look for where the labels fit.
+    const fits: number[] = [];
+    for (let start = 0; start + buttons.length <= elements.length; start++) {
+        const shown = buttons.map((b, i) => [squash(elements[start + i].textContent), squash(b.label)]);
+        // A button that is waiting for the bot may show a spinner instead of its label.
+        if (shown.every(([text, label]) => !text || text.includes(label)) && shown.some(([text, label]) => text && label))
+            fits.push(start);
+    }
+    if (fits.length !== 1)
+        return `the panel's buttons were not recognised (expected ${buttons.length}, found ${elements.length})`;
+    return elements[fits[0] + index];
+}
+
+/** Does the button show its label? If not, it is still waiting for the bot. */
+export function showsLabel(message: any, customId: string, element: HTMLButtonElement): boolean {
+    const label = listButtons(message.components).find(b => b.customId === customId)?.label;
+    return squash(element.textContent).includes(squash(label));
 }
 
 /** Which panel button was clicked, if any. */

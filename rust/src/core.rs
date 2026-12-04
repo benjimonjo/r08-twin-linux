@@ -1,7 +1,9 @@
 //! The part that keeps running when the window is hidden: reads the table, talks to the plugin, drives the guide.
-use crate::bridge::{Bridge, BridgeEvent, Status, parse_step_level};
-use crate::capture::Capture;
+use crate::bridge::{Bridge, BridgeEvent, Status, Watch, parse_step_level};
+use crate::capture::{Capture, Feed};
+use crate::chat::Chat;
 use crate::common::{Pose, Settings, Target, clock};
+use crate::config::DiscordStream;
 use crate::digits::DigitBank;
 use crate::gamepad::{Pad, PadConfig, PadLogic, PadOutput, PadState};
 use crate::guide::{Action, Event, Guide, Level, Mode};
@@ -33,6 +35,11 @@ pub struct Core {
     pub capture: Option<Capture>,
     pub bridge: Option<Bridge>,
     pub plugin: Option<Status>,
+    pub chat: Chat,
+    /// The stream to read through the plugin, and where its pictures go.
+    discord: Option<(DiscordStream, Feed)>,
+    /// Get the whole picture, not only the parts that are read.
+    pub whole_picture: bool,
     pub sim: Option<Sim>,
     pub log: VecDeque<LogLine>,
     /// Joint angles for the current pose.
@@ -61,6 +68,9 @@ impl Core {
             capture: None,
             bridge: None,
             plugin: None,
+            chat: Chat::default(),
+            discord: None,
+            whole_picture: false,
             sim: None,
             log: VecDeque::new(),
             live: None,
@@ -79,6 +89,43 @@ impl Core {
         if self.log.len() > LOG_LINES {
             self.log.pop_front();
         }
+    }
+
+    /// Read this stream through the plugin. Also call this when its regions change.
+    pub fn use_discord(&mut self, stream: &DiscordStream) {
+        (self.table, self.banner) = (stream.table, stream.banner);
+        let feed = match &self.discord {
+            Some((s, feed)) if s.key == stream.key => feed.clone(),
+            _ => {
+                let (capture, feed) = Capture::discord();
+                self.capture = Some(capture);
+                feed
+            }
+        };
+        self.discord = Some((stream.clone(), feed));
+    }
+
+    /// Take the picture from a screen share instead, or from nowhere.
+    pub fn use_share(&mut self, capture: Option<Capture>, table: Option<Region>, banner: Option<Region>) {
+        self.discord = None;
+        self.capture = capture;
+        (self.table, self.banner) = (table, banner);
+    }
+
+    fn watch(&self) -> Option<(Watch, Feed)> {
+        let (s, feed) = self.discord.as_ref()?;
+        let whole = self.whole_picture || s.table.is_none();
+        let parts = s.table.iter().chain(&s.banner);
+        let watch = Watch {
+            stream: s.key.clone(),
+            fps: self.settings.ocr_fps.clamp(1.0, if whole { 5.0 } else { 30.0 }),
+            size: s.size,
+            regions: parts
+                .filter(|_| !whole)
+                .map(|r| [r.left as i64, r.top as i64, r.width as i64, r.height as i64])
+                .collect(),
+        };
+        Some((watch, feed.clone()))
     }
 
     /// Why the app cannot press panel buttons itself right now, if it cannot.
@@ -257,6 +304,8 @@ impl Core {
                 self.obs.step = level.map(|l| (l, now));
                 self.plugin = Some(s);
             }
+            BridgeEvent::Chat(list) => list.into_iter().for_each(|m| self.chat.add(m)),
+            BridgeEvent::ChatDeleted(id) => self.chat.remove(&id),
             BridgeEvent::Clicked(b) => self.events.push(Event::UserClick(b)),
             BridgeEvent::PressResult { button, error } => {
                 self.unanswered = None;
@@ -278,6 +327,9 @@ impl Core {
     pub fn tick(&mut self, now: f64) {
         for e in self.bridge.as_ref().map(Bridge::poll).unwrap_or_default() {
             self.bridge_event(e, now);
+        }
+        if let Some(b) = &self.bridge {
+            b.watch(self.watch());
         }
         if let Some(sim) = &mut self.sim {
             sim.tick(now, &mut self.obs);
@@ -304,13 +356,20 @@ pub fn spawn(core: &SharedCore, bank: &Arc<Mutex<DigitBank>>, repaint: impl Fn()
     let (c, bank, redraw) = (core.clone(), bank.clone(), repaint.clone());
     std::thread::spawn(move || {
         let mut reader = TableReader::default();
+        let mut last_frame = None;
         loop {
             let t0 = clock();
             let (frame, table, banner, settings, mut obs) = {
                 let c = c.lock().unwrap();
                 let frame = c.capture.as_ref().and_then(Capture::frame).filter(|_| c.sim.is_none());
-                (frame, c.table, c.banner, c.settings.clone(), c.obs.clone())
+                let once = c.capture.as_ref().is_some_and(Capture::is_discord);
+                // A number counts after two readings, which must not be of the same picture.
+                let seen = once && frame.as_ref().zip(last_frame.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+                (frame.filter(|_| !seen), c.table, c.banner, c.settings.clone(), c.obs.clone())
             };
+            if frame.is_some() {
+                last_frame = frame.clone();
+            }
             if let (Some(frame), Some(table)) = (frame, table) {
                 let seq = obs.seq;
                 reader.scan(

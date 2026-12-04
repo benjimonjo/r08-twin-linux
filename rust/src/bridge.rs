@@ -1,10 +1,14 @@
 //! Local WebSocket server that the Equicord plugin connects to.
 //!
 //! Listens on 127.0.0.1 only and turns away anything that is not Discord's own page, so another website open in a
-//! browser cannot talk to it. One client at a time. Messages are small JSON objects; see `equicord-plugin/README.md`.
+//! browser cannot talk to it. One client at a time: several Discord windows may each run the plugin, so one that shows
+//! the panel takes over from one that does not. Messages are small JSON objects; see `equicord-plugin/README.md`.
+use crate::capture::Feed;
+use crate::chat;
 use crate::common::STEP_LEVELS;
 use crate::panel;
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
@@ -12,10 +16,41 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tungstenite::{Message, WebSocket, accept_hdr};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Message, WebSocket, accept_hdr_with_config};
 
 const PROTOCOL: u64 = 1;
+/// A whole picture of a 4K stream.
+const MAX_MESSAGE: usize = 40 << 20;
 const ORIGINS: [&str; 3] = ["https://discord.com", "https://ptb.discord.com", "https://canary.discord.com"];
+
+/// A stream on the robot's Discord server.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StreamInfo {
+    pub key: String,
+    /// Who is streaming.
+    pub name: String,
+    pub channel: String,
+    /// The voice channel's status text.
+    pub topic: String,
+    /// Open in Discord, so that its picture can be read.
+    pub watching: bool,
+    /// Discord's word for how the connection is doing, e.g. `ACTIVE` or `PAUSED`.
+    pub state: String,
+    pub viewers: u32,
+}
+
+/// What the app wants to see of a stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watch {
+    pub stream: String,
+    pub fps: f64,
+    /// Scale the picture to this size.
+    pub size: Option<[u32; 2]>,
+    /// Parts of the picture as x, y, width and height. None: all of it.
+    pub regions: Vec<[i64; 4]>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
@@ -27,6 +62,11 @@ pub struct Status {
     pub can_press: bool,
     /// Text of the jog panel message.
     pub text: String,
+    /// Why the jog panel cannot be used, if it cannot.
+    pub note: String,
+    pub streams: Vec<StreamInfo>,
+    /// Why there is no picture of the wanted stream, if there is none.
+    pub video_note: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,14 +75,21 @@ pub enum BridgeEvent {
     Disconnected,
     Status(Status),
     Clicked(String),
+    Chat(Vec<chat::Message>),
+    ChatDeleted(String),
     PressResult { button: String, error: Option<String> },
 }
 
 #[derive(Default)]
 struct Link {
     to_plugin: Option<Sender<Value>>,
+    /// Counts connections, so that one that was replaced can tell.
+    current: u64,
+    /// The connected window shows the jog panel.
+    has_panel: bool,
     next_id: u64,
     pending: HashMap<u64, String>,
+    watch: Option<(Watch, Feed)>,
 }
 
 pub struct Bridge {
@@ -64,8 +111,8 @@ impl Bridge {
             for stream in listener.incoming().flatten() {
                 let (shared, tx) = (shared.clone(), tx.clone());
                 std::thread::spawn(move || {
-                    if let Some(ws) = handshake(stream) {
-                        serve(ws, &shared, &tx);
+                    if let Some((ws, panel)) = handshake(stream) {
+                        serve(ws, panel, &shared, &tx);
                     }
                 });
             }
@@ -89,11 +136,30 @@ impl Bridge {
             .map_err(|_| "the Discord plugin is not connected")
     }
 
+    /// Read a stream's picture, or none. Cheap to call again with the same wishes.
+    pub fn watch(&self, watch: Option<(Watch, Feed)>) {
+        let mut link = self.link.lock().unwrap();
+        let changed = link.watch.as_ref().map(|w| &w.0) != watch.as_ref().map(|w| &w.0);
+        link.watch = watch;
+        if changed && let Some(tx) = &link.to_plugin {
+            let _ = tx.send(watch_message(&link.watch));
+        }
+    }
+
     /// Outline a button in Discord, or none.
     pub fn highlight(&self, button: Option<&str>) {
         if let Some(tx) = &self.link.lock().unwrap().to_plugin {
             let _ = tx.send(json!({"type": "highlight", "custom_id": button.and_then(panel::id_of)}));
         }
+    }
+}
+
+fn watch_message(watch: &Option<(Watch, Feed)>) -> Value {
+    match watch {
+        Some((w, _)) => {
+            json!({"type": "watch", "stream": w.stream, "fps": w.fps, "size": w.size, "regions": w.regions})
+        }
+        None => json!({"type": "watch", "stream": null}),
     }
 }
 
@@ -108,28 +174,50 @@ fn check_origin(req: &Request, resp: Response) -> Result<Response, ErrorResponse
     Err(no)
 }
 
-fn handshake(stream: TcpStream) -> Option<WebSocket<TcpStream>> {
+/// Also tells whether the window says that it shows the jog panel.
+fn handshake(stream: TcpStream) -> Option<(WebSocket<TcpStream>, bool)> {
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    let ws = accept_hdr(stream, check_origin).ok()?;
+    let mut panel = false;
+    #[allow(clippy::result_large_err)] // type fixed by tungstenite
+    let check = |req: &Request, resp: Response| {
+        panel = req.uri().query() == Some("panel=1");
+        check_origin(req, resp)
+    };
+    let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+    let ws = accept_hdr_with_config(stream, check, Some(config)).ok()?;
     // Short reads so outgoing messages never wait long.
     ws.get_ref().set_read_timeout(Some(Duration::from_millis(20))).ok()?;
     ws.get_ref().set_nodelay(true).ok()?;
-    Some(ws)
+    Some((ws, panel))
 }
 
-fn serve(mut ws: WebSocket<TcpStream>, link: &Mutex<Link>, events: &Sender<BridgeEvent>) {
+fn serve(mut ws: WebSocket<TcpStream>, panel: bool, link: &Mutex<Link>, events: &Sender<BridgeEvent>) {
     let (tx, rx) = channel::<Value>();
-    {
+    let me = {
         let mut l = link.lock().unwrap();
         if l.to_plugin.is_some() {
-            let _ = ws.close(None);
-            let _ = ws.flush();
-            return;
+            if !panel || l.has_panel {
+                drop(l);
+                let _ = ws.close(None);
+                let _ = ws.flush();
+                return;
+            }
+            let _ = events.send(BridgeEvent::Disconnected);
+        }
+        if l.watch.is_some() {
+            let _ = tx.send(watch_message(&l.watch));
         }
         l.to_plugin = Some(tx);
-    }
-    let _ = events.send(BridgeEvent::Connected);
+        l.has_panel = panel;
+        l.pending.clear();
+        l.current += 1;
+        let _ = events.send(BridgeEvent::Connected);
+        l.current
+    };
     'run: loop {
+        if link.lock().unwrap().current != me {
+            break;
+        }
         for msg in rx.try_iter() {
             if ws.send(Message::text(msg.to_string())).is_err() {
                 break 'run;
@@ -141,9 +229,20 @@ fn serve(mut ws: WebSocket<TcpStream>, link: &Mutex<Link>, events: &Sender<Bridg
                 if v["type"] == "hello" && v["protocol"] != PROTOCOL {
                     break;
                 }
-                if let Some(e) = parse(&v, link) {
+                let mut l = link.lock().unwrap();
+                if l.current != me {
+                    break;
+                }
+                if let Some(e) = parse(&v, &mut l) {
                     let _ = events.send(e);
                 }
+            }
+            Ok(Message::Binary(picture)) => {
+                let feed = {
+                    let l = link.lock().unwrap();
+                    l.watch.as_ref().filter(|_| l.current == me).map(|w| w.1.clone())
+                };
+                feed.and_then(|f| f.put(&picture));
             }
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
@@ -154,24 +253,37 @@ fn serve(mut ws: WebSocket<TcpStream>, link: &Mutex<Link>, events: &Sender<Bridg
     }
     {
         let mut l = link.lock().unwrap();
-        l.to_plugin = None;
-        l.pending.clear();
+        if l.current == me {
+            l.to_plugin = None;
+            l.has_panel = false;
+            l.pending.clear();
+            let _ = events.send(BridgeEvent::Disconnected);
+        }
     }
-    let _ = events.send(BridgeEvent::Disconnected);
+    let _ = ws.close(None);
+    let _ = ws.flush();
 }
 
-fn parse(v: &Value, link: &Mutex<Link>) -> Option<BridgeEvent> {
+fn parse(v: &Value, link: &mut Link) -> Option<BridgeEvent> {
     let flag = |k: &str| v[k].as_bool().unwrap_or(false);
     match v["type"].as_str()? {
-        "status" => Some(BridgeEvent::Status(Status {
-            main: flag("main"),
-            safe: flag("safe"),
-            can_press: flag("can_press"),
-            text: v["text"].as_str().unwrap_or("").to_owned(),
-        })),
+        "status" => {
+            link.has_panel = flag("main");
+            Some(BridgeEvent::Status(Status {
+                main: flag("main"),
+                safe: flag("safe"),
+                can_press: flag("can_press"),
+                text: v["text"].as_str().unwrap_or("").to_owned(),
+                note: v["note"].as_str().unwrap_or("").to_owned(),
+                streams: Vec::deserialize(&v["streams"]).unwrap_or_default(),
+                video_note: v["video_note"].as_str().unwrap_or("").to_owned(),
+            }))
+        }
         "clicked" => Some(BridgeEvent::Clicked(panel::name_of(v["custom_id"].as_str()?)?.to_owned())),
+        "chat" => Some(BridgeEvent::Chat(Vec::deserialize(&v["messages"]).ok()?)),
+        "chat_deleted" => Some(BridgeEvent::ChatDeleted(v["id"].as_str()?.to_owned())),
         "press_result" => {
-            let button = link.lock().unwrap().pending.remove(&v["id"].as_u64()?)?;
+            let button = link.pending.remove(&v["id"].as_u64()?)?;
             Some(BridgeEvent::PressResult { button, error: v["error"].as_str().map(str::to_owned) })
         }
         _ => None,

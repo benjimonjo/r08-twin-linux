@@ -15,6 +15,18 @@ pub struct Waypoint {
     pub pose: Pose,
 }
 
+/// A stream that is read through the Discord plugin. Its regions are separate from those of a screen share.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DiscordStream {
+    pub key: String,
+    pub name: String,
+    /// Size of the picture when the regions were marked. Discord changes the quality now and then.
+    pub size: Option<[u32; 2]>,
+    pub table: Option<Region>,
+    pub banner: Option<Region>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -30,6 +42,10 @@ pub struct Config {
     pub capture_token: Option<String>,
     /// What was last captured in an X11 session.
     pub x11_target: Option<x11::Target>,
+    /// The stream last read through Discord.
+    pub discord: Option<DiscordStream>,
+    /// Read that one instead of the shared screen.
+    pub use_discord: bool,
     /// Game controller.
     pub pad: PadConfig,
 }
@@ -45,6 +61,8 @@ impl Default for Config {
             waypoints: vec![],
             capture_token: None,
             x11_target: None,
+            discord: None,
+            use_discord: false,
             pad: PadConfig::default(),
         }
     }
@@ -112,6 +130,8 @@ impl Config {
             waypoints: list("waypoints").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
             capture_token: None,
             x11_target: None,
+            discord: None,
+            use_discord: false,
             // The old mapping uses raw button numbers, which mean something else on every controller.
             pad: PadConfig::default(),
         })

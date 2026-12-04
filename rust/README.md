@@ -26,20 +26,22 @@ distribution's is too old) and:
 
 Debian 12 has no SDL 3 package. To *run* the finished program, only the PipeWire and SDL 3 libraries are needed; GStreamer is not.
 
-The picture comes from:
+The picture comes from one of these:
 
+- **Discord**, through the plugin: no screen sharing, and the stream may be covered by other windows.
 - **Wayland**: the desktop's own share dialog, then PipeWire. Needs the portal that belongs to your desktop
   (`xdg-desktop-portal-kde`, `-gnome`, `-wlr`, `-hyprland`, …), which most desktops install by themselves.
-- **X11**: the X server itself, without a portal. **Share…** lists the desktop, the monitors and the open windows. A
+- **X11**: the X server itself, without a portal. **Share a window…** lists the desktop, the monitors and the open windows. A
   window may be covered by others, but not minimised.
 
 ```bash
 cargo run --release
 ```
 
-1. **Setup → Share…**, then choose the window or screen with the stream.
-2. Drag a box around the number table, and optionally around the IDLE/MOVING banner.
-3. Install the plugin: see [equicord-plugin/README.md](equicord-plugin/README.md).
+1. Install the plugin: see [equicord-plugin/README.md](equicord-plugin/README.md).
+2. Watch the stream in Discord, then choose it in **Setup**. Or use **Share a window…** there, which also works without the
+   plugin.
+3. Drag a box around the number table, and optionally around the IDLE/MOVING banner.
 4. On **Move**, type a target and choose:
    - **Guide me**: the next button is outlined in Discord and you press it.
    - **Press for me**: the app presses the buttons. It stops if a press has no effect, a move goes the wrong way, the
@@ -49,6 +51,12 @@ cargo run --release
 through Discord, so do not treat it as a safety device.
 
 Without the plugin, "Guide me" still works: confirm each press with **I pressed it** and set the panel step size by hand.
+
+## Stream tab
+
+Shows what the plugin knows about the streams on the robot's server (who, where, channel status, viewers, picture size), the
+control panel's text, and chat from the robot's channel and the streams' channels. If a message names a position, such as
+`X 62.5 Y -10 Z -20`, a button puts it into the target fields. Chat never moves the robot, and it is not saved.
 
 ## Game controller
 
@@ -72,7 +80,8 @@ Touchpad and Mute need SDL's direct access to the controller, which needs the ud
 
 Settings are in `~/.config/r08-twin/`. If you first start the app from this folder or the repository root, it takes over
 waypoints, objects, regions, settings and learned digits from the Python app. The Python files are only read. Regions
-are pixels of the shared picture, so mark them again if you share something else than before.
+are pixels of the shared picture, so mark them again if you share something else than before. A stream read through Discord
+has its own regions, which stay valid when Discord changes the quality.
 
 ## Code
 
@@ -84,6 +93,7 @@ are pixels of the shared picture, so mark them again if you share something else
 | `reader.rs` | Frames to an accepted pose: cell confirmation and speed gate |
 | `guide.rs` | Carries out a plan and verifies it. No I/O |
 | `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |
+| `chat.rs` | Chat from Discord, and positions named in it |
 | `core.rs` | Background threads that tie these together |
 | `capture.rs`, `x11.rs` | Screen share through the portal and PipeWire, or from the X server |
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |

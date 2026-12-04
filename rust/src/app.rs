@@ -1,7 +1,7 @@
 //! The window.
 use crate::capture::{Capture, CaptureState, Source};
 use crate::common::*;
-use crate::config::{self, Config, Waypoint};
+use crate::config::{self, Config, DiscordStream, Waypoint};
 use crate::core::{self, Core, SharedCore};
 use crate::digits::DigitBank;
 use crate::gamepad::{self, Layer, PadMode};
@@ -44,10 +44,18 @@ pub struct Options {
 enum Tab {
     Move,
     Map,
+    Stream,
     Setup,
     Log,
     /// Takes up the whole window.
     Controller,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChatFilter {
+    All,
+    BotsAndStreamers,
+    Positions,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,6 +109,8 @@ pub struct App {
     texture_t: f64,
     teach: [String; 6],
     teach_result: String,
+    /// Show only chat that names a position, or that comes from bots and streamers.
+    chat_filter: ChatFilter,
 
     pad_view: PadView,
     /// Unrounded target while the controller moves it.
@@ -171,6 +181,8 @@ impl App {
             }
             if let Some(path) = &opts.image {
                 core.capture = Some(Capture::still(crate::capture::load_still(path)?));
+            } else if let Some(s) = cfg.discord.as_ref().filter(|_| cfg.use_discord) {
+                core.use_discord(s);
             } else if x11::session() {
                 core.capture = cfg.x11_target.clone().map(|t| Capture::start(Source::X11(t)));
             } else if let Some(token) = &cfg.capture_token {
@@ -224,6 +236,7 @@ impl App {
             texture_t: 0.0,
             teach: Default::default(),
             teach_result: String::new(),
+            chat_filter: ChatFilter::All,
             pad_view: PadView::default(),
             pad_target: [None; 6],
         })
@@ -844,10 +857,17 @@ impl App {
     fn setup_tab(&mut self, ui: &mut Ui, core: &mut Core) {
         card(ui, "1. Share the stream", |ui| {
             let state = core.capture.as_ref().map_or(CaptureState::Off, Capture::state);
+            self.discord_source(ui, core);
+            let note = core.plugin.as_ref().map(|p| p.video_note.as_str()).unwrap_or("the plugin is not connected");
             match &state {
-                CaptureState::Off => {
-                    ui.colored_label(MUTED, "Not sharing. Choose the window or screen that shows the robot stream.")
-                }
+                CaptureState::Hidden if self.cfg.use_discord => ui.colored_label(
+                    AMBER,
+                    if note.is_empty() { "Waiting for the picture…".into() } else { format!("No picture: {note}.") },
+                ),
+                CaptureState::Off => ui.colored_label(
+                    MUTED,
+                    "No picture yet. Choose the stream in Discord above, or share the window or screen that shows it.",
+                ),
                 CaptureState::Asking => ui.colored_label(YELLOW, "Waiting for you to choose in the desktop's dialog…"),
                 CaptureState::Running => ui.colored_label(GREEN, "Receiving the picture."),
                 CaptureState::Hidden => ui
@@ -857,8 +877,8 @@ impl App {
             let live = matches!(state, CaptureState::Running | CaptureState::Hidden);
             ui.horizontal(|ui| {
                 let busy = state == CaptureState::Asking || core.sim.is_some();
-                let label = if live { "Choose again" } else { "Share…" };
-                let button = ui.add_enabled(!busy, primary(label));
+                let label = if live && !self.cfg.use_discord { "Share something else" } else { "Share a window…" };
+                let button = ui.add_enabled(!busy, egui::Button::new(label));
                 if x11::session() {
                     // X11 has no dialog of its own for this.
                     if button.clicked() {
@@ -869,23 +889,25 @@ impl App {
                     }
                     egui::Popup::menu(&button).show(|ui| {
                         egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                            for t in &self.x11_targets {
+                            for t in &self.x11_targets.clone() {
                                 let name = egui::Button::selectable(false, t.label()).truncate();
                                 if ui.add_sized([360.0, 22.0], name).clicked() {
                                     self.cfg.x11_target = Some(t.clone());
-                                    core.capture = Some(Capture::start(Source::X11(t.clone())));
+                                    self.share(core, Some(Source::X11(t.clone())));
                                 }
                             }
                         });
                     });
                 } else if button.clicked() {
                     self.cfg.capture_token = None;
-                    core.capture = Some(Capture::start(Source::Portal(None)));
+                    self.share(core, Some(Source::Portal(None)));
                 }
-                if live && ui.button("Stop sharing").clicked() {
-                    core.capture = None;
-                    self.cfg.capture_token = None;
-                    self.cfg.x11_target = None;
+                if live && ui.button("Stop").clicked() {
+                    if !self.cfg.use_discord {
+                        self.cfg.capture_token = None;
+                        self.cfg.x11_target = None;
+                    }
+                    self.share(core, None);
                 }
             });
         });
@@ -954,6 +976,9 @@ impl App {
                 ] {
                     ui.colored_label(if ok { GREEN } else { AMBER }, if ok { yes } else { no });
                 }
+                if !p.note.is_empty() {
+                    ui.label(RichText::new(format!("The plugin says: {}.", p.note)).color(MUTED).size(12.0));
+                }
                 ui.label(match core.obs.step {
                     Some((l, _)) => format!("Step size on the panel: {}", fmt_step(l)),
                     None => "No step size found in the panel text".into(),
@@ -988,6 +1013,122 @@ impl App {
                 ui.label("AI address");
                 ui.add(egui::TextEdit::singleline(&mut s.ai_url).desired_width(240.0));
             });
+        });
+    }
+
+    fn share(&mut self, core: &mut Core, source: Option<Source>) {
+        self.cfg.use_discord = false;
+        core.use_share(source.map(Capture::start), self.cfg.table, self.cfg.banner);
+    }
+
+    /// Choose a stream that Discord knows about.
+    fn discord_source(&mut self, ui: &mut Ui, core: &mut Core) {
+        let streams = core.plugin.as_ref().map(|p| p.streams.clone()).unwrap_or_default();
+        if streams.is_empty() {
+            ui.label(
+                RichText::new("No streams seen in Discord. This needs the R08Twin plugin.").color(MUTED).size(12.0),
+            );
+        }
+        for s in &streams {
+            let on = self.cfg.use_discord && self.cfg.discord.as_ref().is_some_and(|d| d.key == s.key);
+            let text = format!("{} in {}{}", s.name, s.channel, if s.watching { "" } else { " (not open in Discord)" });
+            let choose = ui.add_enabled(core.sim.is_none(), egui::Button::selectable(on, text).truncate());
+            if choose.on_hover_text("Read this stream through Discord, without sharing the screen").clicked() && !on {
+                let known = self.cfg.discord.take().filter(|d| d.key == s.key);
+                let chosen = known.unwrap_or_else(|| DiscordStream { key: s.key.clone(), ..Default::default() });
+                let chosen = DiscordStream { name: s.name.clone(), ..chosen };
+                core.use_discord(&chosen);
+                self.cfg.discord = Some(chosen);
+                self.cfg.use_discord = true;
+            }
+        }
+    }
+
+    fn stream_tab(&mut self, ui: &mut Ui, core: &mut Core) {
+        let Some(plugin) = &core.plugin else {
+            ui.label(RichText::new("This needs the R08Twin plugin in Discord; see Setup.").color(MUTED));
+            return;
+        };
+        for s in &plugin.streams {
+            card(ui, &format!("{} in {}", s.name, s.channel), |ui| {
+                if !s.topic.is_empty() {
+                    ui.label(&s.topic);
+                }
+                let mut facts = vec![if s.watching { "open in Discord" } else { "not open in Discord" }.to_owned()];
+                if s.watching {
+                    facts.push(format!("{} watching", s.viewers));
+                    if !matches!(s.state.as_str(), "" | "ACTIVE") {
+                        facts.push(s.state.to_lowercase());
+                    }
+                }
+                let read = self.cfg.discord.as_ref().filter(|d| self.cfg.use_discord && d.key == s.key);
+                if read.is_some() {
+                    facts.push(match core.capture.as_ref().and_then(Capture::frame) {
+                        Some(f) => format!("read at {}×{}", f.w, f.h),
+                        None => "no picture".into(),
+                    });
+                }
+                ui.label(RichText::new(facts.join(", ")).color(MUTED));
+            });
+        }
+        if plugin.streams.is_empty() {
+            card(ui, "No stream", |ui| {
+                ui.label(RichText::new("Nobody is streaming on the robot's server right now.").color(MUTED));
+            });
+        }
+        if !plugin.text.is_empty() {
+            card(ui, "Control panel", |ui| {
+                ui.label(plain(&plugin.text));
+            });
+        }
+        card(ui, "Chat", |ui| {
+            ui.horizontal(|ui| {
+                for (f, name) in [
+                    (ChatFilter::All, "All"),
+                    (ChatFilter::BotsAndStreamers, "Bots and streamers"),
+                    (ChatFilter::Positions, "With positions"),
+                ] {
+                    ui.selectable_value(&mut self.chat_filter, f, name);
+                }
+            });
+            let filter = self.chat_filter;
+            let mut shown = core.chat.newest_first().filter(|m| match filter {
+                ChatFilter::All => true,
+                ChatFilter::BotsAndStreamers => m.bot || m.streamer,
+                ChatFilter::Positions => !m.poses.is_empty(),
+            });
+            let mut target = None;
+            let mut any = false;
+            for m in shown.by_ref().take(100) {
+                any = true;
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    let color = if m.streamer {
+                        YELLOW
+                    } else if m.bot {
+                        GREEN
+                    } else {
+                        TEXT
+                    };
+                    ui.label(RichText::new(&m.author).strong().color(color));
+                    ui.label(RichText::new(format!("{}, {}", m.channel, ago(m.time))).color(MUTED).size(12.0));
+                });
+                ui.label(plain(&m.text));
+                for p in &m.poses {
+                    let parts = (0..6).filter_map(|i| p[i].map(|v| format!("{} {}", AXES[i], fmt_axis(i, v))));
+                    let button = ui.button(format!("Use as target: {}", parts.collect::<Vec<_>>().join("  ")));
+                    if button.on_hover_text("Only fills in the target on the Move tab").clicked() {
+                        target = Some(*p);
+                    }
+                }
+            }
+            if !any {
+                ui.label(RichText::new("Nothing yet.").color(MUTED));
+            }
+            if let Some(t) = target {
+                self.set_fields(&t);
+                self.tab = Tab::Move;
+            }
         });
     }
 
@@ -1034,9 +1175,18 @@ impl App {
                         width: size.x.round() as u32,
                         height: size.y.round() as u32,
                     };
-                    match self.pick {
-                        Pick::Table => (core.table, self.cfg.table) = (Some(r), Some(r)),
-                        Pick::Banner => (core.banner, self.cfg.banner) = (Some(r), Some(r)),
+                    if let Some(s) = self.cfg.discord.as_mut().filter(|_| self.cfg.use_discord) {
+                        s.size = Some([frame.w as u32, frame.h as u32]);
+                        match self.pick {
+                            Pick::Table => s.table = Some(r),
+                            Pick::Banner => s.banner = Some(r),
+                        }
+                        core.use_discord(s);
+                    } else {
+                        match self.pick {
+                            Pick::Table => (core.table, self.cfg.table) = (Some(r), Some(r)),
+                            Pick::Banner => (core.banner, self.cfg.banner) = (Some(r), Some(r)),
+                        }
                     }
                 }
             }
@@ -1119,6 +1269,7 @@ impl App {
                     for (t, name) in [
                         (Tab::Move, "Move"),
                         (Tab::Map, "Map"),
+                        (Tab::Stream, "Stream"),
                         (Tab::Setup, "Setup"),
                         (Tab::Log, "Log"),
                         (Tab::Controller, "Controller"),
@@ -1130,6 +1281,7 @@ impl App {
                 egui::ScrollArea::vertical().id_salt(self.tab as u8).auto_shrink(false).show(ui, |ui| match self.tab {
                     Tab::Move => self.move_tab(ui, core, target),
                     Tab::Map => self.map_tab(ui, core),
+                    Tab::Stream => self.stream_tab(ui, core),
                     Tab::Setup => self.setup_tab(ui, core),
                     Tab::Log => self.log_tab(ui, core),
                     Tab::Controller => {}
@@ -1198,6 +1350,7 @@ impl eframe::App for App {
             self.main_page(ui, &mut core, pose, &target, now);
         }
 
+        core.whole_picture = self.tab == Tab::Setup;
         core.settings = self.cfg.settings.clone();
         core.set_pad_config(&self.cfg.pad);
         self.cfg.level = core.guide.panel.level;
@@ -1216,6 +1369,22 @@ impl eframe::App for App {
 
 fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(0x17, 0x19, 0x1d))).fill(YELLOW)
+}
+
+/// Without the signs that Discord shows as bold, underlined and code.
+fn plain(text: &str) -> String {
+    text.replace("**", "").replace("__", "").replace('`', "")
+}
+
+/// How long ago a Unix time in milliseconds was.
+fn ago(ms: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    match now.saturating_sub(ms) / 60_000 {
+        0 => "just now".into(),
+        m @ 1..60 => format!("{m} min ago"),
+        m @ 60..1440 => format!("{} h ago", m / 60),
+        m => format!("{} days ago", m / 1440),
+    }
 }
 
 fn card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {

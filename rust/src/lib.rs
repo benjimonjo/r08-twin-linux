@@ -2,6 +2,7 @@ pub mod ai;
 pub mod app;
 pub mod bridge;
 pub mod capture;
+pub mod chat;
 pub mod common;
 pub mod config;
 pub mod core;

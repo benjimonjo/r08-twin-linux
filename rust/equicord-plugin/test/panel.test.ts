@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BUTTON_IDS, findElement, findMessage, identify, listButtons, messageText } from "../r08Twin/panel.ts";
+import { BUTTON_IDS, findElement, findMessage, identify, listButtons, messageText, showsLabel } from "../r08Twin/panel.ts";
 
 const btn = (customId: string, label: string) => ({ type: 2, style: 1, customId, label });
 const link = { type: 2, style: 5, url: "https://example.com", label: "Help" };
@@ -44,11 +44,21 @@ test("maps ids to on-screen buttons by position", () => {
 
 test("refuses to guess", () => {
     const why = (labels: string[], id = "move:x_plus") => findElement(page("10", labels).doc, MAIN, id);
-    assert.match(why(["Y+", "X+", "Abort"]) as string, /order/);
-    assert.match(why(["X+", "Y+"]) as string, /different/);
+    assert.match(why(["Y+", "X+", "Abort"]) as string, /not recognised/);
+    assert.match(why(["X+", "Y+"]) as string, /expected 3, found 2/);
+    assert.match(why(["", "", ""]) as string, /not recognised/);
+    assert.match(why(["X+", "Y+", "Abort", "X+", "Y+", "Abort"]) as string, /not recognised/);
     assert.match(why([]) as string, /not on screen/);
     assert.match(why(["X+", "Y+", "Abort"], "zoom:in") as string, /no such/);
     assert.match(findElement(page("99", ["X+"]).doc, MAIN, "move:x_plus") as string, /not on screen/);
+});
+
+test("copes with other buttons around the panel and with spinners", () => {
+    const { doc, buttons } = page("10", ["Open picture", "X+", "", "Abort", "Add reaction"]);
+    assert.equal(findElement(doc, MAIN, "robot:abort"), buttons[3]);
+    assert.equal(findElement(doc, MAIN, "move:y_plus"), buttons[2]);
+    assert.equal(showsLabel(MAIN, "move:y_plus", buttons[2]), false);
+    assert.equal(showsLabel(MAIN, "move:x_plus", buttons[1]), true);
 });
 
 test("link buttons do not shift the others", () => {

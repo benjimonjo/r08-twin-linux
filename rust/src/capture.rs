@@ -17,6 +17,10 @@ use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A picture from Discord counts as live for this long.
+const FEED_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CaptureState {
@@ -42,6 +46,8 @@ struct Shared {
     /// New permission token to remember.
     token: Mutex<Option<String>>,
     stop: AtomicBool,
+    /// When the last picture from Discord came. `None` for other sources.
+    fed: Mutex<Option<Instant>>,
 }
 
 impl Shared {
@@ -51,6 +57,7 @@ impl Shared {
             state: Mutex::new(state),
             token: Mutex::new(None),
             stop: AtomicBool::new(false),
+            fed: Mutex::new(None),
         })
     }
     /// Without a live picture there must be no readings, so `None` also removes the last one.
@@ -90,11 +97,27 @@ impl Capture {
         Self(Shared::new(Some(frame), CaptureState::Running))
     }
 
+    /// Pictures that the Discord plugin sends.
+    pub fn discord() -> (Self, Feed) {
+        let shared = Shared::new(None, CaptureState::Hidden);
+        *shared.fed.lock().unwrap() = Some(Instant::now());
+        (Self(shared.clone()), Feed(shared))
+    }
+
+    /// The pictures come from Discord, each one only once.
+    pub fn is_discord(&self) -> bool {
+        self.0.fed.lock().unwrap().is_some()
+    }
+    fn expired(&self) -> bool {
+        self.0.fed.lock().unwrap().is_some_and(|t| t.elapsed() > FEED_TIMEOUT)
+    }
+
     pub fn frame(&self) -> Option<Arc<Frame>> {
-        self.0.frame.lock().unwrap().clone()
+        // An old picture must not look like a robot that stands still.
+        if self.expired() { None } else { self.0.frame.lock().unwrap().clone() }
     }
     pub fn state(&self) -> CaptureState {
-        self.0.state.lock().unwrap().clone()
+        if self.expired() { CaptureState::Hidden } else { self.0.state.lock().unwrap().clone() }
     }
     pub fn take_token(&self) -> Option<String> {
         self.0.token.lock().unwrap().take()
@@ -104,6 +127,43 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.0.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Where the bridge puts the pictures from Discord.
+#[derive(Clone)]
+pub struct Feed(Arc<Shared>);
+
+impl Feed {
+    /// Take in a message from the plugin (see `picture.ts`). Parts that it does not contain stay as they were.
+    pub fn put(&self, data: &[u8]) -> Option<()> {
+        let number = |i: usize| Some(u32::from_le_bytes(data.get(i * 4..i * 4 + 4)?.try_into().ok()?) as usize);
+        let (w, h, count) = (number(0)?, number(1)?, number(2)?);
+        if w == 0 || h == 0 || w > 8192 || h > 8192 || count > 8 {
+            return None;
+        }
+        let mut frame = match &*self.0.frame.lock().unwrap() {
+            Some(old) if (old.w, old.h) == (w, h) => Frame::clone(old),
+            _ => Frame { w, h, bgra: vec![0; w * h * 4] },
+        };
+        let mut at = (3 + count * 4) * 4;
+        for part in 0..count {
+            let [x, y, pw, ph] = [0, 1, 2, 3].map(|i| number(3 + part * 4 + i));
+            let (x, y, pw, ph) = (x?, y?, pw?, ph?);
+            if pw == 0 || x + pw > w || y + ph > h {
+                return None;
+            }
+            for (row, pixels) in data.get(at..at + pw * ph * 4)?.chunks_exact(pw * 4).enumerate() {
+                let start = ((y + row) * w + x) * 4;
+                for (to, p) in frame.bgra[start..start + pw * 4].chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+                    to.copy_from_slice(&[p[2], p[1], p[0], 255]);
+                }
+            }
+            at += pw * ph * 4;
+        }
+        self.0.publish(Some(frame));
+        *self.0.fed.lock().unwrap() = Some(Instant::now());
+        Some(())
     }
 }
 

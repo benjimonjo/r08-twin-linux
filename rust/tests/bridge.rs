@@ -1,8 +1,10 @@
 //! The local socket, driven by a stand-in for the Discord plugin.
 use r08_twin::bridge::{Bridge, BridgeEvent};
 use r08_twin::common::Settings;
+use r08_twin::config::DiscordStream;
 use r08_twin::core::Core;
 use r08_twin::guide::Mode;
+use r08_twin::reader::Region;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::net::TcpStream;
@@ -49,6 +51,34 @@ fn only_discord_may_connect() {
     let _ws = discord(b.port);
     assert_eq!(wait(&b, 1), [BridgeEvent::Connected]);
     assert!(discord(b.port).read().unwrap().is_close(), "second client is turned away");
+}
+
+#[test]
+fn a_window_with_the_panel_takes_over_from_one_without() {
+    let b = Bridge::start(0).unwrap();
+    let with_panel = || {
+        let mut req = format!("ws://127.0.0.1:{}/?panel=1", b.port).into_client_request().unwrap();
+        req.headers_mut().insert("origin", "https://discord.com".parse().unwrap());
+        let s = TcpStream::connect(("127.0.0.1", b.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tungstenite::client(req, s).unwrap().0
+    };
+    let mut plain = discord(b.port);
+    assert_eq!(wait(&b, 1), [BridgeEvent::Connected]);
+    let mut shows = with_panel();
+    assert_eq!(wait(&b, 2), [BridgeEvent::Disconnected, BridgeEvent::Connected]);
+    assert!(plain.read().unwrap().is_close());
+    // It keeps the connection against both kinds.
+    assert!(with_panel().read().unwrap().is_close());
+    assert!(discord(b.port).read().unwrap().is_close());
+    b.press("X+").unwrap();
+    assert_eq!(hear(&mut shows)["custom_id"], "move:x_plus");
+    // Until its panel is gone.
+    say(&mut shows, json!({"type": "status", "main": false, "note": "not on screen"}));
+    let [BridgeEvent::Status(s)] = &wait(&b, 1)[..] else { panic!() };
+    assert_eq!((s.main, s.note.as_str()), (false, "not on screen"));
+    let _next = with_panel();
+    assert_eq!(wait(&b, 2), [BridgeEvent::Disconnected, BridgeEvent::Connected]);
 }
 
 #[test]
@@ -131,4 +161,67 @@ fn plugin_and_app_agree_on_button_ids() {
     let plugin: BTreeSet<&str> = list.split('"').skip(1).step_by(2).collect();
     let app: BTreeSet<&str> = r08_twin::panel::BUTTONS.iter().map(|(_, id)| *id).collect();
     assert_eq!(plugin, app);
+}
+
+#[test]
+fn reads_a_stream_and_chat_through_the_plugin() {
+    let mut core = Core::new(Settings::default(), 2);
+    core.bridge = Some(Bridge::start(0).unwrap());
+    let table = Region { left: 2, top: 1, width: 2, height: 1 };
+    let stream =
+        DiscordStream { key: "guild:1:2:3".into(), size: Some([6, 4]), table: Some(table), ..Default::default() };
+    core.use_discord(&stream);
+    let mut ws = discord(core.bridge.as_ref().unwrap().port);
+    let until = |core: &mut Core, done: &dyn Fn(&Core) -> bool| {
+        let t = Instant::now();
+        while !done(core) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            core.tick(0.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until(&mut core, &|c| c.plugin.is_some());
+    let wish = hear(&mut ws);
+    assert_eq!(
+        (&wish["type"], &wish["stream"], &wish["size"], &wish["regions"]),
+        (&json!("watch"), &json!("guild:1:2:3"), &json!([6, 4]), &json!([[2, 1, 2, 1]]))
+    );
+
+    let picture = |numbers: &[u32], pixels: &[u8]| {
+        let head = numbers.iter().flat_map(|n| n.to_le_bytes());
+        Message::binary(head.chain(pixels.iter().copied()).collect::<Vec<u8>>())
+    };
+    // Damaged ones are left out.
+    for (numbers, len) in [(&[6, 4, 1, 5, 1, 2, 1][..], 8), (&[6, 4, 1, 2, 1, 2, 1], 7), (&[6], 0), (&[6, 4, 9], 0)] {
+        ws.send(picture(numbers, &vec![9; len])).unwrap();
+    }
+    ws.send(picture(&[6, 4, 1, 2, 1, 2, 1], &[1, 2, 3, 0, 4, 5, 6, 0])).unwrap();
+    until(&mut core, &|c| c.capture.as_ref().unwrap().frame().is_some());
+    let frame = core.capture.as_ref().unwrap().frame().unwrap();
+    assert_eq!((frame.w, frame.h), (6, 4));
+    assert_eq!([frame.pixel(2, 1), frame.pixel(3, 1), frame.pixel(4, 1)], [[1, 2, 3], [4, 5, 6], [0, 0, 0]]);
+    // Without new pictures there must soon be no reading.
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(core.capture.as_ref().unwrap().frame().is_none());
+
+    core.whole_picture = true;
+    core.tick(0.0);
+    assert_eq!(hear(&mut ws)["regions"], json!([]));
+    core.use_share(None, None, None);
+    core.tick(0.0);
+    assert_eq!(hear(&mut ws)["stream"], Value::Null);
+
+    say(
+        &mut ws,
+        json!({"type": "chat", "messages": [{"id": "5", "author": "A", "text": "X 1 Y 2"}, {"id": "6", "text": "hi"}]}),
+    );
+    say(&mut ws, json!({"type": "chat_deleted", "id": "6"}));
+    say(
+        &mut ws,
+        json!({"type": "status", "main": true, "streams": [{"key": "guild:1:2:3", "name": "S", "viewers": 7}]}),
+    );
+    until(&mut core, &|c| c.plugin.as_ref().unwrap().main);
+    let chat: Vec<_> = core.chat.newest_first().collect();
+    assert_eq!((chat.len(), chat[0].author.as_str(), chat[0].poses.len()), (1, "A", 1));
+    assert_eq!(core.plugin.as_ref().unwrap().streams[0].viewers, 7);
 }
