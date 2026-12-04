@@ -142,7 +142,7 @@ impl Renderer {
                 draw(&self.objects, glow::TRIANGLES);
             }
             let draw_robot = |q: &Joints| {
-                for (link, frame) in self.links.iter().zip(&forward(q).frames) {
+                for (link, frame) in self.links.iter().zip(&model::part_frames(&forward(q))) {
                     set_model(frame);
                     draw(link, glow::TRIANGLES);
                 }

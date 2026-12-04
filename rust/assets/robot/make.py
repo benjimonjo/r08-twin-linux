@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Make the decals and covers of the real robot, as photos of the stream show them.
     python3 rust/assets/robot/make.py
-Needs numpy and opencv-python.  Writes link1.ply, link2.ply and link3.ply next to this file: extra triangles for those
-links, in the links' own frames (mm).  Faces that share a corner are shaded as one smooth surface.  stencil.png holds the letters R, 0 and 8, traced from a photo.
+Needs numpy and opencv-python.  Writes link1.ply, link2.ply, link3.ply and balancer.ply next to this file: extra triangles for those
+parts, in the parts' own frames (mm).  Faces that share a corner are shaded as one smooth surface.  stencil.png holds the letters R, 0 and 8, traced from a photo.
 The covers are soft and only known from two pictures, so their shapes are approximate."""
 import os, re
 import cv2, numpy as np
@@ -276,8 +276,8 @@ def forearm():
 def turntable():
     m = Mesh()
     # Outline of the tarp from the right: x, height of its top, height of its hem.
-    line = np.array([(-640, 80, 20), (-560, 150, -110), (-475, 205, -270), (-380, 250, -330), (-260, 280, -318), (-120, 246, -300), (20, 190, -290),
-                     (150, 238, -268), (260, 250, -250), (340, 205, -236), (414, 150, -226)], float)
+    line = np.array([(-700, 130, -225), (-610, 185, -290), (-500, 225, -325), (-390, 256, -335), (-260, 280, -318), (-120, 246, -300), (20, 190, -290),
+                     (150, 238, -268), (260, 250, -250), (340, 205, -236), (414, 158, -226)], float)
     N, M = 92, 84
     xs = np.linspace(line[0, 0], line[-1, 0], N)
     curve = smooth_path(line, 10)
@@ -285,11 +285,13 @@ def turntable():
     folds, fine = noise((N, M), 7), noise((N, M), 2.2)
     P = np.zeros((N, M, 3))
     for i, x in enumerate(xs):
-        back = np.clip((-60 - x) / 160, 0, 1); back = back * back * (3 - 2 * back)      # 1 behind the arm, where it also covers the left side
-        tail = np.clip((-380 - x) / 260, 0, 1)
+        # The balancing cylinder is on the left and swings with the arm, so this sheet stays right of it, and closer to it behind.
+        # `balancer` makes the piece on top of it.  A flap closes the gap between the two.
+        tail = np.clip((-330 - x) / 340, 0, 1); near = 1 - .62 * tail * tail * (3 - 2 * tail)
         T, H = top[i], hem[i]
-        inner = [(8 + 412 * back * (1 - .75 * tail), T - 25 - 330 * back * (1 - .7 * tail)), (0 + 250 * back * (1 - .7 * tail), T - 12 - 120 * back * (1 - .5 * tail))]
-        path = np.array(inner + [(-40, T), (-190, T - 22), (-322, T - 95 * (1 - .5 * tail)), (-350, (T + H) / 2 - 10), (-372 - 25 * np.sin(x / 70), H)])
+        flap = 150 * np.clip((-130 - x) / 120, 0, 1)
+        path = np.array([(8, T - 25 - flap), (2, T - 12 - flap * .3), (-40 * near, T), (-190 * near, T - 22), (-322 * near, T - 95), (-350 * near, (T + H) / 2 - 10),
+                         ((-372 - 25 * np.sin(x / 70)) * near, H)])
         c = smooth_path(path, 8)
         d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(c, axis=0), axis=1))]
         s = np.linspace(0, d[-1], M)
@@ -300,11 +302,40 @@ def turntable():
         # Folds run down the sheet and open towards the hem.
         pleat = 20 * np.sin(x / 46 + 2.2 * w + 1.5 * np.sin(x / 150)) * np.clip((w - .5) * 2, 0, 1)
         yz = yz + out * np.abs(14 + 18 * folds[i] + 4 * fine[i] + pleat)[:, None]
-        P[i] = np.c_[np.full(M, x), yz]
+        P[i] = np.c_[np.full(M, x), np.minimum(yz[:, 0], 14), yz[:, 1]]
     rust = np.clip(noise((N, M), 6) * 1.2 - .35, 0, 1)[..., None]
     shade = 9 * noise((N, M), 4)[..., None]
     m.grid(P, (np.asarray(TARP, float) + shade) * (1 - .55 * rust) + np.array((98, 78, 70.)) * .55 * rust)
     m.save("link1")
 
 
-turntable(); upper_arm(); forearm()
+# ---------------------------------------------------------------- balancing cylinder: x to its rod, y to the left, z up, from the pin it turns on
+def balancer():
+    m = Mesh()
+    N, M = 84, 80
+    # Along the top to the rear end, and from there down behind it.
+    s = np.linspace(0, 1, N); far = np.clip(s / .6, 0, 1); down = np.clip((s - .56) / .44, 0, 1)
+    xs = 235 - 590 * far - 45 * np.sin(np.pi / 2 * np.clip(down * 2, 0, 1)) - 25 * down
+    caps = 190 - 440 * down ** 1.3
+    P = np.zeros((N, M, 3))
+    for i, (x, cap) in enumerate(zip(xs, caps)):
+        hem = -125 + 28 * np.sin(x / 48) - 70 * far[i]
+        c = smooth_path(np.array([(-45, 112), (15, 158), (100, 178), (189, 182), (280, 172), (362, 118), (412, 40), (424, -50), (430, hem)], float), 8)
+        d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(c, axis=0), axis=1))]; t = np.linspace(0, d[-1], M)
+        y, z = np.interp(t, d, c[:, 0]), np.interp(t, d, c[:, 1])
+        # In front the turntable comes close on the right; behind, the sheet reaches over to the main one.
+        y = np.maximum(y, -45 + 115 * np.clip((x + 50) / 80, 0, 1)) - 150 * np.clip(down[i] * 4, 0, 1) * np.clip((60 - y) / 105, 0, 1)
+        z = -14 * np.log(np.exp(-z / 14) + np.exp(-cap / 14))                                  # the lower of both, with a round edge
+        P[i] = np.c_[np.full(M, x), y, z]
+    normal = np.cross(np.gradient(P, axis=0), np.gradient(P, axis=1))
+    normal /= np.linalg.norm(normal, axis=2)[..., None] + 1e-9
+    normal *= np.sign((normal * (P - (-40, 189, -40))).sum(2))[..., None]
+    w = np.linspace(0, 1, M)[None]
+    pleat = 14 * np.sin(xs[:, None] / 40 + 2 * w) * np.clip((w - .6) * 2.5, 0, 1) + 16 * np.sin(w * 26 + 2 * s[:, None]) * down[:, None]
+    P += normal * np.abs(10 + 13 * noise((N, M), 6) + 3 * noise((N, M), 2.2) + pleat)[..., None]
+    rust = np.clip(noise((N, M), 6) * 1.2 - .35, 0, 1)[..., None]
+    m.grid(P, (np.asarray(TARP, float) + 9 * noise((N, M), 4)[..., None]) * (1 - .55 * rust) + np.array((98, 78, 70.)) * .55 * rust)
+    m.save("balancer")
+
+
+turntable(); upper_arm(); forearm(); balancer()

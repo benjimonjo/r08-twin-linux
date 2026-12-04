@@ -1,6 +1,6 @@
 //! Geometry to draw: robot links, tool, mapped objects, floor, and the orbit camera. No OpenGL here.
 use crate::common::INCH;
-use crate::kinematics::{SPIKES_IN, world_origin, world_to_base};
+use crate::kinematics::{Fk, SPIKES_IN, world_origin, world_to_base};
 use crate::objects::Object;
 use nalgebra::{Matrix4, Vector3};
 
@@ -23,7 +23,10 @@ const STEEL: [u8; 3] = [0xa8, 0xa0, 0x8e];
 const RED: [u8; 3] = [0xb8, 0x32, 0x32];
 const SEG: usize = 24;
 
-static LINKS: [&[u8]; 7] = [
+/// Joint frames, then the cylinder that balances the upper arm's weight, and its rod.
+pub const PARTS: usize = 9;
+
+static MESHES: [&[u8]; PARTS] = [
     include_bytes!("../../robot_files/meshes/link0_base.ply"),
     include_bytes!("../../robot_files/meshes/link1.ply"),
     include_bytes!("../../robot_files/meshes/link2.ply"),
@@ -31,21 +34,43 @@ static LINKS: [&[u8]; 7] = [
     include_bytes!("../../robot_files/meshes/link4.ply"),
     include_bytes!("../../robot_files/meshes/link5.ply"),
     include_bytes!("../../robot_files/meshes/link6.ply"),
+    include_bytes!("../../robot_files/meshes/balancer_cylinder.ply"),
+    include_bytes!("../../robot_files/meshes/balancer_rod.ply"),
 ];
 
-/// Decals and covers for links 1 to 3, made by `assets/robot/make.py` from photos of the robot.
-static EXTRAS: [&[u8]; 3] = [
-    include_bytes!("../assets/robot/link1.ply"),
-    include_bytes!("../assets/robot/link2.ply"),
-    include_bytes!("../assets/robot/link3.ply"),
+/// Decals and covers with the number of their part, made by `assets/robot/make.py` from photos of the robot.
+static EXTRAS: [(usize, &[u8]); 4] = [
+    (1, include_bytes!("../assets/robot/link1.ply")),
+    (2, include_bytes!("../assets/robot/link2.ply")),
+    (3, include_bytes!("../assets/robot/link3.ply")),
+    (7, include_bytes!("../assets/robot/balancer.ply")),
 ];
 
-/// Triangles for each joint frame (0 = base .. 6 = flange), in that frame's coordinates.
-pub fn robot_parts() -> [Vec<Vertex>; 7] {
-    let mut parts = LINKS.map(|b| parse_ply(b, false).expect("bundled meshes are valid"));
+/// The pins that the balancing cylinder and its rod turn on: behind joint 2 in frame 1, and on the upper arm in frame 2.
+/// Both are measured from the meshes, and the parts' own origins are on them.
+const CYLINDER_PIN: V3 = V3::new(-0.308, 0.0, 0.0);
+const ROD_PIN: V3 = V3::new(-0.0038, -0.215, 0.0);
+
+/// Where the parts from [`robot_parts`] are: 0 = base .. 6 = flange, then the balancing cylinder and its rod.
+pub fn part_frames(fk: &Fk) -> [Matrix4<f64>; PARTS] {
+    let f = &fk.frames;
+    let turntable = f[1].try_inverse().expect("a frame can be inverted");
+    let pin = (turntable * f[2] * ROD_PIN.push(1.0)).xyz();
+    // Both lie along the line between the pins, which are parallel to Y.
+    let x = V3::new(pin.x - CYLINDER_PIN.x, 0.0, pin.z - CYLINDER_PIN.z).normalize();
+    let along = |at: V3| {
+        let columns = [x.push(0.0), V3::y().push(0.0), x.cross(&V3::y()).push(0.0), V3::new(at.x, 0.0, at.z).push(1.0)];
+        f[1] * Matrix4::from_columns(&columns)
+    };
+    [f[0], f[1], f[2], f[3], f[4], f[5], f[6], along(CYLINDER_PIN), along(pin)]
+}
+
+/// Triangles of each part, in the coordinates of its frame from [`part_frames`].
+pub fn robot_parts() -> [Vec<Vertex>; PARTS] {
+    let mut parts = MESHES.map(|b| parse_ply(b, false).expect("bundled meshes are valid"));
     cylinder(&mut parts[0], V3::new(0.0, 0.0, 0.002), V3::new(0.0, 0.0, 0.012), 0.028, 0.028, RED);
-    for (part, extra) in parts[1..].iter_mut().zip(EXTRAS) {
-        part.extend(parse_ply(extra, true).expect("bundled meshes are valid"));
+    for (part, extra) in EXTRAS {
+        parts[part].extend(parse_ply(extra, true).expect("bundled meshes are valid"));
     }
     tool(&mut parts[6]);
     parts
@@ -354,6 +379,37 @@ mod tests {
         let fk = crate::kinematics::forward(&[0.0; 6]);
         let p = fk.frames[6] * V3::from(lowest.pos.map(|v| v as f64)).push(1.0);
         assert!((p.xyz() - fk.tip).norm() < 0.002);
+    }
+
+    #[test]
+    fn the_balancing_rod_stays_on_its_pin_and_in_the_cylinder() {
+        let (lo, hi) = crate::kinematics::joint_limits_deg();
+        let ends = |part: &[Vertex]| {
+            let x = part.iter().map(|v| v.pos[0] as f64);
+            (x.clone().fold(f64::MAX, f64::min), x.fold(f64::MIN, f64::max))
+        };
+        let parts = robot_parts();
+        // The main cover does not move with the cylinder, so it has to stay beside it.
+        let bare = parse_ply(MESHES[7], false).unwrap();
+        let left_of_cover = parse_ply(EXTRAS[0].1, true).unwrap().iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
+        assert!(bare.iter().all(|v| v.pos[1] > left_of_cover));
+        let (cylinder, rod) = (ends(&bare), ends(&parts[8]));
+        for j2 in lo[1] as i32..=hi[1] as i32 {
+            let fk = crate::kinematics::forward(&[0.7, (j2 as f64).to_radians(), 0.3, 0.0, 0.0, 0.0]);
+            let at = part_frames(&fk);
+            let on_arm = fk.frames[2] * ROD_PIN.push(1.0);
+            let eye = at[8] * V3::zeros().push(1.0);
+            let off = eye - on_arm;
+            assert!(off.norm() < 1e-9, "J2 {j2}: {off}");
+            assert!((at[7].fixed_view::<3, 3>(0, 0).determinant() - 1.0).abs() < 1e-9);
+            let seen = at[7].try_inverse().unwrap() * eye;
+            assert!(seen.y.abs() < 1e-9 && seen.z.abs() < 1e-9, "the rod is not in line at J2 {j2}");
+            let tip = seen.x + rod.0;
+            assert!(
+                tip > cylinder.0 && tip < cylinder.1,
+                "J2 {j2}: the rod ends at {tip}, the cylinder is {cylinder:?}"
+            );
+        }
     }
 
     #[test]
