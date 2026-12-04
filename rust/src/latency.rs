@@ -3,7 +3,7 @@
 //! The delay runs from the press to the first sign of the robot moving (banner or numbers), so it covers the bot, the
 //! stream and reading the picture. Only a press on a robot at rest, with no other press in between, gives a sample.
 use crate::panel::moves_robot;
-use crate::planner::{read_res, step_value};
+use crate::planner::shows;
 use crate::reader::Observation;
 use std::collections::VecDeque;
 
@@ -42,7 +42,7 @@ pub struct Latency {
 pub fn visible(button: &str, level: usize, has_banner: bool) -> bool {
     let axis =
         button.get(..button.len().saturating_sub(1)).and_then(|n| crate::common::AXES.iter().position(|a| *a == n));
-    moves_robot(button) && (has_banner || axis.is_some_and(|a| step_value(level, a) >= 2.5 * read_res(a)))
+    moves_robot(button) && (has_banner || axis.is_some_and(|a| shows(level, a)))
 }
 
 impl Latency {

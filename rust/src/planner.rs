@@ -17,6 +17,20 @@ pub fn read_res(axis: usize) -> f64 {
     if axis < 3 { 0.1 } else { 1.0 }
 }
 
+/// Does the read-out show that one step of this size worked?
+pub fn shows(level: usize, axis: usize) -> bool {
+    step_value(level, axis) >= 2.0 * read_res(axis)
+}
+
+/// Finest step size worth using for an axis. Turns are only shown in whole degrees, so they stop at the first step that
+/// gets within the tolerance: 2° for a tolerance of 1°. Smaller ones cost presses without a visible result.
+fn finest(axis: usize, tol: f64) -> usize {
+    if axis < 3 {
+        return N_LEVELS - 1;
+    }
+    (0..N_LEVELS).find(|&l| step_value(l, axis) <= 2.0 * tol).unwrap_or(N_LEVELS - 1).clamp(3, 4)
+}
+
 fn lattice(axis: usize) -> f64 {
     if axis < 3 { 0.05 } else { 0.1 }
 }
@@ -54,7 +68,7 @@ impl Press {
     }
 }
 
-/// Share of the tolerance that a plan may be off. The rest is for the rounding of the read-out.
+/// Share of the position tolerance that a plan may be off. The rest is for the rounding of the read-out.
 const USE_OF_TOLERANCE: f64 = 0.6;
 /// Moves of this size (inches, degrees) count as equally far.
 const EQUALLY_FAR: (f64, f64) = (36.0, 90.0);
@@ -135,13 +149,18 @@ pub fn plan_presses(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
 }
 
 pub fn plan_variant(cur: &Pose, target: &Target, panel_level: usize, s: &Settings, v: Variant) -> Vec<Press> {
+    let tol = |ax: usize| if ax < 3 { s.pos_tol } else { s.ang_tol };
     let deltas: Vec<(usize, i64, i64)> = (0..6)
         .filter_map(|ax| {
             let d = axis_delta(ax, cur[ax], target[ax].filter(|t| t.is_finite())?);
-            let tol = if ax < 3 { s.pos_tol } else { s.ang_tol };
-            let n = (d / lattice(ax)).round_ties_even() as i64;
-            let slack = (tol * USE_OF_TOLERANCE / lattice(ax)) as i64;
-            (d.abs() > tol && n != 0).then_some((ax, n, slack))
+            // For turns in whole degrees, like the read-out: half a degree too far can look like a whole one.
+            let (n, slack) = if ax < 3 {
+                ((d / lattice(ax)).round_ties_even(), tol(ax) * USE_OF_TOLERANCE / lattice(ax))
+            } else {
+                (d.round_ties_even() / lattice(ax), tol(ax).floor() / lattice(ax))
+            };
+            let (n, slack) = (n.round() as i64, (slack + 1e-9) as i64);
+            (d.abs() > tol(ax) && n != 0).then_some((ax, n, slack))
         })
         .collect();
     if deltas.is_empty() {
@@ -164,6 +183,10 @@ pub fn plan_variant(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
         }
         let mut counts = Vec::new();
         for &(ax, d, slack) in &deltas {
+            let fine = fine.min(finest(ax, tol(ax)));
+            if coarse > fine {
+                continue 'range;
+            }
             let coins: Vec<i64> = (coarse..=fine).map(|l| (step_value(l, ax) / lattice(ax)).round() as i64).collect();
             let Some(c) = min_press_counts(d, slack, &coins, v.overshoot) else { continue 'range };
             let mut per_level = [0; N_LEVELS];
@@ -262,8 +285,8 @@ mod tests {
                 }
                 for axis in 0..6 {
                     let off = target[axis].map_or(0.0, |t| axis_delta(axis, at[axis], t));
-                    let tol = if axis < 3 { 0.15 } else { 1.0 };
-                    assert!(off.abs() <= tol * USE_OF_TOLERANCE + 1e-9, "{} is {off} off", AXES[axis]);
+                    let tol = if axis < 3 { 0.15 * USE_OF_TOLERANCE } else { 1.0 };
+                    assert!(off.abs() <= tol + 1e-9, "{} is {off} off", AXES[axis]);
                 }
             }
         }
@@ -303,5 +326,31 @@ mod tests {
         let n = text([Some(-87.35), Some(93.65), Some(88.85), Some(1.0), Some(87.0), Some(-133.0)], 5).len();
         eprintln!("{:?}", t.elapsed());
         assert!(n > 0 && t.elapsed().as_millis() < 100);
+    }
+
+    #[test]
+    fn turns_use_no_steps_that_the_read_out_cannot_show() {
+        for (tol, finest) in [(1.0, 3), (3.0, 3), (0.5, 4)] {
+            let s = Settings { ang_tol: tol, ..Settings::default() };
+            for (d, level) in (-179..=180).flat_map(|d| (0..N_LEVELS).map(move |l| (d, l))) {
+                // The fine X move makes small steps available.
+                for x in [None, Some(60.35)] {
+                    let target = [x, None, None, None, None, Some(d as f64)];
+                    let plan = plan_presses(&[60.0, 0.0, -18.0, 180.0, 0.0, 0.0], &target, level, &s);
+                    let mut end = 0.0;
+                    for p in &plan {
+                        if let Press::Jog { axis: 5, positive, level } = *p {
+                            assert!(level <= finest, "{d}° with tolerance {tol}: {}", describe_plan(&plan));
+                            end += step_value(level, 5) * if positive { 1.0 } else { -1.0 };
+                        }
+                    }
+                    // The numbers must be within the tolerance wherever in its degree the robot started.
+                    for start in [-0.49, 0.0, 0.49] {
+                        let off = axis_delta(5, (start + end).round(), d as f64);
+                        assert!(off.abs() <= tol, "{d}° ends {off}° off: {}", describe_plan(&plan));
+                    }
+                }
+            }
+        }
     }
 }

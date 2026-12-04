@@ -14,6 +14,8 @@ const GATE_CONFIRM: u32 = 3;
 const CHANGED_FRACTION: f64 = 0.012;
 const FORCE_REREAD_S: f64 = 3.0;
 const MAX_FAILS: u32 = 4;
+/// Two readings in a row this close (inches, degrees) can be a number that is changing.
+const NEAR: (f64, f64) = (2.5, 8.0);
 
 /// Rectangle in frame pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,22 +137,32 @@ impl CellState {
             let Some(last) = self.value else { return };
             let off = |c: f64| axis_delta(i, last, c).abs();
             v = if off(v) <= off(-v) { v } else { -v };
-            if off(v) > if i < 3 { 2.5 } else { 8.0 } {
+            if off(v) > if i < 3 { NEAR.0 } else { NEAR.1 } {
                 return;
             }
         }
         self.text = r.text.clone();
+        if self.accept(i, v) && self_learn {
+            bank.learn_from(&r);
+        }
+    }
+
+    /// Take in a reading. True if it confirmed a new value.
+    fn accept(&mut self, i: usize, v: f64) -> bool {
         let same = |a: Option<f64>| a.is_some_and(|a| (a - v).abs() < 1e-6);
+        let near = if i < 3 { NEAR.0 } else { NEAR.1 };
         if same(self.value) {
             self.candidate = None;
         } else if same(self.candidate) {
             (self.value, self.candidate) = (Some(v), None);
-            if self_learn {
-                bank.learn_from(&r);
-            }
+            return true;
+        } else if self.value.is_none() && self.candidate.is_some_and(|c| axis_delta(i, c, v).abs() <= near) {
+            // Lost while the robot moves: no number would come twice until it stops.
+            (self.value, self.candidate) = (Some(v), None);
         } else {
             self.candidate = Some(v);
         }
+        false
     }
 }
 
@@ -317,5 +329,21 @@ mod tests {
         assert_eq!(obs.pose, None, "one scan is not enough");
         reader.scan(&frame, &table, None, 0.1, &mut bank, false, &mut obs);
         assert_eq!(obs.pose, Some([80.7, 27.0, -29.3, -158.0, -29.0, 64.0]));
+    }
+
+    #[test]
+    fn a_number_lost_during_a_turn_comes_back_before_it_ends() {
+        let mut c = CellState::default();
+        c.accept(5, 20.0);
+        assert_eq!(c.value, None, "one reading is not enough");
+        c.accept(5, 90.0);
+        assert_eq!(c.value, None, "nor are two that have nothing to do with each other");
+        c.accept(5, 94.0);
+        assert_eq!(c.value, Some(94.0));
+        // From then on a new number has to come twice again.
+        c.accept(5, 98.0);
+        assert_eq!(c.value, Some(94.0));
+        c.accept(5, 98.0);
+        assert_eq!(c.value, Some(98.0));
     }
 }

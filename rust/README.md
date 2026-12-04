@@ -85,6 +85,9 @@ Moving the robot needs the **Stream Controller** role on its Discord server. The
 role, "Guide me", "Press for me", the panel buttons and the controller are blocked, and a running job stops. Without the plugin
 the app cannot check, and cannot press anything either.
 
+If the numbers cannot be read for a moment, the job pauses without pressing anything and goes on when they are back. **Press for
+me** gives up after 30 s. Turns use no steps below 2° (0.5° if the angle tolerance is under 1°), as the stream shows whole degrees.
+
 **ABORT** stops the job and presses Abort on the panel. If that could not be sent, the Log tab says so in red. It goes
 through Discord, so do not treat it as a safety device.
 

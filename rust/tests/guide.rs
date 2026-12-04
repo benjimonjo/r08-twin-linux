@@ -287,3 +287,59 @@ fn a_manual_timeout_counts_at_once() {
     assert!(!waits(&mut r, 3.0, 2), "turned down while waiting");
     assert!(r.guide.banner.1.contains("no visible effect"), "{}", r.log);
 }
+
+#[test]
+fn small_turns_do_not_get_stuck() {
+    for mode in [Mode::Assist, Mode::Auto] {
+        for (delay, banner) in [(0.0, true), (1.5, true), (6.0, false)] {
+            for turn in [2.0, 3.0, 5.0, 11.0, 35.0] {
+                let mut r = if delay == 0.0 { Rig::new() } else { Rig::lagging(delay, banner) };
+                r.start([None, None, None, None, None, Some(turn)], mode);
+                r.run();
+                let case = format!("{mode:?} {delay} {banner} {turn}\n{}", r.log);
+                assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+                assert!(!r.log.contains("Re-planned"), "{case}");
+                assert!(r.pressed.len() <= 8, "{case}");
+                assert!(!r.log.contains("@0.5") && !r.log.contains("@0.1"), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_notices_when_a_small_turn_had_no_effect() {
+    let mut r = Rig::new();
+    r.sim.ignore = 1;
+    r.sim.level = 3;
+    r.guide.panel.level = 3;
+    r.look();
+    r.start([None, None, None, None, None, Some(4.0)], Mode::Auto);
+    r.run();
+    assert_eq!(r.guide.banner.0, "Needs attention", "{}", r.log);
+    assert_eq!(r.pressed.len(), 1);
+}
+
+#[test]
+fn a_short_loss_of_the_numbers_only_pauses_the_job() {
+    for mode in [Mode::Assist, Mode::Auto] {
+        // Lost at different moments of the job, for longer than the robot needs for a step.
+        for from in [1, 10, 25, 60, 100, 160] {
+            let mut r = Rig::new();
+            r.start([None, None, None, None, None, Some(96.0)], mode);
+            for i in 0..420 {
+                r.sim.visible = !(from..from + 240).contains(&i);
+                let (n, lost) = (r.pressed.len(), !r.obs.fresh(r.now + 0.05) && !r.sim.visible);
+                if let (0, false, Some(b)) = (i % 20, lost, r.guide.expected()) {
+                    r.press(&b);
+                    r.events.push(Event::UserClick(b));
+                }
+                r.step();
+                assert!(!lost || r.pressed.len() == n, "pressed blindly\n{}", r.log);
+            }
+            r.run();
+            let case = format!("{mode:?} {from}\n{}", r.log);
+            assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+            assert!(r.log.contains("readable again") && !r.log.contains("No effect"), "{case}");
+        }
+    }
+}

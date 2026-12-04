@@ -9,7 +9,7 @@ use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis};
 use crate::kinematics::Joints;
 use crate::latency::{UNMEASURED, visible};
 use crate::limits;
-use crate::planner::{Press, describe_plan, fmt_step, read_res, step_value};
+use crate::planner::{Press, describe_plan, fmt_step, read_res, shows, step_value};
 use crate::reader::Observation;
 
 const MAX_RETRIES: u32 = 2;
@@ -24,6 +24,8 @@ const STEP_VERIFY_TIMEOUT: f64 = 3.5;
 const SETTLE_MAX: f64 = 30.0;
 const FINAL_MIN_WAIT: f64 = 0.6;
 const PRESS_REPLY_TIMEOUT: f64 = 5.0;
+/// Auto mode waits this long for a lost read-out to come back. It presses nothing meanwhile.
+const LOST_MAX: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -105,6 +107,10 @@ pub struct Guide {
     retries: u32,
     t_start: f64,
     t_press: f64,
+    /// Since when the numbers cannot be read.
+    lost: Option<f64>,
+    /// How long that was since `t_press`, as nothing could be seen then.
+    blind: f64,
     last_press: f64,
     before: Pose,
     seq_before: u64,
@@ -132,6 +138,8 @@ impl Guide {
             retries: 0,
             t_start: 0.0,
             t_press: 0.0,
+            lost: None,
+            blind: 0.0,
             last_press: f64::NEG_INFINITY,
             before: [0.0; 6],
             seq_before: 0,
@@ -177,6 +185,9 @@ impl Guide {
             self.plan = plan.presses;
             (self.target, self.mode, self.t_start) = (target, mode, now);
             (self.index, self.rounds, self.presses, self.retries) = (0, 0, 0, 0);
+            (self.lost, self.blind) = (None, 0.0);
+            // The first click can come before the next look at the numbers.
+            (self.before, self.seq_before) = (pose, obs.seq);
             let text = format!("Started: {} presses   {}", self.plan.len(), describe_plan(&self.plan));
             self.log(Level::Info, text);
             self.next(now);
@@ -199,11 +210,21 @@ impl Guide {
         }
         if self.active() {
             if let Some(pose) = obs.pose.filter(|_| obs.fresh(now)) {
+                if let Some(since) = self.lost.take() {
+                    self.blind += now - since.max(self.t_press);
+                    self.log(Level::Info, "The numbers are readable again.");
+                }
                 self.poll(now, obs, &pose, s);
-            } else if self.mode == Mode::Auto {
-                self.fail("Lost the number read-out.");
             } else {
-                self.banner.1 = "Waiting for the number table to be readable again".into();
+                if self.lost.is_none() {
+                    self.log(Level::Warn, "Lost the number read-out; waiting for it to come back.");
+                }
+                let since = *self.lost.get_or_insert(obs.t_read);
+                if self.mode == Mode::Auto && now - since > LOST_MAX {
+                    self.fail("Lost the number read-out for too long. Check the robot before going on.");
+                } else {
+                    self.banner.1 = "Waiting for the number table to be readable again".into();
+                }
             }
         }
         std::mem::take(&mut self.out)
@@ -240,6 +261,7 @@ impl Guide {
                     let moves = level.is_none();
                     if moves || self.state != State::Wrong {
                         (self.wrong_moves, self.wait, self.t_press) = (moves, self.motion_wait, now);
+                        self.blind = 0.0;
                     }
                     self.state = State::Wrong;
                     self.out.push(Action::ClearHighlight);
@@ -281,6 +303,7 @@ impl Guide {
             return self.fail("Stopped after too many presses; something is not responding as expected.");
         }
         (self.state, self.t_press, self.last_press) = (State::After, now, now);
+        self.blind = 0.0;
         self.wait = self.motion_wait;
         self.out.push(Action::ClearHighlight);
         self.banner = ("Checking…".into(), format!("waiting for the robot after {}", self.plan[self.index].button()));
@@ -313,7 +336,7 @@ impl Guide {
             }
             State::Wrong => {
                 // Until the stream shows the move, the numbers are from before it.
-                let dt = now - self.t_press;
+                let dt = now - self.t_press - self.blind;
                 let seen = !self.wrong_moves || obs.last_moving > self.t_press || obs.t_change > self.t_press;
                 if dt >= 1.2 && (seen || dt >= self.wait) && self.settled(now, obs, s) {
                     self.replan(now, pose, s, "different button pressed", false);
@@ -328,14 +351,14 @@ impl Guide {
     }
 
     fn poll_after(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
-        let dt = now - self.t_press;
+        let dt = now - self.t_press - self.blind;
         let (axis, positive, level) = match self.plan[self.index] {
             Press::Step { level, .. } => return self.poll_step(now, obs, pose, s, level, dt),
             Press::Jog { axis, positive, level } => (axis, positive, level),
         };
         let expect = step_value(level, axis) * if positive { 1.0 } else { -1.0 };
         let res = read_res(axis);
-        if expect.abs() < 2.5 * res {
+        if !shows(level, axis) {
             // Too small for the read-out to show; the final check covers it.
             let saw_moving = obs.last_moving >= self.t_press;
             let done = if !obs.has_banner {
@@ -497,7 +520,7 @@ impl Guide {
                 self.aim();
             }
         } else {
-            (self.state, self.t_press) = (State::Final, now);
+            (self.state, self.t_press, self.blind) = (State::Final, now, 0.0);
             self.out.push(Action::ClearHighlight);
             self.banner = ("Checking the pose".into(), "comparing the read-out with the target".into());
         }
