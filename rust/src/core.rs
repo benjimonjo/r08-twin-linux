@@ -230,15 +230,41 @@ impl Core {
         }
     }
 
+    /// Is the robot moving, or a press that it did not show yet on its way?
+    fn moving(&self, now: f64) -> bool {
+        self.latency.waiting(now)
+            || self.obs.fresh(now) && (self.obs.busy == Some(true) || now - self.obs.t_change < PAD_SETTLE)
+    }
+
+    /// The controller's "Go": like "Press for me", with the reason on screen if it does not start.
+    pub fn pad_go(&mut self, target: &Result<Target, String>, now: f64) {
+        if self.guide.active() {
+            return self.log(Level::Warn, "Controller: a move is already running.");
+        }
+        let unanswered = self.unanswered.is_some_and(|t| now - t <= PRESS_REPLY_TIMEOUT);
+        let why = match target {
+            Err(e) => e.as_str(),
+            Ok(t) if t.iter().all(Option::is_none) => "There is no target.",
+            Ok(_) if !self.obs.fresh(now) => "The number table is not readable right now.",
+            Ok(_) if unanswered || self.moving(now) => "The robot is still moving.",
+            Ok(t) => match self.press_blocker() {
+                Some(why) => why,
+                None => {
+                    self.pad_stop = true;
+                    return self.start_job(*t, Mode::Auto);
+                }
+            },
+        };
+        self.guide.banner = ("Not started".into(), why.into());
+        self.log(Level::Warn, format!("Controller: move not started. {why}"));
+    }
+
     /// May the controller press a panel button now?
     fn pad_ready(&self, now: f64) -> bool {
         let answered = self.unanswered.is_none_or(|t| now - t > PRESS_REPLY_TIMEOUT);
-        // A press that the stream does not show yet counts as moving.
-        let moving = self.latency.waiting(now)
-            || self.obs.fresh(now) && (self.obs.busy == Some(true) || now - self.obs.t_change < PAD_SETTLE);
         // The plugin refuses presses less than a second apart.
         let interval = self.pad_cfg.repeat.max(1.1);
-        answered && now - self.last_press >= interval && !(self.pad_cfg.wait_idle && moving)
+        answered && now - self.last_press >= interval && !(self.pad_cfg.wait_idle && self.moving(now))
     }
 
     /// One look at the controller. `None`: there is none.
@@ -250,6 +276,7 @@ impl Core {
             }
             let out = logic.update(s, &self.pad_cfg, self.pad_ready(now), now);
             if out.abort {
+                (self.pad.clear, self.pad.go) = (None, None);
                 self.abort();
             } else if let Some(b) = &out.press {
                 let why = if self.guide.active() { Some("Stop the running job first.") } else { self.press_blocker() };
@@ -260,6 +287,12 @@ impl Core {
                     }
                     None => self.send(b),
                 }
+            }
+            if out.clear {
+                (self.pad.clear, self.pad.go) = (Some(now), None);
+            }
+            if out.go {
+                self.pad.go = Some(now);
             }
             self.pad.out = out;
         } else {

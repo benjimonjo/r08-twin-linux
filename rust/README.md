@@ -79,14 +79,20 @@ Open the **Controller** tab and turn on **Use controller**. The picture matches 
 Xbox, Switch Pro) and lights up what you press; click the box next to an input to choose what it does. **Automatic**
 follows the controller you are using.
 
-- **Moves the target only** (default): the sticks move the target pose in the window. Start the move yourself.
+- **Moves the target only** (default): the sticks move the target pose in the window. Press the right stick to start the move.
 - **Presses the panel**: the sticks move the robot, one panel press at a time while you hold them, at most one every
   1.1 s. If several directions are held, the strongest one counts. Nothing is queued: let go and no more presses are sent,
   but a press that was already sent still finishes unless you abort.
 
 By default the left stick moves X and Y, and the right stick moves Z (↕) and turns Za (↔). The shape buttons (A, B, X and Y on
 other controllers) turn Xa and Ya. L1 makes the sticks move the 3D view and R1 makes them turn the tool. The triggers zoom, D-pad up/down changes
-the step size and Options/Menu is ABORT. After changing between these, or after a press was refused, return the stick to the middle
+the step size, D-pad left/right turns Za, and Options/Menu is ABORT.
+
+Create/View/− clears the target, and pressing the right stick (R3) starts the move to it, as **Press for me** does. It starts
+only while no stick or button is moving anything, the robot stands still and the app's window is not hidden; the Move tab says
+why if it does not start. Both are called **Clear** and **Go** in the list, so you can put them on other buttons.
+
+After changing between these, or after a press was refused, return the stick to the middle
 before it jogs again. The controller also works while Discord has the focus.
 
 Touchpad and Mute need SDL's direct access to the controller, which needs the udev rules that come with Steam
@@ -104,7 +110,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | File | Job |
 |---|---|
 | `kinematics.rs` | Forward and inverse kinematics |
-| `planner.rs` | Fewest presses to a target |
+| `planner.rs` | Fewest presses to a target, large steps first |
 | `imgproc.rs`, `digits.rs` | Digit reader |
 | `reader.rs` | Frames to an accepted pose: cell confirmation and speed gate |
 | `latency.rs` | Measures the stream's delay, and how long to wait because of it |

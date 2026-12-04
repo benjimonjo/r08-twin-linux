@@ -260,3 +260,30 @@ fn without_the_role_nothing_moves() {
     say(&mut ws, status("no"));
     until(&mut core, |c| !c.guide.active());
 }
+
+#[test]
+fn the_controller_starts_a_move_only_when_it_can() {
+    use r08_twin::sim::Sim;
+    let mut core = Core::new(Settings::default(), 2);
+    let target = Ok([Some(62.0), None, None, None, None, None]);
+    let now = r08_twin::common::clock;
+    core.pad_go(&target, now());
+    assert!(!core.guide.active() && core.guide.banner.1.contains("not readable"));
+
+    core.sim = Some(Sim::new([60.0, 0.0, -18.0, 180.0, -3.0, 0.0], 3));
+    core.tick(now());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    core.tick(now());
+    core.pad_go(&Ok([None; 6]), now());
+    assert!(!core.guide.active() && core.guide.banner.1.contains("no target"));
+    core.pad_go(&Err("abc is not a number".into()), now());
+    assert!(!core.guide.active() && core.guide.banner.1.contains("abc"));
+    core.pad_go(&target, now());
+    assert!(core.guide.active() && core.guide.mode() == Mode::Auto);
+
+    // Not while the robot still moves.
+    until(&mut core, |c| c.obs.busy == Some(true));
+    core.stop_job();
+    core.pad_go(&target, now());
+    assert!(!core.guide.active() && core.guide.banner.1.contains("still moving"));
+}

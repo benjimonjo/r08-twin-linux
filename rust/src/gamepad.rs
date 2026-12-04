@@ -51,6 +51,10 @@ pub enum Does {
     StepUp,
     StepDown,
     Abort,
+    /// Empty the target fields.
+    Clear,
+    /// Let the app press its way to the target.
+    Go,
     HoldAngle,
     HoldView,
     ZoomIn,
@@ -64,7 +68,7 @@ impl Does {
         [Nothing]
             .into_iter()
             .chain(jogs)
-            .chain([StepUp, StepDown, Abort, HoldAngle, HoldView, ZoomIn, ZoomOut])
+            .chain([StepUp, StepDown, Abort, Clear, Go, HoldAngle, HoldView, ZoomIn, ZoomOut])
             .collect()
     }
     pub fn label(self) -> String {
@@ -74,6 +78,8 @@ impl Does {
             Self::StepUp => "Step+".into(),
             Self::StepDown => "Step−".into(),
             Self::Abort => "ABORT".into(),
+            Self::Clear => "Clear".into(),
+            Self::Go => "Go".into(),
             Self::HoldAngle => "Angle hold".into(),
             Self::HoldView => "View hold".into(),
             Self::ZoomIn => "Zoom in".into(),
@@ -176,8 +182,12 @@ impl Default for PadConfig {
                 (Input::L2Pull, Does::ZoomOut),
                 (Input::R2Pull, Does::ZoomIn),
                 (Input::Start, Does::Abort),
+                (Input::Select, Does::Clear),
+                (Input::R3, Does::Go),
                 (Input::Up, Does::StepUp),
                 (Input::Down, Does::StepDown),
+                (Input::Left, Does::Jog(5, true)),
+                (Input::Right, Does::Jog(5, false)),
                 // The same directions as the left stick has for angles.
                 (Input::West, Does::Jog(3, true)),
                 (Input::East, Does::Jog(3, false)),
@@ -186,10 +196,10 @@ impl Default for PadConfig {
             ]
             .into(),
             sticks: [
-                // Y and the turn around Z count to the left, so right is minus.
-                [s(Axis(1), true), s(Axis(0), false), s(Axis(5), true), s(Axis(2), false)],
+                // The left stick moves the tool as seen from the front, facing the robot.
+                [s(Axis(1), false), s(Axis(0), true), s(Axis(5), true), s(Axis(2), false)],
                 [s(Axis(3), true), s(Axis(4), true), s(Nothing, false), s(Axis(5), false)],
-                [s(OrbitX, true), s(OrbitY, true), s(PanX, false), s(PanY, false)],
+                [s(OrbitX, true), s(OrbitY, false), s(PanX, false), s(PanY, false)],
             ],
             threshold: 0.5,
             repeat: 1.2,
@@ -202,14 +212,26 @@ impl PadConfig {
     /// Saved settings contain the default bindings of their time. Replace those, but nothing the user changed.
     pub fn upgrade(&mut self) {
         let new = Self::default();
-        let mut old = new.clone();
-        for i in [Input::West, Input::East, Input::South, Input::North] {
-            old.buttons.remove(&i);
+        // The second set of defaults, then the first.
+        let mut second = new.clone();
+        for i in [Input::Left, Input::Right, Input::Select, Input::R3] {
+            second.buttons.remove(&i);
         }
-        old.sticks.iter_mut().flatten().for_each(|s| s.invert = false);
-        old.sticks[0][2].to = Drives::Nothing;
-        if (&self.buttons, &self.sticks) == (&old.buttons, &old.sticks) {
+        (second.sticks[0][0].invert, second.sticks[0][1].invert, second.sticks[2][1].invert) = (true, false, true);
+        let mut first = second.clone();
+        for i in [Input::West, Input::East, Input::South, Input::North] {
+            first.buttons.remove(&i);
+        }
+        first.sticks.iter_mut().flatten().for_each(|s| s.invert = false);
+        first.sticks[0][2].to = Drives::Nothing;
+        if [first, second].iter().any(|old| (&self.buttons, &self.sticks) == (&old.buttons, &old.sticks)) {
             (self.buttons, self.sticks) = (new.buttons, new.sticks);
+        }
+        // New functions go on their usual button if nothing was ever chosen for it.
+        for (i, d) in [(Input::Select, Does::Clear), (Input::R3, Does::Go)] {
+            if !self.buttons.values().any(|b| *b == d) {
+                self.buttons.entry(i).or_insert(d);
+            }
         }
     }
 
@@ -277,6 +299,10 @@ pub struct PadOutput {
     /// Panel button to press now.
     pub press: Option<String>,
     pub abort: bool,
+    /// Empty the target fields now.
+    pub clear: bool,
+    /// Start moving to the target now.
+    pub go: bool,
 }
 
 /// What the window needs to know about the controller.
@@ -285,6 +311,9 @@ pub struct Pad {
     pub state: Option<PadState>,
     pub names: Vec<String>,
     pub out: PadOutput,
+    /// When these were asked for. The window does them, because it has the target.
+    pub clear: Option<f64>,
+    pub go: Option<f64>,
     pub error: Option<String>,
 }
 
@@ -358,6 +387,10 @@ impl PadLogic {
         }
         out.jog.iter_mut().chain(&mut out.view).for_each(|v| *v = v.clamp(-1.0, 1.0));
 
+        out.clear = hit(Does::Clear);
+        // Not while the target is still being moved: a stick is easily pressed by accident while it is pushed.
+        out.go = hit(Does::Go) && !out.clear && out.jog == [0.0; 6];
+
         self.armed |= out.jog == [0.0; 6];
         if !self.armed {
             out.jog = [0.0; 6];
@@ -365,6 +398,7 @@ impl PadLogic {
         if out.abort {
             self.disarm();
             out.jog = [0.0; 6];
+            (out.clear, out.go) = (false, false);
             return out;
         }
         if c.mode == PadMode::Target {
@@ -519,9 +553,9 @@ mod tests {
     fn a_held_stick_presses_only_when_ready_and_stops_with_the_stick() {
         let (c, mut l) = (cfg(), PadLogic::default());
         l.update(&pad(REST, &[]), &c, true, 0.0);
-        assert_eq!(l.update(&pad(UP, &[]), &c, true, 0.1).press.as_deref(), Some("X+"));
+        assert_eq!(l.update(&pad(UP, &[]), &c, true, 0.1).press.as_deref(), Some("X-"));
         assert_eq!(l.update(&pad(UP, &[]), &c, false, 0.2).press, None);
-        assert_eq!(l.update(&pad(UP, &[]), &c, true, 1.4).press.as_deref(), Some("X+"));
+        assert_eq!(l.update(&pad(UP, &[]), &c, true, 1.4).press.as_deref(), Some("X-"));
         assert_eq!(l.update(&pad(REST, &[]), &c, true, 1.5).press, None);
         // Below the threshold.
         assert_eq!(l.update(&pad([0.4, -0.4, 0.0, 0.0], &[]), &c, true, 1.6).press, None);
@@ -534,10 +568,10 @@ mod tests {
         let (c, mut l) = (cfg(), PadLogic::default());
         l.update(&pad(REST, &[]), &c, true, 0.0);
         let o = l.update(&pad(UP, &[Input::L1]), &c, true, 0.1);
-        assert_eq!((o.layer, o.press.clone(), o.view[1] < -0.9), (Layer::View, None, true));
+        assert_eq!((o.layer, o.press.clone(), o.view[1] > 0.9), (Layer::View, None, true));
         assert_eq!(l.update(&pad(UP, &[]), &c, true, 0.2).press, None);
         l.update(&pad(REST, &[]), &c, true, 0.3);
-        assert_eq!(l.update(&pad(UP, &[]), &c, true, 0.4).press.as_deref(), Some("X+"));
+        assert_eq!(l.update(&pad(UP, &[]), &c, true, 0.4).press.as_deref(), Some("X-"));
     }
 
     #[test]
@@ -574,7 +608,7 @@ mod tests {
         l.update(&pad(REST, &[]), &c, true, 0.0);
         l.update(&pad(UP, &[Input::Up]), &c, false, 0.1);
         assert_eq!(l.update(&pad(UP, &[Input::Up]), &c, true, 0.9).press.as_deref(), Some("Step+"));
-        assert_eq!(l.update(&pad(UP, &[Input::Up]), &c, true, 2.0).press.as_deref(), Some("X+"));
+        assert_eq!(l.update(&pad(UP, &[Input::Up]), &c, true, 2.0).press.as_deref(), Some("X-"));
         l.update(&pad(REST, &[Input::Down]), &c, false, 3.0);
         assert_eq!(l.update(&pad(REST, &[]), &c, true, 5.0).press, None);
     }
@@ -587,7 +621,30 @@ mod tests {
         assert!(!l.update(&pad(REST, &[Input::Touchpad]), &c, true, 0.1).abort);
         c.mode = PadMode::Target;
         let o = l.update(&pad(UP, &[Input::Up]), &c, true, 0.2);
-        assert_eq!((o.press, o.jog[0]), (None, 1.0));
+        assert_eq!((o.press, o.jog[0]), (None, -1.0));
+    }
+
+    #[test]
+    fn clear_and_go_fire_once_and_go_not_while_jogging() {
+        let (mut c, mut l) = (cfg(), PadLogic::default());
+        for mode in [PadMode::Target, PadMode::Press] {
+            c.mode = mode;
+            let mut at = |sticks, down: &[Input]| {
+                let o = l.update(&pad(sticks, down), &c, false, 0.0);
+                (o.clear, o.go)
+            };
+            at(REST, &[]);
+            assert_eq!(at(REST, &[Input::R3]), (false, true));
+            assert_eq!(at(REST, &[Input::R3]), (false, false), "held");
+            assert_eq!(at(REST, &[Input::Select]), (true, false));
+            at(UP, &[]);
+            assert_eq!(at(UP, &[Input::R3]), (false, false), "the stick is pushed");
+            assert_eq!(at(REST, &[Input::R3]), (false, false), "it must be pressed again");
+            at(REST, &[]);
+            assert_eq!(at(REST, &[Input::R3, Input::Select]), (true, false));
+            at(REST, &[]);
+            assert_eq!(at(REST, &[Input::R3, Input::Start]), (false, false), "abort wins");
+        }
     }
 
     #[test]
@@ -602,10 +659,11 @@ mod tests {
             l.update(&pad(REST, &held), &c, true, 0.0);
             l.update(&pad(sticks, down), &c, true, 0.0).press.unwrap_or_default()
         };
-        assert_eq!([0, 1, 2, 3].map(|s| jog(s, &[])), ["Y-", "X+", "Za-", "Z+"]);
+        assert_eq!([0, 1, 2, 3].map(|s| jog(s, &[])), ["Y+", "X-", "Za-", "Z+"]);
         assert_eq!([0, 1, 2, 3].map(|s| jog(s, &[Input::R1])), ["Xa-", "Ya-", "", "Za+"]);
         let shapes = [Input::West, Input::East, Input::South, Input::North];
         assert_eq!(shapes.map(|b| jog(9, &[b])), ["Xa+", "Xa-", "Ya+", "Ya-"]);
+        assert_eq!([Input::Left, Input::Right].map(|b| jog(9, &[b])), ["Za+", "Za-"]);
     }
 
     #[test]
@@ -622,7 +680,19 @@ mod tests {
         let mut mine = c.clone();
         c.upgrade();
         assert_eq!(c, PadConfig { repeat: 2.0, ..Default::default() });
+        // The second set.
+        [Input::Left, Input::Right, Input::Select, Input::R3].iter().for_each(|i| _ = c.buttons.remove(i));
+        (c.sticks[0][0].invert, c.sticks[0][1].invert, c.sticks[2][1].invert) = (true, false, true);
+        c.upgrade();
+        assert_eq!(c, PadConfig { repeat: 2.0, ..Default::default() });
         mine.buttons.insert(Input::South, Does::ZoomIn);
+        mine.buttons.insert(Input::R3, Does::Nothing);
+        let mut expected = mine.clone();
+        expected.buttons.insert(Input::Select, Does::Clear);
+        mine.upgrade();
+        assert_eq!(mine, expected, "only a button that was never set gets the new function");
+        mine.buttons.insert(Input::Select, Does::Nothing);
+        mine.buttons.insert(Input::Misc, Does::Clear);
         let before = mine.clone();
         mine.upgrade();
         assert_eq!(mine, before);

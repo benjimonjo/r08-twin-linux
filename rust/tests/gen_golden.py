@@ -33,6 +33,8 @@ for k in range(120):
     tgt = [None if rng.random() < .35 else (round(rng.uniform(-60, 80), 1) if a < 3 else float(round(rng.uniform(-180, 180)))) for a in range(6)]
     lv, plus = int(rng.integers(0, 6)), bool(rng.random() < .7)
     plan = planner.plan_presses(cur, tgt, lv, .15, 1.0, plus)
+    levels = [p.level for p in plan if not p.btn.startswith("Step")]
+    if levels != sorted(levels): continue                  # the original may also go from small to large steps, the port never does
     plans.append(dict(cur=cur, tgt=tgt, level=lv, plus=plus, presses=[[p.btn, p.level] for p in plan], text=planner.describe_plan(plan)))
 json.dump(dict(fk=fk, ik=ik, plans=plans), open(os.path.join(OUT, "core.json"), "w"))
 

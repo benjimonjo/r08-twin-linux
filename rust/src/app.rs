@@ -20,6 +20,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
+/// Forget what the controller asked for if the window does not get to it within this time (s).
+const PAD_ASK_KEEP: f64 = 0.6;
 const BG: Color32 = Color32::from_rgb(0x13, 0x15, 0x1a);
 const PANEL: Color32 = Color32::from_rgb(0x19, 0x1c, 0x22);
 const CARD: Color32 = Color32::from_rgb(0x1f, 0x23, 0x2b);
@@ -616,7 +618,7 @@ impl App {
             let color = match title.as_str() {
                 "Target reached" => GREEN,
                 "Needs attention" => RED,
-                "Stopped" => AMBER,
+                "Stopped" | "Not started" => AMBER,
                 _ if running => YELLOW,
                 _ => TEXT,
             };
@@ -1378,8 +1380,19 @@ impl eframe::App for App {
             moving |= off.norm() > 0.005;
         }
         moving |= self.apply_pad(&core, dt);
+        // A hidden window is not drawn. What was asked for meanwhile must not happen once it is shown again.
+        let recent = |asked: Option<f64>| asked.is_some_and(|t| clock() - t < PAD_ASK_KEEP);
+        if recent(core.pad.clear.take()) && !core.guide.active() {
+            self.fields = Default::default();
+            self.pad_target = [None; 6];
+        }
         let target = self.target(pose);
         self.update_ghost(pose, &target);
+        match core.pad.go.take() {
+            Some(t) if recent(Some(t)) => core.pad_go(&target, clock()),
+            Some(_) => core.log(Level::Warn, "Controller: move not started, because this window was hidden."),
+            None => {}
+        }
 
         if self.tab == Tab::Controller {
             self.controller_page(ui, &mut core);

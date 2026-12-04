@@ -1,4 +1,4 @@
-//! Fewest jog-panel presses to move the read-out from one pose to another. Pure logic.
+//! Fewest jog-panel presses to move the read-out from one pose to another, large steps first. Pure logic.
 //!
 //! Positions live on a 0.05 in lattice and angles on a 0.1° lattice; every panel step is a "coin" on it.
 use crate::common::{AXES, Pose, STEP_LEVELS, Settings, Target, UNITS, axis_delta};
@@ -90,6 +90,7 @@ fn step_presses(from: usize, to: usize, plus_larger: bool, out: &mut Vec<Press>)
 }
 
 /// Presses taking the read-out from `cur` to `target`, starting with the panel at `panel_level`.
+/// The steps only ever get smaller, even if the other way round would save a few step-size changes.
 pub fn plan_presses(cur: &Pose, target: &Target, panel_level: usize, s: &Settings) -> Vec<Press> {
     let deltas: Vec<(usize, i64)> = (0..6)
         .filter_map(|ax| {
@@ -121,15 +122,10 @@ pub fn plan_presses(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
             per_level[cutoff..].copy_from_slice(&c);
             counts.push((ax, per_level));
         }
-        let mut levels: Vec<usize> = (0..N_LEVELS).filter(|&l| counts.iter().any(|(_, c)| c[l] != 0)).collect();
+        let levels: Vec<usize> = (0..N_LEVELS).filter(|&l| counts.iter().any(|(_, c)| c[l] != 0)).collect();
         let presses: i64 = counts.iter().flat_map(|(_, c)| c).map(|n| n.abs()).sum();
         let (coarse, fine) = (levels[0], levels[levels.len() - 1]);
-        let coarse_first = panel_level.abs_diff(coarse) + (fine - coarse);
-        let fine_first = panel_level.abs_diff(fine) + (fine - coarse);
-        if fine_first < coarse_first {
-            levels.reverse();
-        }
-        let cost = presses + coarse_first.min(fine_first) as i64;
+        let cost = presses + (panel_level.abs_diff(coarse) + (fine - coarse)) as i64;
         if best.as_ref().is_none_or(|b| cost < b.cost) {
             best = Some(Candidate { cost, counts, levels });
         }
@@ -181,4 +177,40 @@ pub fn describe_plan(plan: &[Press]) -> String {
     })
     .collect::<Vec<_>>()
     .join("  ›  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_only_get_smaller() {
+        let cur = [60.0, 0.0, -18.0, 180.0, -3.0, 0.0];
+        let targets: [Target; 3] = [
+            [Some(48.3), Some(7.2), Some(-10.0), None, Some(20.0), Some(-35.0)],
+            [Some(61.3), None, None, None, None, None],
+            [Some(20.05), Some(-30.4), None, Some(90.0), None, Some(1.5)],
+        ];
+        for target in targets {
+            for panel_level in 0..N_LEVELS {
+                let plan = plan_presses(&cur, &target, panel_level, &Settings::default());
+                let jogs: Vec<usize> = plan
+                    .iter()
+                    .filter_map(|p| if let Press::Jog { level, .. } = p { Some(*level) } else { None })
+                    .collect();
+                assert!(!jogs.is_empty() && jogs.is_sorted(), "panel at {panel_level}: {}", describe_plan(&plan));
+                // It still gets there.
+                let mut at = cur;
+                for p in &plan {
+                    if let Press::Jog { axis, positive, level } = *p {
+                        at[axis] += step_value(level, axis) * if positive { 1.0 } else { -1.0 };
+                    }
+                }
+                for axis in 0..6 {
+                    let off = target[axis].map_or(0.0, |t| axis_delta(axis, at[axis], t));
+                    assert!(off.abs() < 0.06, "{} is {off} off", AXES[axis]);
+                }
+            }
+        }
+    }
 }

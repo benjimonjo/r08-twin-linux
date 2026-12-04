@@ -551,6 +551,6 @@ mod tests {
         assert_eq!(c.button(Input::R1), Does::Jog(5, false));
         click(&mut c, "LX");
         click(&mut c, "Invert");
-        assert!(!c.sticks[0][0].invert);
+        assert!(c.sticks[0][0].invert);
     }
 }
