@@ -1,4 +1,5 @@
 //! Everything the user set up, in `~/.config/r08-twin/config.json`.
+use crate::bindings::Bindings;
 use crate::common::{Pose, Settings};
 use crate::gamepad::PadConfig;
 use crate::objects::Object;
@@ -48,6 +49,8 @@ pub struct Config {
     pub use_discord: bool,
     /// Game controller.
     pub pad: PadConfig,
+    /// Bindings saved under a name.
+    pub pad_sets: Vec<Bindings>,
 }
 
 impl Default for Config {
@@ -64,6 +67,7 @@ impl Default for Config {
             discord: None,
             use_discord: false,
             pad: PadConfig::default(),
+            pad_sets: vec![],
         }
     }
 }
@@ -135,6 +139,7 @@ impl Config {
             use_discord: false,
             // The old mapping uses raw button numbers, which mean something else on every controller.
             pad: PadConfig::default(),
+            pad_sets: vec![],
         })
     }
 }
@@ -156,11 +161,12 @@ mod tests {
             "pipewire_restore_tokens": {"main": "secret"}}"#,
         )
         .unwrap();
-        let c = Config::import_python(&old).unwrap();
+        let mut c = Config::import_python(&old).unwrap();
         assert_eq!((c.settings.settle, c.settings.ocr_fps, c.level), (1.5, 10.0, 4));
         assert_eq!(c.settings.ai_model, Settings::default().ai_model);
         assert_eq!(c.table.unwrap().width, 289);
         assert_eq!((c.banner, c.waypoints.len()), (None, 1));
+        c.pad_sets = vec![Bindings::of(&c.pad, "Mine")];
         c.save(&dir).unwrap();
         assert_eq!(Config::load(&dir).unwrap(), Some(c));
         std::fs::write(dir.join("config.json"), "{").unwrap();

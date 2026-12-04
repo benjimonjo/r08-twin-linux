@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3140"/>
+      <stop offset="1" stop-color="#14161c"/>
+    </linearGradient>
+    <linearGradient id="paint" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd83a"/>
+      <stop offset="1" stop-color="#deb018"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#tile)"/>
+  <!-- the twin -->
+  <g fill="none" stroke="#6aa8ff" stroke-linecap="round" stroke-linejoin="round" opacity=".75">
+    <path d="M82 168 58 66 146 44" stroke-width="20"/>
+    <path d="M146 44V62" stroke-width="20"/>
+  </g>
+  <!-- the arm -->
+  <path d="M36 220q0-30 30-30h40q30 0 30 30z" fill="#3a4150" stroke="#6b7589" stroke-width="4"/>
+  <path d="M86 172 118 96 190 96" fill="none" stroke="#14161c" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="none" stroke="#f2c22a" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M86 172 118 96" stroke-width="38"/>
+    <path d="M118 96H190" stroke-width="32"/>
+  </g>
+  <circle cx="86" cy="172" r="27" fill="#f2c22a"/>
+  <circle cx="86" cy="172" r="11" fill="#14161c"/>
+  <circle cx="118" cy="96" r="25" fill="#f2c22a"/>
+  <circle cx="118" cy="96" r="10" fill="#14161c"/>
+  <!-- wrist, plate and the three spikes -->
+  <path d="M174 96h32v24h-32z" fill="#f2c22a"/>
+  <path d="M170 134h11v46l-5.500 13-5.500-13zM184.500 134h11v24l-5.500 12-5.500-12zM199 134h11v66l-5.500 14-5.500-14z" fill="url(#paint)"/>
+  <rect x="158" y="118" width="64" height="16" rx="5" fill="#d9d5c8"/>
+</svg>

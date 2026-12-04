@@ -1,4 +1,4 @@
-use r08_twin::app;
+use r08_twin::{app, desktop};
 use std::path::PathBuf;
 
 const HELP: &str = "R08 Twin: live 3D twin and jog-panel guide for the R08 robot stream
@@ -8,6 +8,7 @@ Usage: r08-twin [OPTIONS]
   --sim            Use a pretend robot; nothing is sent anywhere
   --image FILE     Read the number table from a picture instead of the screen
   --config DIR     Keep settings in DIR (default: ~/.config/r08-twin)
+  --install        Add the app and its icon to your desktop's menu, then quit
   -h, --help       Show this help";
 
 fn main() -> anyhow::Result<()> {
@@ -19,6 +20,13 @@ fn main() -> anyhow::Result<()> {
             "--sim" => opts.sim = true,
             "--image" => opts.image = Some(path()?),
             "--config" => opts.config_dir = path()?,
+            "--install" => {
+                for file in desktop::install()? {
+                    println!("{}", file.display());
+                }
+                println!("Installed. Run this again if you move the program.");
+                return Ok(());
+            }
             "-h" | "--help" => {
                 println!("{HELP}");
                 return Ok(());

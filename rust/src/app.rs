@@ -1,10 +1,11 @@
 //! The window.
+use crate::bindings::{self, Bindings};
 use crate::capture::{Capture, CaptureState, Source};
 use crate::common::*;
 use crate::config::{self, Config, DiscordStream, Waypoint};
 use crate::core::{self, Core, SharedCore};
 use crate::digits::DigitBank;
-use crate::gamepad::{self, Layer, PadMode};
+use crate::gamepad::{self, Layer, PadConfig, PadMode};
 use crate::guide::{Level, Mode};
 use crate::kinematics::{self as k, IkSolution, Joints};
 use crate::model::{self, Camera};
@@ -13,7 +14,7 @@ use crate::pad_view::PadView;
 use crate::planner::{Press, describe_plan, fmt_step, plan_presses};
 use crate::reader::{Frame, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
-use crate::{ai, bridge::Bridge, sim::Sim, x11};
+use crate::{ai, bridge::Bridge, desktop, sim::Sim, x11};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
 use eframe::egui_glow;
 use std::path::PathBuf;
@@ -41,6 +42,8 @@ pub struct Options {
     pub image: Option<PathBuf>,
     pub config_dir: PathBuf,
 }
+
+type PadSets = (Bindings, Vec<Bindings>);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -117,6 +120,13 @@ pub struct App {
     pad_view: PadView,
     /// Unrounded target while the controller moves it.
     pad_target: [Option<f64>; 6],
+    /// Name in the field for saving bindings.
+    pad_name: String,
+    /// What happened to the bindings last, and whether it went well.
+    pad_note: (String, bool),
+    /// Bindings and saved sets before and after the last change made as a whole.
+    pad_undo: Option<[PadSets; 2]>,
+    pad_file: Option<Receiver<anyhow::Result<bindings::Done>>>,
 }
 
 impl App {
@@ -241,6 +251,10 @@ impl App {
             chat_filter: ChatFilter::All,
             pad_view: PadView::default(),
             pad_target: [None; 6],
+            pad_name: String::new(),
+            pad_note: Default::default(),
+            pad_undo: None,
+            pad_file: None,
         })
     }
 
@@ -319,6 +333,131 @@ impl App {
         out.jog != [0.0; 6] || out.view != [0.0; 5]
     }
 
+    fn pad_sets(&self) -> PadSets {
+        (Bindings::of(&self.cfg.pad, ""), self.cfg.pad_sets.clone())
+    }
+
+    /// Change the bindings as a whole, so that it can be undone.
+    fn change_bindings(&mut self, change: impl FnOnce(&mut Self)) {
+        let before = self.pad_sets();
+        change(self);
+        self.pad_undo = Some([before, self.pad_sets()]);
+    }
+
+    fn use_bindings(&mut self, b: &Bindings) {
+        b.apply(&mut self.cfg.pad);
+        self.pad_name = if b.name == bindings::DEFAULT { String::new() } else { b.name.clone() };
+        let warn = if b.can_abort() { "" } else { " They have no button for ABORT." };
+        self.pad_note = (format!("Using “{}”.{warn}", b.name), b.can_abort());
+    }
+
+    fn import_bindings(&mut self, b: Bindings) {
+        self.change_bindings(|app| {
+            let name = bindings::add(&mut app.cfg.pad_sets, b.clone());
+            app.use_bindings(&b.named(name));
+        });
+        self.pad_note.0.insert_str(0, "Imported. ");
+    }
+
+    /// Choose, save, export and import sets of bindings.
+    fn bindings_row(&mut self, ui: &mut Ui) {
+        if let Some(done) = self.pad_file.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.pad_file = None;
+            match done {
+                Ok(bindings::Done::Opened(b)) => self.import_bindings(*b),
+                Ok(bindings::Done::Saved(path)) => self.pad_note = (format!("Exported to {}", path.display()), true),
+                Ok(bindings::Done::Cancelled) => {}
+                Err(e) => self.pad_note = (format!("That did not work: {e:#}."), false),
+            }
+        }
+        let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        if let Some(path) = dropped {
+            match bindings::read(&path) {
+                Ok(b) => self.import_bindings(b),
+                Err(e) => self.pad_note = (format!("That did not work: {e:#}."), false),
+            }
+        }
+
+        let default = Bindings::of(&PadConfig::default(), bindings::DEFAULT);
+        let in_use = |b: &&Bindings| b.matches(&self.cfg.pad);
+        let sets = &self.cfg.pad_sets;
+        let current = sets.iter().filter(in_use).find(|b| b.name == self.pad_name);
+        let current = current.or(Some(&default).filter(in_use)).or(sets.iter().find(in_use)).map(|b| b.name.clone());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Bindings");
+            let mut pick = None;
+            let shown = current.as_deref().unwrap_or("Not saved");
+            egui::ComboBox::from_id_salt("pad-set").width(150.0).selected_text(shown).show_ui(ui, |ui| {
+                for b in [&default].into_iter().chain(&self.cfg.pad_sets) {
+                    if ui.selectable_label(current.as_ref() == Some(&b.name), &b.name).clicked() {
+                        pick = Some(b.clone());
+                    }
+                }
+            });
+            if let Some(b) = pick {
+                self.change_bindings(|app| app.use_bindings(&b));
+            }
+
+            ui.separator();
+            ui.add(egui::TextEdit::singleline(&mut self.pad_name).hint_text("Name").desired_width(130.0));
+            let name = bindings::clean_name(&self.pad_name);
+            let saved = self.cfg.pad_sets.iter().find(|b| b.name == name);
+            let exists = saved.is_some();
+            let news = saved.is_none_or(|b| !b.matches(&self.cfg.pad));
+            let can_save = !name.is_empty() && name != bindings::DEFAULT && news;
+            let label = if exists { "Save over it" } else { "Save" };
+            if ui
+                .add_enabled(can_save, egui::Button::new(label))
+                .on_disabled_hover_text("Type a new name, or change the bindings first")
+                .clicked()
+            {
+                let b = Bindings::of(&self.cfg.pad, &name);
+                self.change_bindings(|app| bindings::keep(&mut app.cfg.pad_sets, b));
+                self.pad_note = (format!("Saved as “{name}”."), true);
+                self.pad_name = name.clone();
+            }
+            if ui.add_enabled(exists, egui::Button::new("Delete")).clicked() {
+                self.change_bindings(|app| app.cfg.pad_sets.retain(|b| b.name != name));
+                self.pad_note = (format!("Deleted “{name}”. The controller still works as before."), true);
+            }
+
+            ui.separator();
+            let idle = self.pad_file.is_none();
+            let ctx = ui.ctx().clone();
+            let mut start = |job: Box<dyn FnOnce() -> anyhow::Result<bindings::Done> + Send>| {
+                let (tx, rx) = channel();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    _ = tx.send(job());
+                    ctx.request_repaint();
+                });
+                self.pad_file = Some(rx);
+            };
+            if ui.add_enabled(idle, egui::Button::new("Export…")).on_hover_text("Save them as a file").clicked() {
+                let name = [current.unwrap_or_default(), name].into_iter().find(|n| !n.is_empty());
+                let b = Bindings::of(&self.cfg.pad, name.as_deref().unwrap_or("Bindings"));
+                let dir = self.dir.clone().unwrap_or_else(config::dir).join("bindings");
+                start(Box::new(move || bindings::export(&b, &dir)));
+            }
+            if ui.add_enabled(idle, egui::Button::new("Import…")).on_hover_text("Use bindings from a file").clicked()
+            {
+                start(Box::new(bindings::import));
+            }
+
+            // Only as long as nothing else was changed since.
+            if self.pad_undo.as_ref().is_some_and(|[before, after]| *after == self.pad_sets() && before != after)
+                && ui.button("Undo").clicked()
+                && let Some([(b, sets), _]) = self.pad_undo.take()
+            {
+                b.apply(&mut self.cfg.pad);
+                self.cfg.pad_sets = sets;
+                self.pad_note = ("Undone.".into(), true);
+            }
+            let (text, good) = &self.pad_note;
+            ui.colored_label(if *good { MUTED } else { AMBER }, text);
+        });
+    }
+
     fn controller_page(&mut self, ui: &mut Ui, core: &mut Core) {
         let held = core.pad.out.layer;
         let layer = if held == Layer::Position { self.pad_view.layer } else { held };
@@ -368,11 +507,8 @@ impl App {
                         .on_hover_text("The bot ignores presses that come faster than about one per second");
                     ui.checkbox(&mut c.wait_idle, "Wait for the robot to stop");
                 });
-                if ui.button("Default bindings").clicked() {
-                    let d = gamepad::PadConfig::default();
-                    (c.buttons, c.sticks) = (d.buttons, d.sticks);
-                }
             });
+            self.bindings_row(ui);
             ui.horizontal(|ui| {
                 ui.label("Sticks");
                 for l in Layer::ALL {
@@ -1469,7 +1605,8 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("R08 Twin")
-            .with_app_id("r08-twin")
+            .with_app_id(desktop::APP_ID)
+            .with_icon(desktop::icon())
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([900.0, 560.0]),
         renderer: eframe::Renderer::Glow,

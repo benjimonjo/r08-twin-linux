@@ -11,7 +11,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MESHES = os.path.join(HERE, "..", "..", "..", "robot_files", "meshes")
 BLACK, CLAW, TEXT = (38, 36, 34), (176, 178, 176), (120, 38, 22)
 TARP, WRAP, BOX, CABLE = (62, 70, 80), (46, 54, 64), (40, 42, 46), (30, 32, 36)
-SLEEVE, PAD, WHITE, PLATE, PAINT = (106, 108, 96), (150, 92, 84), (222, 224, 226), (232, 214, 130), (222, 186, 24)
+SLEEVE, PLATE, PAINT = (106, 108, 96), (232, 214, 130), (222, 186, 24)
+HAT, HAT_CROWN, HAT_BAND, HAT_EDGE = (226, 112, 150), (244, 158, 186), (250, 236, 240), (250, 214, 226)
 rng = np.random.default_rng(8)
 
 
@@ -242,20 +243,32 @@ def forearm():
                 (40 + d, -175, -345)], 8, (74, 84, 96), sides=8)
         m.tube([(190, 10 + d, -300), (270, 70 + d, -250), (350, 130 + d, -180), (395, 190 + d, -90)], 8, (74, 84, 96), sides=8)
 
-    # Pad on top of the forearm and a white piece on it.
-    def saddle(y0, y1, spread, lift, lumps, col, rows=26, cols=20):
-        e = noise((rows, cols), 2.5)
-        Q = np.zeros((rows, cols, 3))
-        for i, t in enumerate(np.linspace(0, 1, rows)):
-            for j, s in enumerate(np.linspace(-1, 1, cols)):
-                y = y0 + (y1 - y0) * t
-                ang = s * spread * (.55 + .45 * np.sin(np.pi * np.clip(t * .9 + .05, 0, 1)))
-                top = np.sqrt(max(0., 1 - s ** 4)) * np.sqrt(max(0., np.sin(np.pi * t)))
-                r = 88 + lift * top + lumps * e[i, j] * top
-                Q[i, j] = 225 + r * np.cos(ang), y, r * np.sin(ang)
-        m.grid(Q, np.asarray(col, float) + 8 * noise((rows, cols), 2)[..., None])
-    saddle(300, 690, 1.15, 12, 5, PAD)
-    saddle(400, 640, .85, 72, 16, WHITE)
+    # Pink cowboy hat on top of the forearm, its front towards the tool.
+    n = 72
+    a = np.arange(n) / n * 2 * np.pi
+    along, side = np.cos(a), np.sin(a)                              # 1 at the front, 1 on the left
+    seat, middle, long, wide = 318, 505, 108, 84                    # height it sits at, place on the forearm, half sizes of the head
+    def ring(out, up, pinch=0.0):
+        """One ring of the hat: size as a share of the head's, height above the seat, and how narrow its front is."""
+        narrow = 1 - pinch * np.clip(along, 0, 1) ** 2
+        return np.stack([seat + up + 0 * a, middle + long * out * along, wide * out * side * narrow], -1)
+    m.grid(np.array([ring(0, 0), ring(1, 0)]), HAT, wrap=True)      # closed underneath, as the arm does not fill it
+    rows, cols = [], []
+    for t in np.linspace(0, 1, 14):                                 # brim: rolled up at the sides, dipping at the front and back
+        rows.append(ring(1 + 1.05 * t, 78 * t ** 1.7 * side ** 2 - 26 * t ** 1.5 * along ** 2))
+        cols.append(HAT_EDGE if t > .95 else HAT)
+    m.grid(np.array(rows), np.array(cols)[:, None] + 4 * noise((14, n), 2, wrap=True)[..., None], wrap=True)
+    rows, cols = [], []
+    for t in np.linspace(0, 1, 14):                                 # sides of the crown, with a band around the bottom
+        band = .03 < t < .2
+        rows.append(ring(1 - .13 * t ** 1.5 + .025 * band, 112 * t + 10 * t * along ** 2, .28 * t))
+        cols.append(HAT_BAND if band else HAT_CROWN)
+    for t in np.linspace(1, 0, 14)[1:]:                             # top, with the crease along the middle
+        r = ring(.87 * t, 0, .28)
+        edge = 112 + 10 * along ** 2 * t + 9 * np.sin(np.pi * t)
+        r[:, 0] += edge - 36 * np.exp(-(r[:, 2] / 24) ** 2) * (1 - t ** 6)
+        rows.append(r); cols.append(HAT_CROWN)
+    m.grid(np.array(rows), np.array(cols)[:, None] + 3 * noise((len(rows), n), 2, wrap=True)[..., None], wrap=True)
     m.save("link3")
 
 

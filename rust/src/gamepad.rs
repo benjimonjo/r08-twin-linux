@@ -42,6 +42,16 @@ pub enum Input {
     Misc,
 }
 
+impl Input {
+    pub const ALL: [Self; 21] = {
+        use Input::*;
+        [
+            South, East, West, North, L1, R1, L2Pull, R2Pull, L2, R2, Select, Start, Guide, L3, R3, Up, Down, Left,
+            Right, Touchpad, Misc,
+        ]
+    };
+}
+
 /// What a button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Does {

@@ -1,0 +1,80 @@
+//! The app's icon and its entry in the desktop's menu.
+//!
+//! On Wayland a window has no icon of its own: the desktop looks for a menu entry named like the window's [`APP_ID`] and
+//! shows the Wayland logo if there is none. X11 gets the icon from the window.
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+/// Not `r08-twin`: the Python app's installer uses that name.
+pub const APP_ID: &str = "r08-twin-rust";
+const SVG: &[u8] = include_bytes!("../assets/logo/r08-twin.svg");
+const PNG: &[u8] = include_bytes!("../assets/logo/r08-twin.png");
+
+pub fn icon() -> eframe::egui::IconData {
+    let img = image::load_from_memory(PNG).expect("the bundled icon is valid").to_rgba8();
+    eframe::egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
+fn data_dir() -> PathBuf {
+    let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share");
+    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(home)
+}
+
+/// A program path for the `Exec` line: quoted, and with the signs escaped that mean something there.
+fn exec(program: &Path) -> Result<String> {
+    let path = program.to_str().context("the program's path is not valid text")?;
+    let mut out = String::from("\"");
+    for c in path.chars() {
+        match c {
+            // Escaped once for the quotes, and the backslash once more for the file.
+            '"' | '`' | '$' => out.extend(["\\\\", c.encode_utf8(&mut [0; 4])]),
+            '\\' => out.push_str("\\\\\\\\"),
+            '%' => out.push_str("%%"),
+            _ => out.push(c),
+        }
+    }
+    Ok(out + "\"")
+}
+
+fn install_to(data: &Path, program: &Path) -> Result<Vec<PathBuf>> {
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=R08 Twin\nComment=Live 3D twin and jog-panel guide for the R08 robot stream\n\
+         Exec={}\nIcon={APP_ID}\nTerminal=false\nCategories=Utility;\nStartupWMClass={APP_ID}\n",
+        exec(program)?
+    );
+    let icons = data.join("icons/hicolor");
+    let files = [
+        (icons.join(format!("scalable/apps/{APP_ID}.svg")), SVG),
+        (icons.join(format!("256x256/apps/{APP_ID}.png")), PNG),
+        (data.join(format!("applications/{APP_ID}.desktop")), entry.as_bytes()),
+    ];
+    for (path, content) in &files {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, content).with_context(|| format!("could not write {}", path.display()))?;
+    }
+    // Tells the desktop that its list of icons is out of date.
+    _ = std::fs::File::open(&icons).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    Ok(files.map(|(path, _)| path).into())
+}
+
+/// Add this program to the desktop's menu, for this user only. Returns the files it wrote.
+pub fn install() -> Result<Vec<PathBuf>> {
+    install_to(&data_dir(), &std::env::current_exe()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installs_an_entry_that_belongs_to_the_window() {
+        let dir = std::env::temp_dir().join(format!("r08-desktop-{}", std::process::id()));
+        let files = install_to(&dir, Path::new("/opt/my apps/r08")).unwrap();
+        assert!(files.iter().all(|f| f.is_file() && f.file_stem().unwrap() == APP_ID));
+        let entry = std::fs::read_to_string(&files[2]).unwrap();
+        assert!(entry.contains("\nExec=\"/opt/my apps/r08\"\n") && entry.contains(&format!("\nIcon={APP_ID}\n")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(exec(Path::new("/a$b%c")).unwrap(), r#""/a\\$b%%c""#);
+        assert_eq!(icon().rgba.len(), 256 * 256 * 4);
+    }
+}

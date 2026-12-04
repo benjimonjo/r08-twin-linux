@@ -38,6 +38,10 @@ The picture comes from one of these:
 cargo run --release
 ```
 
+`cargo run --release -- --install` adds the app and its icon to your desktop's menu. Wayland desktops need this to show the app's
+icon on its window; without it they show a Wayland logo. Run it again if you move the program. It prints the three files it
+writes; delete those to undo it.
+
 1. Install the plugin: see [equicord-plugin/README.md](equicord-plugin/README.md).
 2. Watch the stream in Discord, then choose it in **Setup**. Or use **Share a window…** there, which also works without the
    plugin.
@@ -95,6 +99,12 @@ why if it does not start. Both are called **Clear** and **Go** in the list, so y
 After changing between these, or after a press was refused, return the stick to the middle
 before it jogs again. The controller also works while Discord has the focus.
 
+The **Bindings** row keeps different sets of bindings. Type a name and press **Save**; the list switches between the saved sets
+and **Default**. **Export…** writes the current bindings to a file that others can **Import…**. An import is added to the list and
+used at once, and never replaces a saved set. **Undo** takes back the last switch, save, delete or import. A set holds what the
+buttons and sticks do, not the threshold or the other settings. The file dialog comes from the desktop's portal. Without one,
+exports go to `~/.config/r08-twin/bindings/`, and a file can be dropped onto the Controller tab where the desktop supports that.
+
 Touchpad and Mute need SDL's direct access to the controller, which needs the udev rules that come with Steam
 (`steam-devices` or `game-devices-udev`).
 
@@ -120,7 +130,9 @@ has its own regions, which stay valid when Discord changes the quality.
 | `core.rs` | Background threads that tie these together |
 | `capture.rs`, `x11.rs` | Screen share through the portal and PipeWire, or from the X server |
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
+| `bindings.rs` | Saved sets of controller bindings, and their files |
 | `gamepad.rs`, `pad_view.rs` | Game controller, and the page with its picture |
+| `desktop.rs` | The app's icon and menu entry |
 | `sim.rs` | Pretend robot for `--sim` and tests |
 
 ```bash

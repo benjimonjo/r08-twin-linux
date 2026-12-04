@@ -1,11 +1,13 @@
 pub mod ai;
 pub mod app;
+pub mod bindings;
 pub mod bridge;
 pub mod capture;
 pub mod chat;
 pub mod common;
 pub mod config;
 pub mod core;
+pub mod desktop;
 pub mod digits;
 pub mod gamepad;
 pub mod guide;
