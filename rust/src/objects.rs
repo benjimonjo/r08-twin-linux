@@ -2,6 +2,7 @@
 use crate::kinematics::world_to_base;
 use nalgebra::Vector3;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -71,6 +72,64 @@ impl Object {
         }
     }
 
+    /// Height of the top at X, Y, if the object is there or at most `margin` beside it. Panel inches.
+    pub fn top_at(&self, x: f64, y: f64, margin: f64) -> Option<f64> {
+        self.size()?;
+        let p: Vec<Vector3<f64>> = self.points().iter().map(|p| Vector3::from(*p)).collect();
+        let (u, d) = (p[1] - p[0], Vector3::new(x - p[0].x, y - p[0].y, 0.0));
+        match self {
+            Object::Plate { .. } => {
+                let w = p[2] - p[0];
+                let w = w - u * (w.dot(&u) / u.norm_squared());
+                // Seen from above: d = a·u + b·w
+                let area = u.x * w.y - u.y * w.x;
+                if area.abs() < 1e-3 {
+                    return None; // stands upright
+                }
+                let (a, b) = ((d.x * w.y - d.y * w.x) / area, (u.x * d.y - u.y * d.x) / area);
+                let inside = |t: f64, side: f64| t * side >= -margin && (t - 1.0) * side <= margin;
+                (inside(a, u.norm()) && inside(b, w.norm())).then(|| p[0].z + a * u.z + b * w.z)
+            }
+            Object::Pipe { outer, .. } => {
+                let flat = Vector3::new(u.x, u.y, 0.0);
+                let t = if flat.norm() < 1e-3 { 0.0 } else { (d.dot(&flat) / flat.norm_squared()).clamp(0.0, 1.0) };
+                ((d - flat * t).norm() <= outer / 2.0 + margin).then_some(p[0].z + t * u.z)
+            }
+        }
+    }
+
+    /// Description for the AI, in panel inches. `None` if the points do not span the shape.
+    pub fn describe(&self) -> Option<Value> {
+        let (length, width) = self.size()?;
+        let p: Vec<Vector3<f64>> = self.points().iter().map(|p| Vector3::from(*p)).collect();
+        let round = |v: f64| (v * 10.0).round() / 10.0;
+        let at = |v: Vector3<f64>| json!([round(v.x), round(v.y), round(v.z)]);
+        let u = p[1] - p[0];
+        let y = p.iter().map(|p| p.y).sum::<f64>() / p.len() as f64;
+        let side = if y > 6.0 {
+            "left"
+        } else if y < -6.0 {
+            "right"
+        } else {
+            "middle"
+        };
+        Some(match self {
+            Object::Plate { name, thickness, .. } => {
+                let w = p[2] - p[0];
+                let w = w - u * (w.dot(&u) / u.norm_squared());
+                json!({
+                    "name": name, "type": "plate", "side_of_robot": side, "length": round(length), "width": round(width), "thickness": thickness,
+                    "top_corners": [at(p[0]), at(p[0] + u), at(p[0] + u + w), at(p[0] + w)],
+                    "top_center": at(p[0] + (u + w) / 2.0),
+                })
+            }
+            Object::Pipe { name, outer, inner, .. } => json!({
+                "name": name, "type": "pipe", "side_of_robot": side, "length": round(length), "outer_diameter": outer, "inner_diameter": inner,
+                "top_line_ends": [at(p[0]), at(p[1])], "top_center": at(p[0] + u / 2.0),
+            }),
+        })
+    }
+
     /// Where to put the name tag, base frame.
     pub fn center(&self) -> Vector3<f64> {
         let pts = self.points();
@@ -129,5 +188,32 @@ mod tests {
         let (l, w) = o[0].size().unwrap();
         assert!((l - 103.2).abs() < 1e-6 && (w - 77.2).abs() < 1e-6);
         assert_eq!(o[1].size(), Some((10.0, 0.0)));
+    }
+
+    #[test]
+    fn describes_objects_for_the_ai() {
+        // The third point only says how wide the plate is, so the corners are still at right angles.
+        let pts = vec![[50.0, 10.0, -20.0], [60.0, 10.0, -20.0], [53.0, 14.0, -20.0]];
+        let d = Object::Plate { name: "Table".into(), pts, thickness: 0.5 }.describe().unwrap();
+        assert_eq!(d["name"], "Table");
+        assert_eq!(d["top_center"], json!([55.0, 12.0, -20.0]));
+        assert_eq!(d["top_corners"][2], json!([60.0, 14.0, -20.0]));
+        let pts = vec![[0.0, 0.0, 5.0], [0.0, 8.0, 5.0]];
+        let d = Object::Pipe { name: "Pipe".into(), pts, outer: 4.0, inner: 0.0 }.describe().unwrap();
+        assert_eq!(d["top_center"], json!([0.0, 4.0, 5.0]));
+        assert!(Object::Plate { name: "x".into(), pts: vec![[0.0; 3]; 3], thickness: 1.0 }.describe().is_none());
+    }
+
+    #[test]
+    fn knows_how_high_an_object_is() {
+        // Rises by 2 in along X.
+        let pts = vec![[50.0, 10.0, -20.0], [60.0, 10.0, -18.0], [50.0, 14.0, -20.0]];
+        let plate = Object::Plate { name: "a".into(), pts, thickness: 0.5 };
+        assert!((plate.top_at(55.0, 12.0, 1.0).unwrap() + 19.0).abs() < 1e-9);
+        assert!(plate.top_at(55.0, 14.9, 1.0).is_some() && plate.top_at(55.0, 15.1, 1.0).is_none());
+        assert!(plate.top_at(48.8, 12.0, 1.0).is_none());
+        let pipe =
+            Object::Pipe { name: "b".into(), pts: vec![[0.0, 0.0, 5.0], [0.0, 8.0, 5.0]], outer: 4.0, inner: 0.0 };
+        assert_eq!((pipe.top_at(2.9, 4.0, 1.0), pipe.top_at(3.1, 4.0, 1.0)), (Some(5.0), None));
     }
 }

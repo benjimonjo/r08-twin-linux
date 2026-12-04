@@ -63,6 +63,8 @@ pub struct Settings {
     pub self_learn: bool,
     pub show_axes: bool,
     pub show_trail: bool,
+    /// Show the AI the camera picture.
+    pub ai_look: bool,
     pub ai_model: String,
     pub ai_url: String,
     /// Port of the local socket the Equicord plugin connects to.
@@ -87,6 +89,7 @@ impl Default for Settings {
             self_learn: true,
             show_axes: true,
             show_trail: true,
+            ai_look: true,
             ai_model: "qwen2.5:7b-instruct".into(),
             ai_url: "http://127.0.0.1:11434/api/chat".into(),
             bridge_port: 42808,

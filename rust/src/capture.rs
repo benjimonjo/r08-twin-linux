@@ -48,6 +48,8 @@ struct Shared {
     stop: AtomicBool,
     /// When the last picture from Discord came. `None` for other sources.
     fed: Mutex<Option<Instant>>,
+    /// The same for the last one that was the whole picture, not only the numbers.
+    whole: Mutex<Option<Instant>>,
 }
 
 impl Shared {
@@ -58,6 +60,7 @@ impl Shared {
             token: Mutex::new(None),
             stop: AtomicBool::new(false),
             fed: Mutex::new(None),
+            whole: Mutex::new(None),
         })
     }
     /// Without a live picture there must be no readings, so `None` also removes the last one.
@@ -116,6 +119,11 @@ impl Capture {
         // An old picture must not look like a robot that stands still.
         if self.expired() { None } else { self.0.frame.lock().unwrap().clone() }
     }
+    /// The whole picture, not older than `since` if it comes from Discord, which usually sends only the numbers.
+    pub fn whole_frame(&self, since: Instant) -> Option<Arc<Frame>> {
+        let whole = !self.is_discord() || self.0.whole.lock().unwrap().is_some_and(|t| t >= since);
+        self.frame().filter(|_| whole)
+    }
     pub fn state(&self) -> CaptureState {
         if self.expired() { CaptureState::Hidden } else { self.0.state.lock().unwrap().clone() }
     }
@@ -147,12 +155,14 @@ impl Feed {
             _ => Frame { w, h, bgra: vec![0; w * h * 4] },
         };
         let mut at = (3 + count * 4) * 4;
+        let mut whole = false;
         for part in 0..count {
             let [x, y, pw, ph] = [0, 1, 2, 3].map(|i| number(3 + part * 4 + i));
             let (x, y, pw, ph) = (x?, y?, pw?, ph?);
             if pw == 0 || x + pw > w || y + ph > h {
                 return None;
             }
+            whole |= (pw, ph) == (w, h);
             for (row, pixels) in data.get(at..at + pw * ph * 4)?.chunks_exact(pw * 4).enumerate() {
                 let start = ((y + row) * w + x) * 4;
                 for (to, p) in frame.bgra[start..start + pw * 4].chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
@@ -162,6 +172,9 @@ impl Feed {
             at += pw * ph * 4;
         }
         self.0.publish(Some(frame));
+        if whole {
+            *self.0.whole.lock().unwrap() = Some(Instant::now());
+        }
         *self.0.fed.lock().unwrap() = Some(Instant::now());
         Some(())
     }
@@ -522,5 +535,22 @@ mod tests {
             }
             eprintln!("{format}: {:#}", player.join().unwrap().unwrap_err());
         }
+    }
+
+    #[test]
+    fn tells_a_whole_picture_from_one_with_only_the_numbers() {
+        let (capture, feed) = Capture::discord();
+        let start = Instant::now();
+        let message = |w: u32, h: u32| {
+            let head = [4, 2, 1, 0, 0, w, h];
+            let mut m: Vec<u8> = head.iter().flat_map(|n: &u32| n.to_le_bytes()).collect();
+            m.resize(m.len() + (w * h * 4) as usize, 7);
+            m
+        };
+        feed.put(&message(2, 1)).unwrap();
+        assert!(capture.frame().is_some() && capture.whole_frame(start).is_none());
+        feed.put(&message(4, 2)).unwrap();
+        assert!(capture.whole_frame(start).is_some());
+        assert!(capture.whole_frame(Instant::now()).is_none(), "an older one does not count");
     }
 }

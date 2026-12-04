@@ -21,9 +21,12 @@ use eframe::egui_glow;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Forget what the controller asked for if the window does not get to it within this time (s).
 const PAD_ASK_KEEP: f64 = 0.6;
+/// How long a question to the AI waits for a picture.
+const AI_PICTURE_WAIT: Duration = Duration::from_secs(4);
 const BG: Color32 = Color32::from_rgb(0x13, 0x15, 0x1a);
 const PANEL: Color32 = Color32::from_rgb(0x19, 0x1c, 0x22);
 const CARD: Color32 = Color32::from_rgb(0x1f, 0x23, 0x2b);
@@ -104,7 +107,11 @@ pub struct App {
     ghost: Option<(Pose, IkSolution)>,
 
     ai_prompt: String,
-    ai_reply: Option<Receiver<anyhow::Result<Target>>>,
+    /// What the AI said about its last suggestion.
+    ai_note: String,
+    /// Since when the AI's question waits for a whole picture from the camera.
+    ai_waits: Option<Instant>,
+    ai_reply: Option<Receiver<anyhow::Result<ai::Suggestion>>>,
     waypoint_name: String,
     selected: Option<usize>,
     draft: Option<Draft>,
@@ -242,6 +249,8 @@ impl App {
             relative: false,
             ghost: None,
             ai_prompt: String::new(),
+            ai_note: String::new(),
+            ai_waits: None,
             ai_reply: None,
             waypoint_name: String::new(),
             selected: None,
@@ -934,38 +943,74 @@ impl App {
                     .hint_text("e.g. raise the tool 10 inches and level it"),
             );
             ui.horizontal(|ui| {
-                let idle = self.ai_reply.is_none() && !self.ai_prompt.trim().is_empty() && !running;
+                let asking = self.ai_reply.is_some() || self.ai_waits.is_some();
+                let idle = !asking && !self.ai_prompt.trim().is_empty() && !running;
                 if ui.add_enabled(idle, egui::Button::new("Suggest")).clicked() {
-                    let (tx, rx) = channel();
-                    let (prompt, s, ctx) = (self.ai_prompt.clone(), self.cfg.settings.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || {
-                        let _ = tx.send(ai::suggest(&prompt, pose, &s.ai_url, &s.ai_model));
-                        ctx.request_repaint();
-                    });
-                    self.ai_reply = Some(rx);
+                    self.ai_waits = Some(Instant::now());
                 }
-                if self.ai_reply.is_some() {
+                ui.add_enabled(!asking, egui::Checkbox::new(&mut self.cfg.settings.ai_look, "Show it the camera"))
+                    .on_hover_text(
+                        "Sends one picture of the robot stream along with your question, to the AI address in Setup. The \
+                         mapped objects are always sent.",
+                    );
+                if asking {
                     ui.spinner();
                 }
-                let hint = if self.ai_reply.is_some() {
+            });
+            ui.horizontal(|ui| {
+                let hint = if self.ai_waits.is_some() {
+                    "Waiting for a picture from the camera."
+                } else if self.ai_reply.is_some() {
                     "The first answer takes longer: Ollama and the model are started."
                 } else {
                     "Only fills in the fields above."
                 };
                 ui.label(RichText::new(hint).color(MUTED).size(12.0));
             });
+            if !self.ai_note.is_empty() {
+                ui.label(RichText::new(&self.ai_note).italics());
+            }
         });
+        self.ask_ai(ui.ctx(), core, pose);
         if let Some(reply) = self.ai_reply.as_ref().and_then(|r| r.try_recv().ok()) {
             self.ai_reply = None;
             match reply {
-                Ok(t) if !running => {
-                    self.set_fields(&t);
-                    core.log(Level::Info, "The AI suggested a pose. Check it before you start.");
+                Ok(a) if !running => {
+                    self.set_fields(&a.target);
+                    if !a.info.is_empty() {
+                        core.log(Level::Info, format!("AI: {}", a.info));
+                    }
+                    let why = if a.note.is_empty() { String::new() } else { format!(" It says: {}", a.note) };
+                    core.log(Level::Info, format!("The AI suggested a pose. Check it before you start.{why}"));
+                    self.ai_note = format!("{}\n{}", a.note, a.info).trim().to_owned();
                 }
                 Ok(_) => {}
                 Err(e) => core.log(Level::Bad, format!("AI: {e:#}")),
             }
         }
+    }
+
+    /// Send the question once the picture for it is there. Without one after a while, it goes without.
+    fn ask_ai(&mut self, ctx: &egui::Context, core: &mut Core, pose: Option<Pose>) {
+        let Some(since) = self.ai_waits else { return };
+        let source = core.capture.as_ref().filter(|_| self.cfg.settings.ai_look && core.sim.is_none());
+        let picture = source.and_then(|c| c.whole_frame(since));
+        if source.is_some() && picture.is_none() {
+            if since.elapsed() < AI_PICTURE_WAIT {
+                return;
+            }
+            core.log(Level::Warn, "AI: no picture from the camera, so it answers without one.");
+        }
+        self.ai_waits = None;
+        self.ai_note.clear();
+        let (tx, rx) = channel();
+        let (prompt, s, ctx) = (self.ai_prompt.clone(), self.cfg.settings.clone(), ctx.clone());
+        let scene = ai::Scene { pose, objects: self.cfg.objects.clone(), picture };
+        std::thread::spawn(move || {
+            let _ = tx.send(ai::suggest(&prompt, &scene, &s));
+            ctx.request_repaint();
+        });
+        self.ai_reply = Some(rx);
     }
 
     fn map_tab(&mut self, ui: &mut Ui, core: &mut Core) {
@@ -1604,7 +1649,7 @@ impl eframe::App for App {
             self.main_page(ui, &mut core, pose, &target, now);
         }
 
-        core.whole_picture = self.tab == Tab::Setup;
+        core.whole_picture = self.tab == Tab::Setup || self.ai_waits.is_some() && self.cfg.settings.ai_look;
         core.settings = self.cfg.settings.clone();
         core.set_pad_config(&self.cfg.pad);
         self.cfg.level = core.guide.panel.level;

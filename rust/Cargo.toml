@@ -8,6 +8,7 @@ description = "Live 3D twin and jog-panel guide for the R08 robot stream"
 ab_glyph = "0.2.32"
 anyhow = "1.0.105"
 ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "screencast"] }
+base64 = "0.23.1"
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 nalgebra = "0.35.0"

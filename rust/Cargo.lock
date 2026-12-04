@@ -2328,6 +2328,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "ashpd",
+ "base64",
  "eframe",
  "image",
  "nalgebra",
