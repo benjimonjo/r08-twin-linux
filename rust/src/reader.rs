@@ -1,0 +1,321 @@
+//! Turns captured frames of the number table into an accepted robot pose.
+//!
+//! Three filters keep bad reads out: the cell layout rules in [`crate::digits`], "same new value on two scans in a
+//! row" per cell ([`CellState`]), and a speed gate that ignores jumps the real robot cannot make ([`SpeedGate`]).
+use crate::common::{Pose, axis_delta, wrap180};
+use crate::digits::{self, DigitBank};
+use crate::imgproc::{Gray, Image, Mask, otsu_mask};
+use serde::{Deserialize, Serialize};
+
+const GATE_POS: (f64, f64) = (1.5, 10.0); // inches, inches / second
+const GATE_ANG: (f64, f64) = (6.0, 80.0); // degrees, degrees / second
+const GATE_CONFIRM: u32 = 3;
+/// Fraction of changed pixels that makes a cell worth re-reading.
+const CHANGED_FRACTION: f64 = 0.012;
+const FORCE_REREAD_S: f64 = 3.0;
+const MAX_FAILS: u32 = 4;
+
+/// Rectangle in frame pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One captured picture, BGRA, tightly packed.
+#[derive(Clone)]
+pub struct Frame {
+    pub w: usize,
+    pub h: usize,
+    pub bgra: Vec<u8>,
+}
+
+impl Frame {
+    pub fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let i = (y * self.w + x) * 4;
+        [self.bgra[i + 2], self.bgra[i + 1], self.bgra[i]]
+    }
+
+    /// The part of `r` that lies inside the frame, as RGB.
+    pub fn crop(&self, r: &Region) -> Option<Image<[u8; 3]>> {
+        let x0 = r.left.max(0) as usize;
+        let y0 = r.top.max(0) as usize;
+        let x1 = (r.left as i64 + r.width as i64).clamp(0, self.w as i64) as usize;
+        let y1 = (r.top as i64 + r.height as i64).clamp(0, self.h as i64) as usize;
+        (x1 > x0 && y1 > y0).then(|| Image::from_fn(x1 - x0, y1 - y0, |x, y| self.pixel(x0 + x, y0 + y)))
+    }
+}
+
+pub fn to_gray(img: &Image<[u8; 3]>) -> Gray {
+    img.map(|[r, g, b]| (r as f32 * 0.299 + g as f32 * 0.587 + b as f32 * 0.114).round() as u8)
+}
+
+/// Table region to its six cells: X Y Z / Xa Ya Za.
+pub fn split_cells(g: &Gray) -> [Gray; 6] {
+    std::array::from_fn(|i| {
+        let (r, c) = (i / 3, i % 3);
+        let (x0, x1, y0, y1) = (c * g.w / 3, (c + 1) * g.w / 3, r * g.h / 2, (r + 1) * g.h / 2);
+        let (px, py) = (((x1 - x0) as f64 * 0.02) as usize, ((y1 - y0) as f64 * 0.08) as usize);
+        g.crop(x0 + px, y0 + py, x1 - px, y1 - py)
+    })
+}
+
+/// Status banner colour: amber means moving (`true`), green means idle (`false`).
+pub fn classify_banner(img: &Image<[u8; 3]>) -> Option<bool> {
+    let mut hues: Vec<f64> = img
+        .data
+        .iter()
+        .filter_map(|&[r, g, b]| {
+            let (r, g, b) = (r as f64, g as f64, b as f64);
+            let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+            let d = max - min;
+            if max <= 90.0 || d / max * 255.0 <= 90.0 {
+                return None;
+            }
+            let h = if max == r {
+                (g - b) / d
+            } else if max == g {
+                2.0 + (b - r) / d
+            } else {
+                4.0 + (r - g) / d
+            };
+            Some((h * 60.0).rem_euclid(360.0))
+        })
+        .collect();
+    if (hues.len() as f64) < 0.12 * img.data.len() as f64 || hues.is_empty() {
+        return None;
+    }
+    hues.sort_by(f64::total_cmp);
+    match hues[hues.len() / 2] {
+        h if (72.0..=190.0).contains(&h) => Some(false),
+        h if (10.0..72.0).contains(&h) => Some(true),
+        _ => None,
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct CellState {
+    seen: Option<Mask>,
+    value: Option<f64>,
+    candidate: Option<f64>,
+    fails: u32,
+    last_read: f64,
+    pub text: String,
+}
+
+impl CellState {
+    /// Feed one picture of cell `i`. Digits are only read when the picture changed or something is unconfirmed.
+    pub fn update(&mut self, i: usize, gray: &Gray, now: f64, bank: &mut DigitBank, self_learn: bool) {
+        let mask = otsu_mask(gray);
+        let changed = self.seen.as_ref().is_none_or(|s| {
+            (s.w, s.h) != (mask.w, mask.h)
+                || s.data.iter().zip(&mask.data).filter(|(a, b)| a != b).count() as f64
+                    > CHANGED_FRACTION * mask.data.len() as f64
+        });
+        if changed {
+            self.seen = Some(mask);
+        }
+        if !changed && self.value.is_some() && self.candidate.is_none() && now - self.last_read <= FORCE_REREAD_S {
+            return;
+        }
+        self.last_read = now;
+        let Some(r) = digits::read_cell(gray, i / 3, bank) else {
+            self.fails += 1;
+            if self.fails >= MAX_FAILS {
+                (self.value, self.candidate) = (None, None);
+            }
+            return;
+        };
+        self.fails = 0;
+        let mut v = r.value;
+        if r.sign_missing {
+            // Pick the sign nearest the last value, if one is plausible.
+            let Some(last) = self.value else { return };
+            let off = |c: f64| axis_delta(i, last, c).abs();
+            v = if off(v) <= off(-v) { v } else { -v };
+            if off(v) > if i < 3 { 2.5 } else { 8.0 } {
+                return;
+            }
+        }
+        self.text = r.text.clone();
+        let same = |a: Option<f64>| a.is_some_and(|a| (a - v).abs() < 1e-6);
+        if same(self.value) {
+            self.candidate = None;
+        } else if same(self.candidate) {
+            (self.value, self.candidate) = (Some(v), None);
+            if self_learn {
+                bank.learn_from(&r);
+            }
+        } else {
+            self.candidate = Some(v);
+        }
+    }
+}
+
+/// Accepts a pose unless it jumped further than the robot could have moved; a jump seen several times is believed.
+#[derive(Default)]
+pub struct SpeedGate {
+    accepted: Option<(Pose, f64)>,
+    candidate: Option<(Pose, u32)>,
+    pub rejected: u32,
+}
+
+fn pose_distance(a: &Pose, b: &Pose) -> (f64, f64) {
+    let pos = (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f64::max);
+    let ang = (3..6).map(|i| wrap180(a[i] - b[i]).abs()).fold(0.0, f64::max);
+    (pos, ang)
+}
+
+impl SpeedGate {
+    pub fn offer(&mut self, pose: Pose, now: f64) -> bool {
+        if let Some((old, t)) = &self.accepted {
+            let dt = (now - t).max(0.0);
+            let (dp, da) = pose_distance(&pose, old);
+            if dp > GATE_POS.0 + GATE_POS.1 * dt || da > GATE_ANG.0 + GATE_ANG.1 * dt {
+                let seen = match &self.candidate {
+                    Some((c, n))
+                        if {
+                            let (p, a) = pose_distance(&pose, c);
+                            p < 0.35 && a < 2.5
+                        } =>
+                    {
+                        n + 1
+                    }
+                    _ => 1,
+                };
+                if seen < GATE_CONFIRM {
+                    self.candidate = Some((pose, seen));
+                    self.rejected += 1;
+                    return false;
+                }
+            }
+        }
+        self.candidate = None;
+        if self.accepted.as_ref().is_none_or(|(old, _)| *old != pose) {
+            self.accepted = Some((pose, now));
+        }
+        true
+    }
+}
+
+/// What the rest of the app knows about the robot.
+#[derive(Clone, Debug, Default)]
+pub struct Observation {
+    pub pose: Option<Pose>,
+    /// Goes up every time the pose changes.
+    pub seq: u64,
+    pub t_change: f64,
+    /// Last time the whole table was readable.
+    pub t_read: f64,
+    /// Status banner: moving, idle, or unknown.
+    pub busy: Option<bool>,
+    pub has_banner: bool,
+    pub last_moving: f64,
+    /// Step size shown on the panel and when it was seen.
+    pub step: Option<(usize, f64)>,
+    pub raw: String,
+}
+
+impl Observation {
+    pub fn set_pose(&mut self, pose: Pose, now: f64) {
+        if self.pose != Some(pose) {
+            self.pose = Some(pose);
+            self.seq += 1;
+            self.t_change = now;
+        }
+        self.t_read = now;
+    }
+
+    pub fn fresh(&self, now: f64) -> bool {
+        self.pose.is_some() && now - self.t_read < 3.0
+    }
+}
+
+/// Reads successive frames. Owns the per-cell state and the speed gate.
+#[derive(Default)]
+pub struct TableReader {
+    cells: [CellState; 6],
+    gate: SpeedGate,
+    regions: Option<Region>,
+}
+
+impl TableReader {
+    pub fn scan(
+        &mut self,
+        frame: &Frame,
+        table: &Region,
+        banner: Option<&Region>,
+        now: f64,
+        bank: &mut DigitBank,
+        self_learn: bool,
+        obs: &mut Observation,
+    ) {
+        if self.regions != Some(*table) {
+            *self = Self { regions: Some(*table), ..Default::default() };
+        }
+        obs.has_banner = banner.is_some();
+        obs.busy = banner.and_then(|b| frame.crop(b)).and_then(|img| classify_banner(&img));
+        if obs.busy == Some(true) {
+            obs.last_moving = now;
+        }
+        let Some(img) = frame.crop(table) else { return };
+        for (i, cell) in split_cells(&to_gray(&img)).iter().enumerate() {
+            self.cells[i].update(i, cell, now, bank, self_learn);
+        }
+        obs.raw = self.cells.each_ref().map(|c| c.text.as_str()).join(" | ");
+        let values: Vec<f64> = self.cells.iter().filter_map(|c| c.value).collect();
+        if let Ok(pose) = Pose::try_from(values)
+            && self.gate.offer(pose, now)
+        {
+            obs.set_pose(pose, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_rejects_impossible_jumps_until_confirmed() {
+        let mut g = SpeedGate::default();
+        let a = [10.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let b = [40.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(g.offer(a, 0.0));
+        assert!(!g.offer(b, 0.1));
+        assert!(g.offer(a, 0.2), "going back to the old value is always fine");
+        assert!(!g.offer(b, 0.3));
+        assert!(!g.offer(b, 0.4));
+        assert!(g.offer(b, 0.5), "third identical reading is believed");
+    }
+
+    #[test]
+    fn gate_takes_the_short_way_round_for_angles() {
+        let mut g = SpeedGate::default();
+        assert!(g.offer([0.0, 0.0, 0.0, 179.0, 0.0, 0.0], 0.0));
+        assert!(g.offer([0.0, 0.0, 0.0, -179.0, 0.0, 0.0], 0.1));
+    }
+
+    #[test]
+    fn banner_colours() {
+        let solid = |c| Image::new(20, 8, c);
+        assert_eq!(classify_banner(&solid([240, 160, 32])), Some(true));
+        assert_eq!(classify_banner(&solid([60, 190, 100])), Some(false));
+        assert_eq!(classify_banner(&solid([40, 42, 45])), None);
+    }
+
+    #[test]
+    fn reads_a_captured_table_after_two_scans() {
+        let img = image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/region.png")).unwrap().to_rgb8();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let frame = Frame { w, h, bgra: img.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect() };
+        let table = Region { left: 0, top: 0, width: w as u32, height: h as u32 };
+        let (mut reader, mut bank, mut obs) = (TableReader::default(), DigitBank::open(None), Observation::default());
+        reader.scan(&frame, &table, None, 0.0, &mut bank, false, &mut obs);
+        assert_eq!(obs.pose, None, "one scan is not enough");
+        reader.scan(&frame, &table, None, 0.1, &mut bank, false, &mut obs);
+        assert_eq!(obs.pose, Some([80.7, 27.0, -29.3, -158.0, -29.0, 64.0]));
+    }
+}

@@ -1,0 +1,77 @@
+// Run with: node --test equicord-plugin/test/
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { BUTTON_IDS, findElement, findMessage, identify, listButtons, messageText } from "../r08Twin/panel.ts";
+
+const btn = (customId: string, label: string) => ({ type: 2, style: 1, customId, label });
+const link = { type: 2, style: 5, url: "https://example.com", label: "Help" };
+const row = (...components: any[]) => ({ type: 1, components });
+const panel = (id: string, ...components: any[]) => ({ id, author: { bot: true }, components });
+
+const MAIN = panel("10", row(btn("move:x_plus", "X+"), btn("move:y_plus", "Y+")), row(btn("robot:abort", "Abort")));
+
+/** Just enough of a page: one message with these button labels. */
+function page(messageId: string, labels: string[]) {
+    const box: any = { id: `message-accessories-${messageId}` };
+    const buttons: any[] = labels.map(textContent => ({
+        textContent,
+        closest(sel: string) { return sel === "button" ? this : box; },
+    }));
+    box.querySelectorAll = () => buttons;
+    return { doc: { getElementById: (id: string) => (id === box.id ? box : null) } as any, buttons };
+}
+
+test("finds buttons through rows, containers and sections", () => {
+    const nested = [{ type: 17, components: [row(btn("zoom:in", "+")), { type: 9, components: [], accessory: btn("zoom:out", "-") }] }];
+    assert.deepEqual(listButtons(nested).map(b => b.customId), ["zoom:in", "zoom:out"]);
+    assert.deepEqual(listButtons([row({ type: 2, custom_id: "a", label: "A" })])[0].customId, "a");
+    assert.deepEqual(listButtons(undefined), []);
+});
+
+test("uses the newest panel and only trusts bots", () => {
+    const newer = { ...MAIN, id: "20" };
+    const fake = { ...MAIN, id: "30", author: { bot: false } };
+    assert.equal(findMessage([MAIN, newer, fake], "move:x_plus").id, "20");
+    assert.equal(findMessage([fake], "move:x_plus"), undefined);
+});
+
+test("maps ids to on-screen buttons by position", () => {
+    const { doc, buttons } = page("10", ["X+", "Y+", " Abort "]);
+    assert.equal(findElement(doc, MAIN, "move:y_plus"), buttons[1]);
+    assert.equal(findElement(doc, MAIN, "robot:abort"), buttons[2]);
+});
+
+test("refuses to guess", () => {
+    const why = (labels: string[], id = "move:x_plus") => findElement(page("10", labels).doc, MAIN, id);
+    assert.match(why(["Y+", "X+", "Abort"]) as string, /order/);
+    assert.match(why(["X+", "Y+"]) as string, /different/);
+    assert.match(why([]) as string, /not on screen/);
+    assert.match(why(["X+", "Y+", "Abort"], "zoom:in") as string, /no such/);
+    assert.match(findElement(page("99", ["X+"]).doc, MAIN, "move:x_plus") as string, /not on screen/);
+});
+
+test("link buttons do not shift the others", () => {
+    // Links are drawn as <a>, not <button>.
+    const m = panel("10", row(link, btn("move:x_plus", "X+")));
+    const { doc, buttons } = page("10", ["X+"]);
+    assert.equal(findElement(doc, m, "move:x_plus"), buttons[0]);
+});
+
+test("identifies a clicked button, but only known ones", () => {
+    const other = panel("10", row(btn("move:x_plus", "X+"), btn("something:else", "Else")));
+    const { doc, buttons } = page("10", ["X+", "Else"]);
+    assert.equal(identify(doc, [other], buttons[0]), "move:x_plus");
+    assert.equal(identify(doc, [other], buttons[1]), undefined);
+    assert.equal(identify(doc, [], buttons[0]), undefined);
+    assert.ok(!BUTTON_IDS.has("something:else"));
+});
+
+test("collects panel text", () => {
+    const m = {
+        content: "Panel",
+        embeds: [{ rawTitle: "Robot", fields: [{ rawName: "Step size", rawValue: "5 in / 22.5 deg" }] }],
+        components: [{ type: 17, components: [{ type: 10, content: "hello" }] }],
+    };
+    assert.equal(messageText(m), "Panel\nRobot\nStep size: 5 in / 22.5 deg\nhello");
+});

@@ -1,0 +1,17 @@
+.r08-next {
+    outline: 3px solid #f2c230 !important;
+    outline-offset: 2px;
+    animation: r08-pulse 1s ease-in-out infinite alternate;
+}
+
+@keyframes r08-pulse {
+    to {
+        outline-offset: 5px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .r08-next {
+        animation: none;
+    }
+}

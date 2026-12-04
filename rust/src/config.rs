@@ -1,0 +1,150 @@
+//! Everything the user set up, in `~/.config/r08-twin/config.json`.
+use crate::common::{Pose, Settings};
+use crate::gamepad::PadConfig;
+use crate::objects::Object;
+use crate::reader::Region;
+use crate::x11;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Waypoint {
+    pub name: String,
+    pub pose: Pose,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub settings: Settings,
+    /// Number table and status banner, in pixels of the captured picture.
+    pub table: Option<Region>,
+    pub banner: Option<Region>,
+    /// Panel step level last used.
+    pub level: usize,
+    pub objects: Vec<Object>,
+    pub waypoints: Vec<Waypoint>,
+    /// Lets the desktop reopen the same screen share without asking.
+    pub capture_token: Option<String>,
+    /// What was last captured in an X11 session.
+    pub x11_target: Option<x11::Target>,
+    /// Game controller.
+    pub pad: PadConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            settings: Settings::default(),
+            table: None,
+            banner: None,
+            level: 2,
+            objects: vec![],
+            waypoints: vec![],
+            capture_token: None,
+            x11_target: None,
+            pad: PadConfig::default(),
+        }
+    }
+}
+
+pub fn dir() -> PathBuf {
+    let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config");
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(home)
+        .join("r08-twin")
+}
+
+impl Config {
+    /// `None` if there is no config yet. A broken file is an error, so it is never silently overwritten.
+    pub fn load(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join("config.json");
+        match std::fs::read(&path) {
+            Ok(b) => {
+                let mut c: Self =
+                    serde_json::from_slice(&b).with_context(|| format!("{} is damaged", path.display()))?;
+                c.level = c.level.min(crate::common::STEP_LEVELS.len() - 1);
+                Ok(Some(c))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
+        }
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("config.json.tmp");
+        // Owner-only: the capture token reopens a screen share.
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        serde_json::to_writer_pretty(file, self)?;
+        std::fs::rename(tmp, dir.join("config.json"))?;
+        Ok(())
+    }
+
+    /// Take over what makes sense from the Python app's `r08_config.json`. That file is only read.
+    ///
+    /// Screen-share tokens are left out: they belong to the other app.
+    pub fn import_python(path: &Path) -> Result<Self> {
+        let v: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        // Start from the defaults and keep every old setting that still exists with the same type.
+        let mut settings = serde_json::to_value(Settings::default())?;
+        for (k, new) in settings.as_object_mut().expect("settings are an object") {
+            let old = &v["settings"][k];
+            let same_kind = (old.is_number() && new.is_number())
+                || (old.is_boolean() && new.is_boolean())
+                || (old.is_string() && new.is_string());
+            if same_kind {
+                *new = old.clone();
+            }
+        }
+        let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        Ok(Self {
+            settings: serde_json::from_value(settings)?,
+            table: serde_json::from_value(v["region"].clone()).ok(),
+            banner: serde_json::from_value(v["status"].clone()).ok(),
+            level: v["level"].as_u64().unwrap_or(2).min(5) as usize,
+            objects: list("objects").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
+            waypoints: list("waypoints").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
+            capture_token: None,
+            x11_target: None,
+            // The old mapping uses raw button numbers, which mean something else on every controller.
+            pad: PadConfig::default(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_python_config_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("r08-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("r08_config.json");
+        std::fs::write(
+            &old,
+            r#"{"settings": {"settle": 1.5, "gpu": true, "ocr_fps": 10, "ai_model": 3},
+            "region": {"left": 168, "top": 114, "width": 289, "height": 81}, "status": null, "level": 4,
+            "waypoints": [{"name": "a", "pose": [1,2,3,4,5,6]}, {"bad": 1}],
+            "pipewire_restore_tokens": {"main": "secret"}}"#,
+        )
+        .unwrap();
+        let c = Config::import_python(&old).unwrap();
+        assert_eq!((c.settings.settle, c.settings.ocr_fps, c.level), (1.5, 10.0, 4));
+        assert_eq!(c.settings.ai_model, Settings::default().ai_model);
+        assert_eq!(c.table.unwrap().width, 289);
+        assert_eq!((c.banner, c.waypoints.len()), (None, 1));
+        c.save(&dir).unwrap();
+        assert_eq!(Config::load(&dir).unwrap(), Some(c));
+        std::fs::write(dir.join("config.json"), "{").unwrap();
+        assert!(Config::load(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(Config::load(&dir).unwrap(), None);
+    }
+}

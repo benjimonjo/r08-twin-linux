@@ -1,0 +1,103 @@
+/*
+ * Finding the robot's buttons in Discord. No Discord imports here, so it can be tested with plain Node.
+ *
+ * Discord does not put component ids in the page. The message data has them, in the same order as the rendered
+ * buttons, so a button is found by position and then double-checked by its label.
+ */
+
+/** Every button this plugin will ever press or report. Keep in step with src/panel.rs. */
+export const BUTTON_IDS: ReadonlySet<string> = new Set([
+    "move:x_plus", "move:x_minus", "move:y_plus", "move:y_minus", "move:z_plus", "move:z_minus",
+    "angle:xa_plus", "angle:xa_minus", "angle:ya_plus", "angle:ya_minus", "angle:za_plus", "angle:za_minus",
+    "robot_step:plus", "robot_step:minus", "robot:abort",
+    "move:up", "move:down", "move:left", "move:right", "zoom:in", "zoom:out",
+    "reset_camera", "switch_camera", "cam_step:minus", "cam_step:plus",
+    "robot_panel:abort", "robot_panel:collision_backup",
+    "robot_panel:go_to_safe_j23", "robot_panel:go_to_safe_j1456",
+]);
+
+export const ABORT_IDS: ReadonlySet<string> = new Set(["robot:abort", "robot_panel:abort"]);
+
+/** One button that tells each panel apart. */
+export const PANEL_PROBES = { main: "move:x_plus", safe: "robot_panel:go_to_safe_j23" } as const;
+
+const BUTTON = 2;
+const LINK_STYLE = 5;
+
+export interface PanelButton {
+    customId: string;
+    label: string;
+}
+
+/** All buttons of a message in the order Discord draws them. Link buttons are kept (as "") to hold their place. */
+export function listButtons(components: any[] | undefined): PanelButton[] {
+    const out: PanelButton[] = [];
+    for (const c of components ?? []) {
+        if (c?.type === BUTTON) {
+            out.push({
+                customId: c.style === LINK_STYLE ? "" : c.customId ?? c.custom_id ?? "",
+                label: c.label ?? "",
+            });
+        } else if (c) {
+            out.push(...listButtons(c.components));
+            if (c.accessory) out.push(...listButtons([c.accessory]));
+        }
+    }
+    return out;
+}
+
+/** Newest bot message that contains `customId`. `messages` is oldest first. */
+export function findMessage(messages: any[], customId: string): any | undefined {
+    return messages.findLast(m => m?.author?.bot && listButtons(m.components).some(b => b.customId === customId));
+}
+
+/** Visible text of a panel message: content, embeds and text components. The step size is in there. */
+export function messageText(message: any): string {
+    const parts: string[] = [message?.content];
+    for (const e of message?.embeds ?? []) {
+        parts.push(e.rawTitle ?? e.title, e.rawDescription ?? e.description);
+        for (const f of e.fields ?? []) parts.push(`${f.rawName ?? f.name}: ${f.rawValue ?? f.value}`);
+        parts.push(e.footer?.text);
+    }
+    const walk = (cs: any[] | undefined) => {
+        for (const c of cs ?? []) {
+            if (typeof c?.content === "string") parts.push(c.content);
+            walk(c?.components);
+        }
+    };
+    walk(message?.components);
+    return parts.filter(p => typeof p === "string" && p).join("\n").slice(0, 4000);
+}
+
+const squash = (s: string | null | undefined) => (s ?? "").replace(/\s+/g, "");
+
+type Page = Pick<Document, "getElementById">;
+
+function renderedButtons(page: Page, messageId: string): HTMLButtonElement[] {
+    return Array.from(page.getElementById(`message-accessories-${messageId}`)?.querySelectorAll("button") ?? []);
+}
+
+/** The on-screen button for `customId`, or the reason there is none. */
+export function findElement(page: Page, message: any, customId: string): HTMLButtonElement | string {
+    const buttons = listButtons(message.components).filter(b => b.customId);
+    const index = buttons.findIndex(b => b.customId === customId);
+    const elements = renderedButtons(page, message.id);
+    if (index < 0) return "the panel has no such button";
+    if (!elements.length) return "the panel is not on screen; open the robot's channel in Discord";
+    if (elements.length !== buttons.length) return "the panel looks different from what was expected";
+    const element = elements[index];
+    if (!squash(element.textContent).includes(squash(buttons[index].label)))
+        return "the panel buttons are not in the expected order";
+    return element;
+}
+
+/** Which panel button was clicked, if any. */
+export function identify(page: Page, messages: any[], target: Element): string | undefined {
+    const button = target.closest("button");
+    const id = button?.closest("[id^=message-accessories-]")?.id.slice("message-accessories-".length);
+    const message = id && messages.find(m => m.id === id && m.author?.bot);
+    if (!message) return;
+    return listButtons(message.components)
+        .map(b => b.customId)
+        .find(c => BUTTON_IDS.has(c) && findElement(page, message, c) === button);
+}

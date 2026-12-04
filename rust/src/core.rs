@@ -1,0 +1,355 @@
+//! The part that keeps running when the window is hidden: reads the table, talks to the plugin, drives the guide.
+use crate::bridge::{Bridge, BridgeEvent, Status, parse_step_level};
+use crate::capture::Capture;
+use crate::common::{Pose, Settings, Target, clock};
+use crate::digits::DigitBank;
+use crate::gamepad::{Pad, PadConfig, PadLogic, PadOutput, PadState};
+use crate::guide::{Action, Event, Guide, Level, Mode};
+use crate::kinematics::{IkSolution, Joints, pose_to_target, solve_ik};
+use crate::reader::{Observation, Region, TableReader};
+use crate::sim::Sim;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const LOG_LINES: usize = 400;
+/// The numbers must stand still this long before the controller presses again.
+const PAD_SETTLE: f64 = 0.4;
+/// Stop waiting for the plugin's answer to a press.
+const PRESS_REPLY_TIMEOUT: f64 = 5.0;
+
+pub struct LogLine {
+    pub t: f64,
+    pub level: Level,
+    pub text: String,
+}
+
+pub struct Core {
+    pub settings: Settings,
+    pub table: Option<Region>,
+    pub banner: Option<Region>,
+    pub obs: Observation,
+    pub guide: Guide,
+    pub capture: Option<Capture>,
+    pub bridge: Option<Bridge>,
+    pub plugin: Option<Status>,
+    pub sim: Option<Sim>,
+    pub log: VecDeque<LogLine>,
+    /// Joint angles for the current pose.
+    pub live: Option<IkSolution>,
+    pub pad: Pad,
+    pub pad_cfg: PadConfig,
+    /// The controller's jog inputs must be let go before they count again.
+    pad_stop: bool,
+    last_press: f64,
+    /// When the press that the plugin has not answered yet was sent.
+    unanswered: Option<f64>,
+    events: Vec<Event>,
+    last_step_text: Option<usize>,
+}
+
+pub type SharedCore = Arc<Mutex<Core>>;
+
+impl Core {
+    pub fn new(settings: Settings, level: usize) -> Self {
+        Self {
+            settings,
+            table: None,
+            banner: None,
+            obs: Observation::default(),
+            guide: Guide::new(level),
+            capture: None,
+            bridge: None,
+            plugin: None,
+            sim: None,
+            log: VecDeque::new(),
+            live: None,
+            pad: Pad::default(),
+            pad_cfg: PadConfig::default(),
+            pad_stop: false,
+            last_press: f64::NEG_INFINITY,
+            unanswered: None,
+            events: Vec::new(),
+            last_step_text: None,
+        }
+    }
+
+    pub fn log(&mut self, level: Level, text: impl Into<String>) {
+        self.log.push_back(LogLine { t: clock(), level, text: text.into() });
+        if self.log.len() > LOG_LINES {
+            self.log.pop_front();
+        }
+    }
+
+    /// Why the app cannot press panel buttons itself right now, if it cannot.
+    pub fn press_blocker(&self) -> Option<&'static str> {
+        if self.sim.is_some() {
+            return None;
+        }
+        match &self.plugin {
+            None => Some("The Discord plugin is not connected."),
+            Some(p) if !p.can_press => Some("Turn on “allow press” in the plugin's settings."),
+            Some(p) if !p.main => Some("Open the robot's channel in Discord so the panel is on screen."),
+            _ => None,
+        }
+    }
+
+    pub fn start_job(&mut self, target: Target, mode: Mode) {
+        if mode == Mode::Auto
+            && let Some(why) = self.press_blocker()
+        {
+            return self.log(Level::Warn, why);
+        }
+        let actions = self.guide.start(target, mode, &self.obs, &self.settings, clock());
+        self.run(actions);
+    }
+
+    pub fn stop_job(&mut self) {
+        let actions = self.guide.cancel("Stopped by you");
+        self.run(actions);
+    }
+
+    /// Stop the job and press the panel's Abort button.
+    pub fn abort(&mut self) {
+        let actions = self.guide.cancel("Abort");
+        self.run(actions);
+        self.send("Abort");
+    }
+
+    /// A press the user asked for in this window.
+    pub fn manual_press(&mut self, button: &str) {
+        if button.ends_with("Abort") {
+            return self.abort();
+        }
+        if self.guide.active() {
+            // The simulated panel has no Discord to click in.
+            if self.sim.is_some() && self.guide.mode() == Mode::Assist {
+                self.sim.iter_mut().for_each(|s| s.press(button));
+                self.events.push(Event::UserClick(button.into()));
+            } else {
+                self.log(Level::Warn, "Stop the running job first.");
+            }
+        } else if let Some(why) = self.press_blocker() {
+            self.log(Level::Warn, why);
+        } else {
+            self.send(button);
+        }
+    }
+
+    pub fn set_pad_config(&mut self, cfg: &PadConfig) {
+        if self.pad_cfg != *cfg {
+            self.pad_cfg = cfg.clone();
+            self.pad_stop = true;
+        }
+    }
+
+    /// May the controller press a panel button now?
+    fn pad_ready(&self, now: f64) -> bool {
+        let answered = self.unanswered.is_none_or(|t| now - t > PRESS_REPLY_TIMEOUT);
+        let moving = self.obs.fresh(now) && (self.obs.busy == Some(true) || now - self.obs.t_change < PAD_SETTLE);
+        // The plugin refuses presses less than a second apart.
+        let interval = self.pad_cfg.repeat.max(1.1);
+        answered && now - self.last_press >= interval && !(self.pad_cfg.wait_idle && moving)
+    }
+
+    /// One look at the controller. `None`: there is none.
+    pub fn pad_tick(&mut self, logic: &mut PadLogic, state: Option<PadState>, now: f64) {
+        self.pad.out = PadOutput::default();
+        if let Some(s) = state.as_ref().filter(|_| self.pad_cfg.enabled) {
+            if std::mem::take(&mut self.pad_stop) {
+                logic.disarm();
+            }
+            let out = logic.update(s, &self.pad_cfg, self.pad_ready(now), now);
+            if out.abort {
+                self.abort();
+            } else if let Some(b) = &out.press {
+                let why = if self.guide.active() { Some("Stop the running job first.") } else { self.press_blocker() };
+                match why {
+                    Some(why) => {
+                        self.log(Level::Warn, format!("Controller: {why}"));
+                        self.pad_stop = true;
+                    }
+                    None => self.send(b),
+                }
+            }
+            self.pad.out = out;
+        } else {
+            *logic = PadLogic::default();
+        }
+        self.pad.state = state;
+    }
+
+    /// The user says they pressed the button the guide asked for (when no plugin can tell us).
+    pub fn confirm_expected(&mut self) {
+        if let Some(b) = self.guide.expected() {
+            self.events.push(Event::UserClick(b));
+        }
+    }
+
+    fn send(&mut self, button: &str) {
+        self.last_press = clock();
+        let error = if let Some(sim) = &mut self.sim {
+            sim.press(button);
+            self.events.push(Event::PressResult { button: button.into(), error: None });
+            None
+        } else if let Some(b) = &self.bridge {
+            let error = b.press(button).err();
+            self.unanswered = error.is_none().then_some(self.last_press);
+            error
+        } else {
+            Some("the Discord connection is not running")
+        };
+        if let Some(e) = error {
+            self.press_failed(button, e);
+            self.events.push(Event::PressResult { button: button.into(), error: Some(e.into()) });
+        }
+    }
+
+    fn press_failed(&mut self, button: &str, why: &str) {
+        self.pad_stop = true;
+        if button.ends_with("Abort") {
+            self.log(Level::Bad, format!("ABORT WAS NOT SENT: {why}. Press Abort in Discord yourself."));
+        } else if !self.guide.active() {
+            self.log(Level::Bad, format!("{button} was not pressed: {why}"));
+        }
+    }
+
+    fn run(&mut self, actions: Vec<Action>) {
+        for a in actions {
+            match a {
+                Action::Press(b) => self.send(&b),
+                Action::Highlight(b) => self.bridge.iter().for_each(|x| x.highlight(Some(&b))),
+                Action::ClearHighlight => self.bridge.iter().for_each(|x| x.highlight(None)),
+                Action::Log(level, text) => self.log(level, text),
+            }
+        }
+    }
+
+    fn bridge_event(&mut self, e: BridgeEvent, now: f64) {
+        match e {
+            BridgeEvent::Connected => {
+                self.plugin = Some(Status::default());
+                self.log(Level::Good, "The Discord plugin connected.");
+                if let (Some(b), Some(link)) = (self.guide.expected(), &self.bridge) {
+                    link.highlight(Some(&b));
+                }
+            }
+            BridgeEvent::Disconnected => {
+                self.plugin = None;
+                self.unanswered = None;
+                self.pad_stop = true;
+                self.obs.step = None;
+                self.last_step_text = None;
+                self.log(Level::Warn, "The Discord plugin disconnected.");
+                if self.guide.active() && self.guide.mode() == Mode::Auto {
+                    let a = self.guide.cancel("The Discord plugin disconnected");
+                    self.run(a);
+                }
+            }
+            BridgeEvent::Status(s) => {
+                let level = parse_step_level(&s.text);
+                if level != self.last_step_text {
+                    self.last_step_text = level;
+                    if let Some(l) = level.filter(|_| !self.guide.active()) {
+                        self.guide.panel.level = l;
+                    }
+                }
+                self.obs.step = level.map(|l| (l, now));
+                self.plugin = Some(s);
+            }
+            BridgeEvent::Clicked(b) => self.events.push(Event::UserClick(b)),
+            BridgeEvent::PressResult { button, error } => {
+                self.unanswered = None;
+                if let Some(e) = &error {
+                    self.press_failed(&button, e);
+                } else if !self.guide.active() {
+                    self.log(Level::Info, format!("Pressed {button}"));
+                }
+                // With no job running this only keeps the step size up to date.
+                self.events.push(if error.is_none() && !self.guide.active() {
+                    Event::UserClick(button)
+                } else {
+                    Event::PressResult { button, error }
+                });
+            }
+        }
+    }
+
+    pub fn tick(&mut self, now: f64) {
+        for e in self.bridge.as_ref().map(Bridge::poll).unwrap_or_default() {
+            self.bridge_event(e, now);
+        }
+        if let Some(sim) = &mut self.sim {
+            sim.tick(now, &mut self.obs);
+            if !self.guide.active() {
+                self.guide.panel.level = sim.level;
+            }
+        }
+        let events = std::mem::take(&mut self.events);
+        let actions = self.guide.tick(now, &self.obs, &events, &self.settings);
+        self.run(actions);
+    }
+}
+
+/// Start the background threads. They end with the process.
+pub fn spawn(core: &SharedCore, bank: &Arc<Mutex<DigitBank>>, repaint: impl Fn() + Send + Clone + 'static) {
+    let c = core.clone();
+    std::thread::spawn(move || {
+        loop {
+            c.lock().unwrap().tick(clock());
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+
+    let (c, bank, redraw) = (core.clone(), bank.clone(), repaint.clone());
+    std::thread::spawn(move || {
+        let mut reader = TableReader::default();
+        loop {
+            let t0 = clock();
+            let (frame, table, banner, settings, mut obs) = {
+                let c = c.lock().unwrap();
+                let frame = c.capture.as_ref().and_then(Capture::frame).filter(|_| c.sim.is_none());
+                (frame, c.table, c.banner, c.settings.clone(), c.obs.clone())
+            };
+            if let (Some(frame), Some(table)) = (frame, table) {
+                let seq = obs.seq;
+                reader.scan(
+                    &frame,
+                    &table,
+                    banner.as_ref(),
+                    t0,
+                    &mut bank.lock().unwrap(),
+                    settings.self_learn,
+                    &mut obs,
+                );
+                let changed = obs.seq != seq;
+                let mut c = c.lock().unwrap();
+                obs.step = c.obs.step; // comes from the plugin, not from the picture
+                if c.sim.is_none() {
+                    c.obs = obs;
+                }
+                if changed {
+                    redraw();
+                }
+            }
+            let left = 1.0 / settings.ocr_fps.clamp(1.0, 60.0) - (clock() - t0);
+            std::thread::sleep(Duration::from_secs_f64(left.max(0.005)));
+        }
+    });
+
+    let c = core.clone();
+    std::thread::spawn(move || {
+        let (mut solved, mut previous): (Option<Pose>, Option<Joints>) = (None, None);
+        loop {
+            let pose = c.lock().unwrap().obs.pose;
+            if let Some(p) = pose.filter(|_| pose != solved) {
+                let s = solve_ik(&pose_to_target(&p), previous.as_ref());
+                (solved, previous) = (pose, Some(s.q));
+                c.lock().unwrap().live = Some(s);
+                repaint();
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    });
+}

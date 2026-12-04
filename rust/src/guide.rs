@@ -1,0 +1,462 @@
+//! Carries out a press plan and checks every step against the read-out.
+//!
+//! In [`Mode::Assist`] the plugin highlights the next panel button and the *user* clicks it. In [`Mode::Auto`] the
+//! plugin clicks it. Either way the next press only comes after the robot did what the last one should have done;
+//! unexpected moves lead to a new plan. Auto mode is stricter: anything it cannot explain stops the job.
+//!
+//! No I/O here: [`Guide::tick`] gets observations and panel events and returns [`Action`]s.
+use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis};
+use crate::planner::{Press, describe_plan, fmt_step, plan_presses, read_res, step_value};
+use crate::reader::Observation;
+
+const MAX_RETRIES: u32 = 2;
+const MAX_ROUNDS: u32 = 8;
+const MAX_PRESSES: u32 = 90;
+/// The bot ignores presses that come faster than this.
+const PRESS_INTERVAL: f64 = 1.1;
+/// Pause after a press whose effect is too small to read.
+const TINY_PRESS_WAIT: f64 = 0.7;
+const STEP_ASSUME_DELAY: f64 = 0.5;
+const STEP_VERIFY_TIMEOUT: f64 = 3.5;
+const SETTLE_MAX: f64 = 30.0;
+const FINAL_MIN_WAIT: f64 = 0.6;
+const PRESS_REPLY_TIMEOUT: f64 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Assist,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Good,
+    Warn,
+    Bad,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Point the user at this panel button.
+    Highlight(String),
+    /// Click this panel button. Answered by [`Event::PressResult`].
+    Press(String),
+    ClearHighlight,
+    Log(Level, String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The user clicked a panel button.
+    UserClick(String),
+    PressResult {
+        button: String,
+        error: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum State {
+    Idle,
+    /// Waiting for the user's click, or for the moment auto mode may press.
+    Aim,
+    /// Auto mode asked for a press and waits for the plugin's answer.
+    Sent,
+    /// Checking what the press did.
+    After,
+    /// The user pressed something else; wait for the robot to settle, then re-plan.
+    Wrong,
+    Final,
+}
+
+/// What the panel is believed to be set to. Outlives a job.
+#[derive(Clone, Copy, Debug)]
+pub struct PanelState {
+    pub level: usize,
+}
+
+pub struct Guide {
+    state: State,
+    mode: Mode,
+    pub panel: PanelState,
+    /// Short text for the UI: (title, detail).
+    pub banner: (String, String),
+    target: Target,
+    plan: Vec<Press>,
+    index: usize,
+    rounds: u32,
+    presses: u32,
+    retries: u32,
+    t_start: f64,
+    t_press: f64,
+    last_press: f64,
+    before: Pose,
+    seq_before: u64,
+    level_before: usize,
+    out: Vec<Action>,
+}
+
+impl Guide {
+    pub fn new(level: usize) -> Self {
+        Self {
+            state: State::Idle,
+            mode: Mode::Assist,
+            panel: PanelState { level },
+            banner: ("Idle".into(), String::new()),
+            target: [None; 6],
+            plan: Vec::new(),
+            index: 0,
+            rounds: 0,
+            presses: 0,
+            retries: 0,
+            t_start: 0.0,
+            t_press: 0.0,
+            last_press: f64::NEG_INFINITY,
+            before: [0.0; 6],
+            seq_before: 0,
+            level_before: level,
+            out: Vec::new(),
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.state != State::Idle
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+    /// (presses done, presses planned) of the current plan.
+    pub fn progress(&self) -> (usize, usize) {
+        (self.index.min(self.plan.len()), self.plan.len())
+    }
+    /// The button the user should press now.
+    pub fn expected(&self) -> Option<String> {
+        (self.state == State::Aim && self.mode == Mode::Assist).then(|| self.plan[self.index].button())
+    }
+
+    pub fn start(&mut self, target: Target, mode: Mode, obs: &Observation, s: &Settings, now: f64) -> Vec<Action> {
+        if self.active() {
+            self.log(Level::Warn, "A job is already running. Stop it first.");
+        } else if let Some(pose) = obs.pose.filter(|_| obs.fresh(now)) {
+            if let Some((level, _)) = obs.step {
+                self.panel.level = level;
+            }
+            self.plan = plan_presses(&pose, &target, self.panel.level, s);
+            (self.target, self.mode, self.t_start) = (target, mode, now);
+            (self.index, self.rounds, self.presses, self.retries) = (0, 0, 0, 0);
+            let text = format!("Started: {} presses   {}", self.plan.len(), describe_plan(&self.plan));
+            self.log(Level::Info, text);
+            self.next(now);
+        } else {
+            self.log(Level::Warn, "The number table is not readable right now, so nothing was started.");
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    pub fn cancel(&mut self, why: &str) -> Vec<Action> {
+        if self.active() {
+            self.end("Stopped", why, Level::Warn);
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    pub fn tick(&mut self, now: f64, obs: &Observation, events: &[Event], s: &Settings) -> Vec<Action> {
+        for e in events {
+            self.event(e, now, s);
+        }
+        if self.active() {
+            if let Some(pose) = obs.pose.filter(|_| obs.fresh(now)) {
+                self.poll(now, obs, &pose, s);
+            } else if self.mode == Mode::Auto {
+                self.fail("Lost the number read-out.");
+            } else {
+                self.banner.1 = "Waiting for the number table to be readable again".into();
+            }
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    // ---------------------------------------------------------------- events
+
+    fn event(&mut self, e: &Event, now: f64, s: &Settings) {
+        match e {
+            Event::UserClick(b) if b.ends_with("Abort") => {
+                if self.active() {
+                    self.end("Stopped", "Abort was pressed on the panel", Level::Warn);
+                }
+            }
+            Event::UserClick(b) => {
+                let level = self.step_after(b, s);
+                if !self.active() {
+                    self.panel.level = level.unwrap_or(self.panel.level);
+                } else if !crate::panel::moves_robot(b) && level.is_none() {
+                    // Camera buttons do not matter.
+                } else if self.mode == Mode::Auto {
+                    self.panel.level = level.unwrap_or(self.panel.level);
+                    self.end(
+                        "Stopped",
+                        &format!("You pressed {b} yourself, so automatic pressing stopped"),
+                        Level::Warn,
+                    );
+                } else if self.state == State::Aim && *b == self.plan[self.index].button() {
+                    self.pressed(now);
+                } else if self.state == State::Aim || self.state == State::Wrong {
+                    self.log(Level::Warn, format!("You pressed {b}; re-planning from where the robot ends up."));
+                    self.panel.level = level.unwrap_or(self.panel.level);
+                    (self.state, self.t_press) = (State::Wrong, now);
+                    self.out.push(Action::ClearHighlight);
+                    self.banner = ("Checking…".into(), format!("you pressed {b}"));
+                } else if let Some(level) = level {
+                    // An extra step-size click while a move is being checked.
+                    self.panel.level = level;
+                }
+            }
+            Event::PressResult { button, error } => {
+                if self.state != State::Sent || *button != self.plan[self.index].button() {
+                    return;
+                }
+                match error {
+                    None => self.pressed(now),
+                    Some(e) => self.fail(&format!("Could not press {button}: {e}")),
+                }
+            }
+        }
+    }
+
+    /// Step level after pressing `button`, or `None` if it is not a step button.
+    fn step_after(&self, button: &str, s: &Settings) -> Option<usize> {
+        let plus = match button {
+            "Step+" => true,
+            "Step-" => false,
+            _ => return None,
+        };
+        Some(if plus == s.step_plus_larger {
+            self.panel.level.saturating_sub(1)
+        } else {
+            (self.panel.level + 1).min(crate::common::STEP_LEVELS.len() - 1)
+        })
+    }
+
+    fn pressed(&mut self, now: f64) {
+        self.presses += 1;
+        if self.presses > MAX_PRESSES {
+            return self.fail("Stopped after too many presses; something is not responding as expected.");
+        }
+        (self.state, self.t_press, self.last_press) = (State::After, now, now);
+        self.out.push(Action::ClearHighlight);
+        self.banner = ("Checking…".into(), format!("waiting for the robot after {}", self.plan[self.index].button()));
+    }
+
+    // ---------------------------------------------------------------- states
+
+    fn poll(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
+        match self.state {
+            State::Idle => {}
+            State::Aim => {
+                // Remember the pose from just before the press: by the time we hear about a click the robot may
+                // already have moved.
+                (self.before, self.seq_before) = (*pose, obs.seq);
+                if self.mode == Mode::Auto && now - self.last_press >= PRESS_INTERVAL {
+                    (self.state, self.t_press) = (State::Sent, now);
+                    self.out.push(Action::Press(self.plan[self.index].button()));
+                }
+            }
+            State::Sent => {
+                if now - self.t_press > PRESS_REPLY_TIMEOUT {
+                    self.fail("Discord did not answer the press request, so it may or may not have gone through.");
+                }
+            }
+            State::After => self.poll_after(now, obs, pose, s),
+            State::Wrong => {
+                if now - self.t_press >= 1.2 && self.settled(now, obs, s) {
+                    self.replan(now, pose, s, "different button pressed", false);
+                }
+            }
+            State::Final => self.poll_final(now, obs, pose, s),
+        }
+    }
+
+    fn settled(&self, now: f64, obs: &Observation, s: &Settings) -> bool {
+        now - obs.t_change >= s.settle && (!obs.has_banner || (obs.busy != Some(true) && now - obs.last_moving >= 0.35))
+    }
+
+    fn poll_after(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
+        let dt = now - self.t_press;
+        let (axis, positive, level) = match self.plan[self.index] {
+            Press::Step { level, .. } => return self.poll_step(now, obs, pose, s, level, dt),
+            Press::Jog { axis, positive, level } => (axis, positive, level),
+        };
+        let expect = step_value(level, axis) * if positive { 1.0 } else { -1.0 };
+        let res = read_res(axis);
+        if expect.abs() < 2.5 * res {
+            // Too small for the read-out to show; the final check covers it.
+            let saw_moving = obs.last_moving >= self.t_press;
+            let done = if !obs.has_banner {
+                dt >= TINY_PRESS_WAIT
+            } else if saw_moving {
+                dt >= 0.6 && (self.settled(now, obs, s) || dt >= SETTLE_MAX)
+            } else {
+                dt >= s.motion_wait
+            };
+            if done {
+                self.advance(now);
+            }
+            return;
+        }
+        if obs.seq == self.seq_before {
+            if dt > s.motion_wait && obs.busy != Some(true) {
+                self.no_effect();
+            }
+            return;
+        }
+        if !self.settled(now, obs, s) && dt <= SETTLE_MAX {
+            return;
+        }
+        let name = self.plan[self.index].button();
+        let moved = axis_delta(axis, self.before[axis], pose[axis]);
+        if (moved - expect).abs() <= (expect.abs() * 0.3).max(res * 1.6) {
+            self.log(Level::Good, format!("{name}  {moved:+.1}{}", UNITS[axis]));
+            return self.advance(now);
+        }
+        if moved.abs() <= res * 1.2 {
+            return self.no_effect();
+        }
+        self.log(Level::Warn, format!("{name} moved {moved:+.1}{}, expected {expect:+.1}", UNITS[axis]));
+        if moved * expect < 0.0 && self.mode == Mode::Auto {
+            return self.fail("The robot moved the opposite way.");
+        }
+        // Does the move fit another step size? Then the panel was not where we thought.
+        let off = |l: usize| (moved.abs() - step_value(l, axis)).abs();
+        let fits = (0..crate::common::STEP_LEVELS.len())
+            .filter(|&l| moved * expect > 0.0 && off(l) <= (0.3 * step_value(l, axis)).max(res * 1.6))
+            .min_by(|&a, &b| off(a).total_cmp(&off(b)));
+        if let Some(l) = fits.filter(|&l| l != level) {
+            self.panel.level = l;
+            self.log(Level::Info, format!("Panel step size is {} (from the measured move).", fmt_step(l)));
+        }
+        self.replan(now, pose, s, "unexpected move size", true);
+    }
+
+    fn poll_step(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings, want: usize, dt: f64) {
+        match obs.step {
+            Some((level, t)) if t >= self.t_press && level != self.level_before => {
+                self.panel.level = level;
+                if level == want {
+                    self.log(Level::Good, format!("Step size is now {}", fmt_step(want)));
+                    self.advance(now);
+                } else {
+                    self.replan(now, pose, s, "the step size is not what the plan expected", true);
+                }
+            }
+            Some(_) if dt > STEP_VERIFY_TIMEOUT => self.no_effect(),
+            Some(_) => {}
+            // The panel text is not available: trust the press, the next move will show if it was wrong.
+            None if dt >= STEP_ASSUME_DELAY => {
+                self.panel.level = want;
+                self.advance(now);
+            }
+            None => {}
+        }
+    }
+
+    fn no_effect(&mut self) {
+        let name = self.plan[self.index].button();
+        self.retries += 1;
+        if self.mode == Mode::Auto {
+            // A late press on top of a repeated one would move twice as far.
+            return self.fail(&format!("{name} had no visible effect. Check the robot before going on."));
+        }
+        if self.retries > MAX_RETRIES {
+            return self.fail(&format!(
+                "{name} had no effect after {} tries. The robot may be at a limit, or the panel step size is much \
+                 smaller than set here.",
+                MAX_RETRIES + 1
+            ));
+        }
+        self.log(Level::Warn, format!("No effect from {name}. Press it again."));
+        self.aim();
+    }
+
+    fn poll_final(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
+        let dt = now - self.t_press;
+        if dt < FINAL_MIN_WAIT || (!self.settled(now, obs, s) && dt < SETTLE_MAX) {
+            return;
+        }
+        let worst = (0..6)
+            .filter_map(|a| Some((a, axis_delta(a, pose[a], self.target[a]?))))
+            .filter(|(a, e)| e.abs() > if *a < 3 { s.pos_tol } else { s.ang_tol })
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        match worst {
+            Some((a, e)) => {
+                let why = format!("{} is {e:+.1}{} off", AXES[a], UNITS[a]);
+                self.replan(now, pose, s, &why, true);
+            }
+            None => {
+                let at: Vec<String> = (0..6)
+                    .filter(|&a| self.target[a].is_some())
+                    .map(|a| format!("{} {}", AXES[a], fmt_axis(a, pose[a])))
+                    .collect();
+                let text = format!("{} presses, {:.0}s: {}", self.presses, now - self.t_start, at.join("  "));
+                self.end("Target reached", &text, Level::Good);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- transitions
+
+    fn replan(&mut self, now: f64, pose: &Pose, s: &Settings, why: &str, counts: bool) {
+        self.rounds += counts as u32;
+        if self.rounds > MAX_ROUNDS {
+            return self.fail("Could not reach the target within tolerance. It may be out of reach.");
+        }
+        self.plan = plan_presses(pose, &self.target, self.panel.level, s);
+        (self.index, self.retries) = (0, 0);
+        let text = format!("Re-planned ({why}): {} presses   {}", self.plan.len(), describe_plan(&self.plan));
+        self.log(Level::Warn, text);
+        self.next(now);
+    }
+
+    fn advance(&mut self, now: f64) {
+        self.index += 1;
+        self.retries = 0;
+        self.next(now);
+    }
+
+    fn next(&mut self, now: f64) {
+        if self.index < self.plan.len() {
+            self.aim();
+        } else {
+            (self.state, self.t_press) = (State::Final, now);
+            self.out.push(Action::ClearHighlight);
+            self.banner = ("Checking the pose".into(), "comparing the read-out with the target".into());
+        }
+    }
+
+    fn aim(&mut self) {
+        let p = self.plan[self.index];
+        self.state = State::Aim;
+        self.level_before = self.panel.level;
+        let verb = if self.mode == Mode::Auto { "Pressing" } else { "Press" };
+        self.banner = (
+            format!("{verb} {}", p.button().replace('-', "−")),
+            format!("{} of {}  ·  {}", self.index + 1, self.plan.len(), p.label()),
+        );
+        self.out.push(Action::Highlight(p.button()));
+    }
+
+    fn fail(&mut self, why: &str) {
+        self.end("Needs attention", why, Level::Bad);
+    }
+
+    fn end(&mut self, title: &str, detail: &str, level: Level) {
+        self.state = State::Idle;
+        self.banner = (title.into(), detail.into());
+        self.out.push(Action::ClearHighlight);
+        self.log(level, format!("{title}: {detail}"));
+    }
+
+    fn log(&mut self, level: Level, text: impl Into<String>) {
+        self.out.push(Action::Log(level, text.into()));
+    }
+}

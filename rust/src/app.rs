@@ -1,0 +1,1266 @@
+//! The window.
+use crate::capture::{Capture, CaptureState, Source};
+use crate::common::*;
+use crate::config::{self, Config, Waypoint};
+use crate::core::{self, Core, SharedCore};
+use crate::digits::DigitBank;
+use crate::gamepad::{self, Layer, PadMode};
+use crate::guide::{Level, Mode};
+use crate::kinematics::{self as k, IkSolution, Joints};
+use crate::model::{self, Camera};
+use crate::objects::{Object, parse_points};
+use crate::pad_view::PadView;
+use crate::planner::{Press, describe_plan, fmt_step, plan_presses};
+use crate::reader::{Frame, Region, split_cells, to_gray};
+use crate::render::{Renderer, Scene};
+use crate::{ai, bridge::Bridge, sim::Sim, x11};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
+use eframe::egui_glow;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+
+const BG: Color32 = Color32::from_rgb(0x13, 0x15, 0x1a);
+const PANEL: Color32 = Color32::from_rgb(0x19, 0x1c, 0x22);
+const CARD: Color32 = Color32::from_rgb(0x1f, 0x23, 0x2b);
+const LINE: Color32 = Color32::from_rgb(0x30, 0x36, 0x41);
+const TEXT: Color32 = Color32::from_rgb(0xe8, 0xe9, 0xed);
+const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa2, 0xaf);
+const YELLOW: Color32 = Color32::from_rgb(0xf2, 0xc2, 0x30);
+const GREEN: Color32 = Color32::from_rgb(0x4f, 0xbf, 0x7a);
+const AMBER: Color32 = Color32::from_rgb(0xf0, 0xa0, 0x20);
+const RED: Color32 = Color32::from_rgb(0xe5, 0x53, 0x4b);
+
+#[derive(Default)]
+pub struct Options {
+    /// Use a pretend robot.
+    pub sim: bool,
+    /// Read this picture instead of sharing the screen.
+    pub image: Option<PathBuf>,
+    pub config_dir: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Move,
+    Map,
+    Setup,
+    Log,
+    /// Takes up the whole window.
+    Controller,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Table,
+    Banner,
+}
+
+/// An object being recorded.
+struct Draft {
+    plate: bool,
+    text: String,
+    size: f64,
+    inner: f64,
+}
+
+pub struct App {
+    core: SharedCore,
+    bank: Arc<Mutex<DigitBank>>,
+    cfg: Config,
+    saved: Config,
+    save_at: f64,
+    /// Where the config lives. `None` when it must not be written.
+    dir: Option<PathBuf>,
+    renderer: Option<Arc<Mutex<Renderer>>>,
+    camera: Camera,
+    tab: Tab,
+
+    q_vis: Joints,
+    q_speed: f64,
+    trail: Vec<nalgebra::Vector3<f64>>,
+    trail_seq: u64,
+    last_t: f64,
+    follow: bool,
+
+    fields: [String; 6],
+    relative: bool,
+    ghost: Option<(Pose, IkSolution)>,
+
+    ai_prompt: String,
+    ai_reply: Option<Receiver<anyhow::Result<Target>>>,
+    waypoint_name: String,
+    selected: Option<usize>,
+    draft: Option<Draft>,
+    map_error: String,
+
+    pick: Pick,
+    x11_targets: Vec<x11::Target>,
+    drag_from: Option<egui::Pos2>,
+    texture: Option<egui::TextureHandle>,
+    texture_t: f64,
+    teach: [String; 6],
+    teach_result: String,
+
+    pad_view: PadView,
+    /// Unrounded target while the controller moves it.
+    pad_target: [Option<f64>; 6],
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> anyhow::Result<Self> {
+        style(&cc.egui_ctx);
+        let mut notes: Vec<(Level, String)> = Vec::new();
+        let mut dir = Some(opts.config_dir.clone());
+        let bank_path = opts.config_dir.join("digits.npz");
+        std::fs::create_dir_all(&opts.config_dir)?;
+        let mut bank = DigitBank::open(Some(bank_path.clone()));
+        let mut first_start = false;
+        let cfg = match Config::load(&opts.config_dir) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                first_start = true;
+                // Take over the Python app's setup if we are run from its folder.
+                let old =
+                    ["r08_config.json", "../r08_config.json"].map(PathBuf::from).into_iter().find(|p| p.is_file());
+                match old.as_deref().map(Config::import_python) {
+                    Some(Ok(c)) => {
+                        let old_bank = old.unwrap().with_file_name("r08_digits.npz");
+                        if !bank_path.exists()
+                            && let Ok(n) = bank.import(&old_bank)
+                        {
+                            notes.push((
+                                Level::Good,
+                                format!("Took over {n} learned digit samples from the Python app."),
+                            ));
+                        }
+                        notes.push((
+                            Level::Good,
+                            "Took over settings, waypoints and objects from the Python app.".into(),
+                        ));
+                        c
+                    }
+                    Some(Err(e)) => {
+                        notes.push((Level::Warn, format!("Could not read the Python app's config: {e:#}")));
+                        Config::default()
+                    }
+                    None => Config::default(),
+                }
+            }
+            Err(e) => {
+                notes.push((Level::Bad, format!("{e:#}. Using defaults; changes will not be saved.")));
+                dir = None;
+                Config::default()
+            }
+        };
+
+        let mut core = Core::new(cfg.settings.clone(), cfg.level);
+        (core.table, core.banner) = (cfg.table, cfg.banner);
+        core.pad_cfg = cfg.pad.clone();
+        for (l, t) in notes {
+            core.log(l, t);
+        }
+        if opts.sim {
+            let start = cfg.waypoints.first().map_or([60.0, 0.0, -18.0, 180.0, -3.0, 0.0], |w| w.pose);
+            core.sim = Some(Sim::new(start, cfg.level));
+            core.log(Level::Info, "Simulation: nothing is sent to the real robot.");
+        } else {
+            match Bridge::start(cfg.settings.bridge_port) {
+                Ok(b) => core.bridge = Some(b),
+                Err(e) => core.log(Level::Bad, format!("The Discord plugin cannot connect: {e:#}")),
+            }
+            if let Some(path) = &opts.image {
+                core.capture = Some(Capture::still(crate::capture::load_still(path)?));
+            } else if x11::session() {
+                core.capture = cfg.x11_target.clone().map(|t| Capture::start(Source::X11(t)));
+            } else if let Some(token) = &cfg.capture_token {
+                core.capture = Some(Capture::start(Source::Portal(Some(token.clone()))));
+            }
+        }
+
+        let renderer = cc.gl.as_ref().and_then(|gl| match Renderer::new(gl) {
+            Ok(r) => Some(Arc::new(Mutex::new(r))),
+            Err(e) => {
+                core.log(Level::Bad, format!("No 3D view: {e}"));
+                None
+            }
+        });
+
+        let (core, bank) = (Arc::new(Mutex::new(core)), Arc::new(Mutex::new(bank)));
+        let ctx = cc.egui_ctx.clone();
+        core::spawn(&core, &bank, move || ctx.request_repaint());
+        let ctx = cc.egui_ctx.clone();
+        gamepad::spawn(&core, move || ctx.request_repaint());
+        Ok(Self {
+            core,
+            bank,
+            // Anything taken over on the first start still has to be written.
+            saved: if first_start { Config::default() } else { cfg.clone() },
+            cfg,
+            save_at: 0.0,
+            dir,
+            renderer,
+            camera: Camera::default(),
+            tab: Tab::Move,
+            q_vis: [0.0, 0.0, 0.0, 0.0, -0.6, 0.0],
+            q_speed: 0.0,
+            trail: vec![],
+            trail_seq: 0,
+            last_t: clock(),
+            follow: false,
+            fields: Default::default(),
+            relative: false,
+            ghost: None,
+            ai_prompt: String::new(),
+            ai_reply: None,
+            waypoint_name: String::new(),
+            selected: None,
+            draft: None,
+            map_error: String::new(),
+            pick: Pick::Table,
+            x11_targets: vec![],
+            drag_from: None,
+            texture: None,
+            texture_t: 0.0,
+            teach: Default::default(),
+            teach_result: String::new(),
+            pad_view: PadView::default(),
+            pad_target: [None; 6],
+        })
+    }
+
+    // ---------------------------------------------------------------- targets
+
+    fn target(&self, pose: Option<Pose>) -> Result<Target, String> {
+        let mut t: Target = [None; 6];
+        for i in 0..6 {
+            let raw = self.fields[i].trim().replace(',', ".").replace('−', "-");
+            if raw.is_empty() {
+                continue;
+            }
+            let mut v: f64 =
+                raw.parse().ok().filter(|v: &f64| v.is_finite()).ok_or(format!("{raw} is not a number"))?;
+            if self.relative {
+                v += pose.ok_or("Relative moves need a readable pose")?[i];
+            }
+            if i < 3 && v.abs() > 150.0 {
+                return Err(format!("{} = {v} is out of range", AXES[i]));
+            }
+            t[i] = Some(if i < 3 { v } else { wrap180(v) });
+        }
+        Ok(t)
+    }
+
+    fn set_fields(&mut self, t: &Target) {
+        self.relative = false;
+        self.fields = std::array::from_fn(|i| t[i].map(|v| fmt_axis(i, v)).unwrap_or_default());
+    }
+
+    /// Keep the translucent target arm in step with the fields.
+    fn update_ghost(&mut self, pose: Option<Pose>, target: &Result<Target, String>) {
+        let full = match (pose, target) {
+            (Some(p), Ok(t)) if t.iter().any(Option::is_some) => std::array::from_fn(|i| t[i].unwrap_or(p[i])),
+            _ => {
+                self.ghost = None;
+                return;
+            }
+        };
+        if self.ghost.as_ref().is_none_or(|(p, _)| *p != full) {
+            self.ghost = Some((full, k::solve_ik(&k::pose_to_target(&full), Some(&self.q_vis))));
+        }
+    }
+
+    // ---------------------------------------------------------------- controller
+
+    /// Move the 3D view and the target with the sticks. Returns true while something is held.
+    fn apply_pad(&mut self, core: &Core, dt: f64) -> bool {
+        let out = &core.pad.out;
+        let [orbit_x, orbit_y, pan_x, pan_y, zoom] = out.view.map(|v| v * dt);
+        self.camera.orbit(orbit_x * 220.0, orbit_y * 220.0);
+        if pan_x != 0.0 || pan_y != 0.0 {
+            self.camera.pan(-pan_x * 500.0, pan_y * 500.0, 800.0);
+            self.follow = false;
+        }
+        self.camera.zoom(zoom * 8.0);
+
+        let target_mode = self.cfg.pad.mode == PadMode::Target && !core.guide.active();
+        if target_mode
+            && out.jog != [0.0; 6]
+            && let Some(pose) = core.obs.pose
+            && let Ok(t) = self.target(Some(pose))
+        {
+            if self.relative {
+                self.set_fields(&t);
+            }
+            for i in (0..6).filter(|&i| out.jog[i] != 0.0) {
+                let v = self.pad_target[i].or(t[i]).unwrap_or(pose[i]);
+                let v = v + out.jog[i] * dt * if i < 3 { 10.0 } else { 40.0 };
+                let v = if i < 3 { v.clamp(-150.0, 150.0) } else { wrap180(v) };
+                self.pad_target[i] = Some(v);
+                self.fields[i] = fmt_axis(i, v);
+            }
+        }
+        (0..6).filter(|&i| out.jog[i] == 0.0).for_each(|i| self.pad_target[i] = None);
+        out.jog != [0.0; 6] || out.view != [0.0; 5]
+    }
+
+    fn controller_page(&mut self, ui: &mut Ui, core: &mut Core) {
+        let held = core.pad.out.layer;
+        let layer = if held == Layer::Position { self.pad_view.layer } else { held };
+        egui::Panel::top("pad-bar").frame(egui::Frame::new().fill(PANEL).inner_margin(10)).show(ui, |ui| {
+            let c = &mut self.cfg.pad;
+            ui.horizontal(|ui| {
+                if ui.button("‹ Back").clicked() {
+                    self.tab = Tab::Move;
+                }
+                ui.checkbox(&mut c.enabled, "Use controller");
+                let shown = c.device.clone().unwrap_or_else(|| match &core.pad.state {
+                    Some(s) => format!("Automatic: {}", s.name),
+                    None => "Automatic".into(),
+                });
+                egui::ComboBox::from_id_salt("pad").width(240.0).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut c.device, None, "Automatic (the one being used)");
+                    for n in &core.pad.names {
+                        ui.selectable_value(&mut c.device, Some(n.clone()), n);
+                    }
+                });
+                match (&core.pad.error, &core.pad.state) {
+                    (Some(e), _) => ui.colored_label(RED, e),
+                    (None, None) => ui.colored_label(AMBER, "Not connected"),
+                    _ => ui.colored_label(GREEN, "Connected"),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let abort = egui::Button::new(RichText::new("ABORT").strong().color(Color32::WHITE))
+                        .fill(Color32::from_rgb(0xb3, 0x2b, 0x24));
+                    if ui.add_sized([110.0, 28.0], abort).clicked() {
+                        core.abort();
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Jogging");
+                ui.selectable_value(&mut c.mode, PadMode::Target, "moves the target only")
+                    .on_hover_text("Nothing is sent to the robot until you start the move yourself");
+                ui.selectable_value(&mut c.mode, PadMode::Press, "presses the panel").on_hover_text(
+                    "Moves the robot: one panel press at a time for as long as a stick or button is held",
+                );
+                ui.separator();
+                ui.label("Stick threshold");
+                ui.add(egui::DragValue::new(&mut c.threshold).range(0.1..=0.95).speed(0.01));
+                ui.add_enabled_ui(c.mode == PadMode::Press, |ui| {
+                    ui.label("Repeat every");
+                    ui.add(egui::DragValue::new(&mut c.repeat).range(1.1..=10.0).speed(0.02).suffix(" s"))
+                        .on_hover_text("The bot ignores presses that come faster than about one per second");
+                    ui.checkbox(&mut c.wait_idle, "Wait for the robot to stop");
+                });
+                if ui.button("Default bindings").clicked() {
+                    let d = gamepad::PadConfig::default();
+                    (c.buttons, c.sticks) = (d.buttons, d.sticks);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Sticks");
+                for l in Layer::ALL {
+                    if ui.selectable_label(layer == l, l.name()).clicked() {
+                        self.pad_view.layer = l;
+                    }
+                }
+                ui.colored_label(
+                    MUTED,
+                    "The sticks switch to Angle or View while that “hold” button is down. Buttons always do the same.",
+                );
+            });
+        });
+        egui::Panel::bottom("pad-log").frame(egui::Frame::new().fill(PANEL).inner_margin(8)).show(ui, |ui| {
+            let text = core.log.back().map_or("", |l| l.text.as_str());
+            ui.colored_label(MUTED, text);
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| {
+            self.pad_view.show(ui, &mut self.cfg.pad, core.pad.state.as_ref(), layer);
+        });
+    }
+
+    // ---------------------------------------------------------------- drawn arm
+
+    /// Ease the drawn arm towards the solved joints. Returns true while it is moving.
+    fn animate(&mut self, live: Option<&IkSolution>, dt: f64) -> bool {
+        let Some(live) = live else { return false };
+        let goal = k::unwrap_to(live.q, Some(&self.q_vis));
+        let diff: Joints = std::array::from_fn(|i| goal[i] - self.q_vis[i]);
+        let biggest = diff.iter().fold(0.0f64, |m, d| m.max(d.abs()));
+        if biggest < 2e-4 {
+            self.q_speed = 0.0;
+            return false;
+        }
+        let s = &self.cfg.settings;
+        let smooth = s.pose_smoothing.clamp(0.05, 1.0);
+        let wanted = s.viz_deg_s.to_radians().min(biggest * (4.0 + 12.0 * smooth));
+        let accel = (120.0 + 180.0 * smooth).to_radians() * dt;
+        self.q_speed += (wanted - self.q_speed).clamp(-accel, accel);
+        let step = (self.q_speed * dt / biggest).min(1.0);
+        (0..6).for_each(|i| self.q_vis[i] += diff[i] * step);
+        true
+    }
+
+    fn viewport(&mut self, ui: &mut Ui, raw_pose: Option<Pose>) {
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let d = resp.drag_delta();
+        if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+            self.camera.orbit(d.x as f64, d.y as f64);
+        } else if resp.dragged() {
+            self.camera.pan(d.x as f64, d.y as f64, rect.height() as f64);
+            self.follow = false;
+        }
+        if resp.hovered() {
+            self.camera.zoom(ui.input(|i| i.smooth_scroll_delta().y) as f64 / 50.0);
+        }
+
+        let view = self.camera.view(rect.width() as f64, rect.height() as f64);
+        let mut objects = Vec::new();
+        for (i, o) in self.cfg.objects.iter().enumerate() {
+            model::object_mesh(o, self.selected == Some(i), &mut objects);
+        }
+        let ghost_color = if self.ghost.as_ref().is_some_and(|g| g.1.reachable()) { GREEN } else { AMBER };
+        let scene = Scene {
+            view: view.clone(),
+            joints: self.q_vis,
+            ghost: self
+                .ghost
+                .as_ref()
+                .map(|(_, s)| (s.q, [ghost_color.r(), ghost_color.g(), ghost_color.b()].map(|c| c as f32 / 255.0))),
+            objects,
+            axes: self.cfg.settings.show_axes,
+        };
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 0.0, Color32::from_rgb(0x12, 0x15, 0x1a));
+        if let Some(r) = self.renderer.clone() {
+            p.add(egui::PaintCallback {
+                rect,
+                callback: Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
+                    r.lock().unwrap().paint(painter.gl(), &scene);
+                })),
+            });
+        }
+
+        let at = |v: &nalgebra::Vector3<f64>| view.project(v).map(|[x, y]| rect.min + vec2(x, y));
+        let small = FontId::proportional(12.0);
+        if self.cfg.settings.show_trail {
+            for w in self.trail.windows(2) {
+                if let (Some(a), Some(b)) = (at(&w[0]), at(&w[1])) {
+                    p.line_segment([a, b], Stroke::new(1.5, YELLOW.gamma_multiply(0.6)));
+                }
+            }
+        }
+        for o in self.cfg.objects.iter().filter(|o| o.size().is_some()) {
+            if let Some(c) = at(&o.center()) {
+                p.text(c, Align2::CENTER_CENTER, o.name(), small.clone(), TEXT);
+            }
+        }
+        let picked: Vec<[f64; 3]> = match (&self.draft, self.selected) {
+            (Some(d), _) => parse_points(&d.text).unwrap_or_default(),
+            (None, Some(i)) => self.cfg.objects.get(i).map(|o| o.points().to_vec()).unwrap_or_default(),
+            _ => vec![],
+        };
+        for (i, pt) in picked.iter().enumerate() {
+            if let Some(c) = at(&k::world_to_base(*pt)) {
+                p.circle_filled(c, 4.0, YELLOW);
+                p.text(c + vec2(7.0, 0.0), Align2::LEFT_CENTER, i + 1, small.clone(), YELLOW);
+            }
+        }
+        if let (Some(tip), true) = (at(&k::forward(&self.q_vis).tip), raw_pose.is_some()) {
+            p.circle_stroke(tip, 6.0, Stroke::new(2.0, YELLOW));
+        }
+        if let Some((pose, s)) = &self.ghost {
+            if let Some(tip) = at(&k::forward(&s.q).tip) {
+                p.circle_stroke(tip, 6.0, Stroke::new(2.0, ghost_color));
+            }
+            let note = if s.reachable() { "" } else { "   (the model cannot reach this)" };
+            let text: Vec<String> = (0..6).map(|i| format!("{} {}", AXES[i], fmt_axis(i, pose[i]))).collect();
+            p.text(
+                rect.left_bottom() + vec2(14.0, -14.0),
+                Align2::LEFT_BOTTOM,
+                format!("Target  {}{note}", text.join("  ")),
+                FontId::proportional(13.0),
+                ghost_color,
+            );
+        }
+
+        // View buttons over the picture.
+        let bar = egui::Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(rect.width() - 20.0, 28.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+            ui.horizontal(|ui| {
+                for (name, azim, elev) in Camera::PRESETS {
+                    if ui.button(name).clicked() {
+                        (self.camera.azim, self.camera.elev) = (azim, elev);
+                    }
+                }
+                if ui.button("Reset").clicked() {
+                    self.camera = Camera::default();
+                    self.follow = false;
+                }
+                ui.toggle_value(&mut self.follow, "Follow tool");
+                ui.toggle_value(&mut self.cfg.settings.show_trail, "Trail");
+                ui.toggle_value(&mut self.cfg.settings.show_axes, "Axes");
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- tabs
+
+    fn move_tab(&mut self, ui: &mut Ui, core: &mut Core, target: &Result<Target, String>) {
+        let pose = core.obs.pose;
+        let running = core.guide.active();
+
+        card(ui, "Go to pose", |ui| {
+            for row in 0..2 {
+                ui.horizontal(|ui| {
+                    for i in row * 3..row * 3 + 3 {
+                        ui.add_sized([20.0, 22.0], egui::Label::new(RichText::new(AXES[i]).color(MUTED)));
+                        ui.add_enabled_ui(!running, |ui| {
+                            ui.add_sized(
+                                [90.0, 22.0],
+                                egui::TextEdit::singleline(&mut self.fields[i]).hint_text("keep"),
+                            );
+                        });
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_enabled(!running, egui::Checkbox::new(&mut self.relative, "Relative"));
+                if ui.add_enabled(pose.is_some() && !running, egui::Button::new("Use current")).clicked() {
+                    self.set_fields(&pose.unwrap().map(Some));
+                }
+                if ui.add_enabled(!running, egui::Button::new("Clear")).clicked() {
+                    self.fields = Default::default();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Panel step");
+                let from_panel = core.obs.step.is_some();
+                ui.add_enabled_ui(!running && !from_panel, |ui| {
+                    egui::ComboBox::from_id_salt("step").selected_text(fmt_step(core.guide.panel.level)).show_ui(
+                        ui,
+                        |ui| {
+                            for l in 0..STEP_LEVELS.len() {
+                                ui.selectable_value(&mut core.guide.panel.level, l, fmt_step(l));
+                            }
+                        },
+                    );
+                });
+                ui.label(
+                    RichText::new(if from_panel { "read from the panel" } else { "set this to what the panel shows" })
+                        .color(MUTED),
+                );
+            });
+
+            let has_target = target.as_ref().is_ok_and(|t| t.iter().any(Option::is_some));
+            let plan: Vec<Press> = match (pose, target) {
+                (Some(p), Ok(t)) if !running => plan_presses(&p, t, core.guide.panel.level, &core.settings),
+                _ => vec![],
+            };
+            if running {
+                // The status card below has the details.
+            } else if let Err(e) = target {
+                ui.colored_label(RED, e);
+            } else if pose.is_none() {
+                ui.colored_label(MUTED, "Waiting for a readable pose. See Setup.");
+            } else if !has_target {
+                ui.colored_label(MUTED, "Type where the tool tip should go. Empty fields stay as they are.");
+            } else if plan.is_empty() {
+                ui.colored_label(GREEN, "Already there.");
+            } else {
+                ui.label(format!("{} presses", plan.len()));
+                ui.label(RichText::new(describe_plan(&plan)).color(MUTED).size(12.0));
+                if self.ghost.as_ref().is_some_and(|g| !g.1.reachable()) {
+                    ui.colored_label(AMBER, "The model cannot reach this pose, so the real robot may stop at a limit.");
+                }
+            }
+            let ready = !plan.is_empty();
+            let blocker = core.press_blocker();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(ready, primary("Guide me"))
+                    .on_hover_text("Shows the next button; you press it")
+                    .clicked()
+                {
+                    core.start_job(*target.as_ref().unwrap(), Mode::Assist);
+                }
+                let auto = ui.add_enabled(ready && blocker.is_none(), egui::Button::new("Press for me"));
+                if auto.on_hover_text("Presses the panel buttons itself and checks every move").clicked() {
+                    core.start_job(*target.as_ref().unwrap(), Mode::Auto);
+                }
+            });
+            if let Some(why) = blocker {
+                ui.label(RichText::new(format!("“Press for me” is off: {why}")).color(MUTED).size(12.0));
+            }
+        });
+
+        card(ui, "Progress", |ui| {
+            let (title, detail) = &core.guide.banner;
+            let color = match title.as_str() {
+                "Target reached" => GREEN,
+                "Needs attention" => RED,
+                "Stopped" => AMBER,
+                _ if running => YELLOW,
+                _ => TEXT,
+            };
+            ui.label(RichText::new(title).size(18.0).strong().color(color));
+            if !detail.is_empty() {
+                ui.label(detail);
+            }
+            if running {
+                let (i, n) = core.guide.progress();
+                ui.add(egui::ProgressBar::new(i as f32 / n.max(1) as f32).desired_height(6.0).fill(YELLOW));
+                ui.horizontal(|ui| {
+                    if ui.button("Stop guide").clicked() {
+                        core.stop_job();
+                    }
+                    let blind = core.plugin.is_none() && core.sim.is_none();
+                    if blind && core.guide.expected().is_some() && ui.add(primary("I pressed it")).clicked() {
+                        core.confirm_expected();
+                    }
+                });
+            }
+        });
+
+        card(ui, "Panel", |ui| {
+            let abort = egui::Button::new(RichText::new("ABORT").strong().color(Color32::WHITE))
+                .fill(Color32::from_rgb(0xb3, 0x2b, 0x24));
+            if ui.add_sized([ui.available_width(), 32.0], abort).clicked() {
+                core.abort();
+            }
+            let usable = core.press_blocker().is_none()
+                && (!running || (core.sim.is_some() && core.guide.mode() == Mode::Assist));
+            let next = core.guide.expected();
+            ui.add_enabled_ui(usable, |ui| {
+                let mut pad = |ui: &mut Ui, name: &str| {
+                    let mut b = egui::Button::new(name.replace('-', "−")).min_size(vec2(56.0, 26.0));
+                    if next.as_deref() == Some(name) {
+                        b = b.stroke(Stroke::new(2.0, YELLOW));
+                    }
+                    if ui.add(b).clicked() {
+                        core.manual_press(name);
+                    }
+                };
+                egui::Grid::new("jog").spacing([6.0, 6.0]).show(ui, |ui| {
+                    for sign in ["+", "-"] {
+                        AXES.iter().for_each(|a| pad(ui, &format!("{a}{sign}")));
+                        ui.end_row();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for b in ["Step+", "Step-", "Safe J23", "Safe J1456", "Back Up"] {
+                        pad(ui, b);
+                    }
+                });
+                ui.collapsing("Camera", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for b in [
+                            "Cam Up",
+                            "Cam Down",
+                            "Cam Left",
+                            "Cam Right",
+                            "Zoom+",
+                            "Zoom-",
+                            "Cam Step+",
+                            "Cam Step-",
+                            "Switch Camera",
+                            "Reset Camera",
+                        ] {
+                            pad(ui, b);
+                        }
+                    });
+                });
+            });
+        });
+
+        card(ui, "Waypoints", |ui| {
+            let mut delete = None;
+            for i in 0..self.cfg.waypoints.len() {
+                ui.horizontal(|ui| {
+                    let w = self.cfg.waypoints[i].clone();
+                    if ui.add_enabled(!running, egui::Button::new("Load")).clicked() {
+                        self.set_fields(&w.pose.map(Some));
+                    }
+                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                        delete = Some(i);
+                    }
+                    let at: Vec<String> = (0..6).map(|i| fmt_axis(i, w.pose[i])).collect();
+                    ui.label(&w.name).on_hover_text(at.join("  "));
+                });
+            }
+            if let Some(i) = delete {
+                self.cfg.waypoints.remove(i);
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.waypoint_name).hint_text("Name").desired_width(160.0));
+                let ok = pose.is_some() && !self.waypoint_name.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new("Save current pose")).clicked() {
+                    let name = std::mem::take(&mut self.waypoint_name).trim().to_owned();
+                    self.cfg.waypoints.push(Waypoint { name, pose: pose.unwrap() });
+                }
+            });
+        });
+
+        card(ui, "Ask local AI for a pose", |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.ai_prompt)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("e.g. raise the tool 10 inches and level it"),
+            );
+            ui.horizontal(|ui| {
+                let idle = self.ai_reply.is_none() && !self.ai_prompt.trim().is_empty() && !running;
+                if ui.add_enabled(idle, egui::Button::new("Suggest")).clicked() {
+                    let (tx, rx) = channel();
+                    let (prompt, s, ctx) = (self.ai_prompt.clone(), self.cfg.settings.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(ai::suggest(&prompt, pose, &s.ai_url, &s.ai_model));
+                        ctx.request_repaint();
+                    });
+                    self.ai_reply = Some(rx);
+                }
+                if self.ai_reply.is_some() {
+                    ui.spinner();
+                }
+                ui.label(RichText::new("Only fills in the fields above.").color(MUTED).size(12.0));
+            });
+        });
+        if let Some(reply) = self.ai_reply.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ai_reply = None;
+            match reply {
+                Ok(t) if !running => {
+                    self.set_fields(&t);
+                    core.log(Level::Info, "The AI suggested a pose. Check it before you start.");
+                }
+                Ok(_) => {}
+                Err(e) => core.log(Level::Bad, format!("AI: {e:#}")),
+            }
+        }
+    }
+
+    fn map_tab(&mut self, ui: &mut Ui, core: &mut Core) {
+        card(ui, "Mapped objects", |ui| {
+            if self.cfg.objects.is_empty() {
+                ui.colored_label(MUTED, "Touch an object with the tool tip to add it to the 3D view.");
+            }
+            let mut delete = None;
+            for (i, o) in self.cfg.objects.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                        delete = Some(i);
+                    }
+                    if ui.selectable_label(self.selected == Some(i), o.summary()).clicked() {
+                        self.selected = if self.selected == Some(i) { None } else { Some(i) };
+                    }
+                });
+            }
+            if let Some(i) = delete {
+                self.cfg.objects.remove(i);
+                self.selected = None;
+            }
+        });
+        card(ui, "Add an object", |ui| {
+            let Some(d) = &mut self.draft else {
+                ui.horizontal(|ui| {
+                    for (label, plate, size) in [("New plate", true, 0.5), ("New pipe", false, 4.0)] {
+                        if ui.button(label).clicked() {
+                            self.draft = Some(Draft { plate, text: String::new(), size, inner: 0.0 });
+                            self.map_error.clear();
+                        }
+                    }
+                });
+                return;
+            };
+            let need = if d.plate { 3 } else { 2 };
+            ui.label(if d.plate {
+                "Three points on the top face: a corner, the next corner, then the far side."
+            } else {
+                "Two points along the top of the pipe."
+            });
+            ui.add(
+                egui::TextEdit::multiline(&mut d.text)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("X Y Z in inches, one point per line"),
+            );
+            if ui.add_enabled(core.obs.pose.is_some(), egui::Button::new("Add tool tip position")).clicked() {
+                let p = core.obs.pose.unwrap();
+                if !d.text.is_empty() && !d.text.ends_with('\n') {
+                    d.text.push('\n');
+                }
+                d.text += &format!("X {:+.1}  Y {:+.1}  Z {:+.1}\n", p[0], p[1], p[2]);
+            }
+            ui.horizontal(|ui| {
+                ui.label(if d.plate { "Thickness" } else { "Outside ⌀" });
+                ui.add(egui::DragValue::new(&mut d.size).range(0.01..=60.0).speed(0.05).suffix(" in"));
+                if !d.plate {
+                    ui.label("Inside ⌀");
+                    ui.add(
+                        egui::DragValue::new(&mut d.inner)
+                            .range(0.0..=(d.size - 0.01).max(0.0))
+                            .speed(0.05)
+                            .suffix(" in"),
+                    );
+                }
+            });
+            let (mut add, mut cancel) = (false, false);
+            ui.horizontal(|ui| {
+                add = ui.add(primary("Add")).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            if add {
+                let n = 1 + self.cfg.objects.iter().filter(|o| matches!(o, Object::Plate { .. }) == d.plate).count();
+                let object = parse_points(&d.text).and_then(|pts| {
+                    if pts.len() != need {
+                        return Err(format!("This needs {need} points, not {}.", pts.len()));
+                    }
+                    let o = if d.plate {
+                        Object::Plate { name: format!("Plate {n}"), pts, thickness: d.size }
+                    } else {
+                        Object::Pipe { name: format!("Pipe {n}"), pts, outer: d.size, inner: d.inner }
+                    };
+                    o.size().is_some().then_some(o).ok_or("The points are too close together or in one line.".into())
+                });
+                match object {
+                    Ok(o) => {
+                        self.cfg.objects.push(o);
+                        self.selected = Some(self.cfg.objects.len() - 1);
+                        cancel = true;
+                    }
+                    Err(e) => self.map_error = e,
+                }
+            }
+            if cancel {
+                self.draft = None;
+                self.map_error.clear();
+            }
+            if !self.map_error.is_empty() {
+                ui.colored_label(RED, &self.map_error);
+            }
+        });
+    }
+
+    fn setup_tab(&mut self, ui: &mut Ui, core: &mut Core) {
+        card(ui, "1. Share the stream", |ui| {
+            let state = core.capture.as_ref().map_or(CaptureState::Off, Capture::state);
+            match &state {
+                CaptureState::Off => {
+                    ui.colored_label(MUTED, "Not sharing. Choose the window or screen that shows the robot stream.")
+                }
+                CaptureState::Asking => ui.colored_label(YELLOW, "Waiting for you to choose in the desktop's dialog…"),
+                CaptureState::Running => ui.colored_label(GREEN, "Receiving the picture."),
+                CaptureState::Hidden => ui
+                    .colored_label(AMBER, "The shared window has no picture. Is it minimised or on another workspace?"),
+                CaptureState::Failed(e) => ui.colored_label(RED, e),
+            };
+            let live = matches!(state, CaptureState::Running | CaptureState::Hidden);
+            ui.horizontal(|ui| {
+                let busy = state == CaptureState::Asking || core.sim.is_some();
+                let label = if live { "Choose again" } else { "Share…" };
+                let button = ui.add_enabled(!busy, primary(label));
+                if x11::session() {
+                    // X11 has no dialog of its own for this.
+                    if button.clicked() {
+                        self.x11_targets = x11::targets().unwrap_or_else(|e| {
+                            core.log(Level::Bad, format!("{e:#}"));
+                            vec![]
+                        });
+                    }
+                    egui::Popup::menu(&button).show(|ui| {
+                        egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                            for t in &self.x11_targets {
+                                let name = egui::Button::selectable(false, t.label()).truncate();
+                                if ui.add_sized([360.0, 22.0], name).clicked() {
+                                    self.cfg.x11_target = Some(t.clone());
+                                    core.capture = Some(Capture::start(Source::X11(t.clone())));
+                                }
+                            }
+                        });
+                    });
+                } else if button.clicked() {
+                    self.cfg.capture_token = None;
+                    core.capture = Some(Capture::start(Source::Portal(None)));
+                }
+                if live && ui.button("Stop sharing").clicked() {
+                    core.capture = None;
+                    self.cfg.capture_token = None;
+                    self.cfg.x11_target = None;
+                }
+            });
+        });
+
+        let frame = core.capture.as_ref().and_then(Capture::frame);
+        if let Some(frame) = &frame {
+            card(ui, "2. Mark the number table", |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.pick, Pick::Table, "Number table");
+                    ui.selectable_value(&mut self.pick, Pick::Banner, "IDLE/MOVING banner (optional)");
+                });
+                ui.label(
+                    RichText::new("Drag a box on the picture to the left. For the table, follow its outer border.")
+                        .color(MUTED),
+                );
+                ui.label(if core.obs.raw.is_empty() {
+                    "Nothing read yet".into()
+                } else {
+                    format!("Reads: {}", core.obs.raw)
+                });
+            });
+            card(ui, "3. Teach digits (only if numbers are misread)", |ui| {
+                ui.label(RichText::new("Type exactly what the stream shows, then press Learn.").color(MUTED));
+                for row in 0..2 {
+                    ui.horizontal(|ui| {
+                        for i in row * 3..row * 3 + 3 {
+                            let hint = format!("{}  {}", AXES[i], if row == 0 { "+65.3" } else { "+170" });
+                            ui.add_sized([118.0, 22.0], egui::TextEdit::singleline(&mut self.teach[i]).hint_text(hint));
+                        }
+                    });
+                }
+                if ui.button("Learn").clicked()
+                    && let Some(img) = core.table.and_then(|t| frame.crop(&t))
+                {
+                    let cells = split_cells(&to_gray(&img));
+                    let mut bank = self.bank.lock().unwrap();
+                    self.teach_result = (0..6)
+                        .filter(|&i| !self.teach[i].trim().is_empty())
+                        .map(|i| match bank.teach(&cells[i], &self.teach[i]) {
+                            Ok(n) => format!("{}: learned {n} digits", AXES[i]),
+                            Err(e) => format!("{}: {e}", AXES[i]),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+                if !self.teach_result.is_empty() {
+                    ui.label(&self.teach_result);
+                }
+            });
+        }
+
+        card(ui, "Discord plugin", |ui| {
+            match &core.plugin {
+                None if core.bridge.is_none() => ui.colored_label(MUTED, "Not listening (see Log)."),
+                None => ui.colored_label(
+                    MUTED,
+                    format!("Waiting for the R08Twin plugin on port {}.", core.settings.bridge_port),
+                ),
+                Some(_) => ui.colored_label(GREEN, "Connected."),
+            };
+            if let Some(p) = &core.plugin {
+                for (ok, yes, no) in [
+                    (p.main, "Jog panel found", "Jog panel not on screen"),
+                    (p.safe, "Safe-position panel found", "Safe-position panel not on screen"),
+                    (p.can_press, "Pressing allowed", "Pressing not allowed in the plugin settings"),
+                ] {
+                    ui.colored_label(if ok { GREEN } else { AMBER }, if ok { yes } else { no });
+                }
+                ui.label(match core.obs.step {
+                    Some((l, _)) => format!("Step size on the panel: {}", fmt_step(l)),
+                    None => "No step size found in the panel text".into(),
+                });
+                ui.collapsing("Panel text", |ui| ui.label(if p.text.is_empty() { "(empty)" } else { &p.text }));
+            }
+        });
+
+        card(ui, "Settings", |ui| {
+            let s = &mut self.cfg.settings;
+            egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                let mut num = |label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, unit: &str| {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(v).range(range).speed(0.05).suffix(unit));
+                    ui.end_row();
+                };
+                num("Position tolerance", &mut s.pos_tol, 0.05..=2.0, " in");
+                num("Angle tolerance", &mut s.ang_tol, 0.5..=10.0, "°");
+                num("Settle time", &mut s.settle, 0.2..=5.0, " s");
+                num("Wait for motion", &mut s.motion_wait, 1.0..=20.0, " s");
+                num("Scans per second", &mut s.ocr_fps, 1.0..=60.0, "");
+                num("Drawn arm speed", &mut s.viz_deg_s, 5.0..=180.0, "°/s");
+                num("Drawn arm smoothing", &mut s.pose_smoothing, 0.05..=1.0, "");
+            });
+            ui.checkbox(&mut s.step_plus_larger, "Step+ makes the step bigger");
+            ui.checkbox(&mut s.self_learn, "Keep learning digits from clear readings");
+            ui.horizontal(|ui| {
+                ui.label("AI model");
+                ui.add(egui::TextEdit::singleline(&mut s.ai_model).desired_width(180.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("AI address");
+                ui.add(egui::TextEdit::singleline(&mut s.ai_url).desired_width(240.0));
+            });
+        });
+    }
+
+    fn region_picker(&mut self, ui: &mut Ui, core: &mut Core, frame: &Arc<Frame>) {
+        let now = clock();
+        if self.texture.is_none() || now - self.texture_t > 0.2 {
+            self.texture_t = now;
+            let rgba: Vec<u8> = frame.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            let img = egui::ColorImage::from_rgba_unmultiplied([frame.w, frame.h], &rgba);
+            match &mut self.texture {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => self.texture = Some(ui.ctx().load_texture("capture", img, egui::TextureOptions::LINEAR)),
+            }
+        }
+        // As large as fits, centred.
+        let area = ui.available_rect_before_wrap().shrink(8.0);
+        let scale = (area.width() / frame.w as f32).min(area.height() / frame.h as f32);
+        let rect = Align2::CENTER_CENTER.align_size_within_rect(vec2(frame.w as f32, frame.h as f32) * scale, area);
+        let resp = ui.allocate_rect(rect, Sense::drag()).on_hover_cursor(egui::CursorIcon::Crosshair);
+        let p = ui.painter_at(rect);
+        let full = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        p.image(self.texture.as_ref().unwrap().id(), rect, full, Color32::WHITE);
+        for (r, c) in [(core.banner, AMBER), (core.table, YELLOW)] {
+            if let Some(r) = r {
+                let min = rect.min + vec2(r.left as f32, r.top as f32) * scale;
+                let b = egui::Rect::from_min_size(min, vec2(r.width as f32, r.height as f32) * scale);
+                p.rect_stroke(b, 0.0, Stroke::new(2.0, c), egui::StrokeKind::Outside);
+            }
+        }
+        if resp.drag_started() {
+            self.drag_from = ui.input(|i| i.pointer.press_origin());
+        }
+        if let (Some(a), Some(b)) = (self.drag_from, resp.interact_pointer_pos()) {
+            let b = rect.clamp(b);
+            let sel = egui::Rect::from_two_pos(a, b);
+            p.rect_stroke(sel, 0.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+            if resp.drag_stopped() {
+                self.drag_from = None;
+                let (min, size) = ((sel.min - rect.min) / scale, sel.size() / scale);
+                if size.x >= 20.0 && size.y >= 8.0 {
+                    let r = Region {
+                        left: min.x.round() as i32,
+                        top: min.y.round() as i32,
+                        width: size.x.round() as u32,
+                        height: size.y.round() as u32,
+                    };
+                    match self.pick {
+                        Pick::Table => (core.table, self.cfg.table) = (Some(r), Some(r)),
+                        Pick::Banner => (core.banner, self.cfg.banner) = (Some(r), Some(r)),
+                    }
+                }
+            }
+        }
+    }
+
+    fn log_tab(&mut self, ui: &mut Ui, core: &Core) {
+        for l in core.log.iter().rev() {
+            let color = match l.level {
+                Level::Info => TEXT,
+                Level::Good => GREEN,
+                Level::Warn => AMBER,
+                Level::Bad => RED,
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("{:>3}:{:02}", l.t as u64 / 60, l.t as u64 % 60)).monospace().color(MUTED),
+                );
+                ui.label(RichText::new(&l.text).color(color));
+            });
+        }
+    }
+
+    fn main_page(
+        &mut self,
+        ui: &mut Ui,
+        core: &mut Core,
+        pose: Option<Pose>,
+        target: &Result<Target, String>,
+        now: f64,
+    ) {
+        egui::Panel::right("side")
+            .exact_size(430.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(12))
+            .show(ui, |ui| {
+                let fresh = core.obs.fresh(now);
+                ui.horizontal(|ui| {
+                    let (dot, text) = match (core.sim.is_some(), fresh, pose.is_some()) {
+                        (true, ..) => (YELLOW, "Simulated robot"),
+                        (_, true, _) => (GREEN, "Reading the stream"),
+                        (_, _, true) => (RED, "Read-out lost; the numbers below are old"),
+                        _ => (MUTED, "No read-out yet"),
+                    };
+                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.5, dot);
+                    ui.label(text);
+                    if fresh {
+                        match core.obs.busy {
+                            Some(true) => ui.colored_label(AMBER, "Moving"),
+                            Some(false) => ui.colored_label(GREEN, "Idle"),
+                            None => ui.label(""),
+                        };
+                    }
+                    if self.cfg.pad.enabled && core.pad.state.is_some() {
+                        let does = if self.cfg.pad.mode == PadMode::Press { "jogs" } else { "target" };
+                        ui.colored_label(MUTED, format!("Controller: {does}, {}", core.pad.out.layer.name()));
+                    }
+                });
+                egui::Grid::new("pose").num_columns(3).min_col_width(126.0).spacing([8.0, 4.0]).show(ui, |ui| {
+                    for i in 0..6 {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(AXES[i]).color(MUTED));
+                            let text = pose.map_or("–".into(), |p| {
+                                format!("{}{}", fmt_axis(i, p[i]), if i < 3 { "" } else { "°" })
+                            });
+                            ui.label(RichText::new(text).size(20.0).monospace().color(if fresh {
+                                TEXT
+                            } else {
+                                MUTED
+                            }));
+                        });
+                        if i == 2 {
+                            ui.end_row();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for (t, name) in [
+                        (Tab::Move, "Move"),
+                        (Tab::Map, "Map"),
+                        (Tab::Setup, "Setup"),
+                        (Tab::Log, "Log"),
+                        (Tab::Controller, "Controller"),
+                    ] {
+                        ui.selectable_value(&mut self.tab, t, RichText::new(name).size(15.0));
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt(self.tab as u8).auto_shrink(false).show(ui, |ui| match self.tab {
+                    Tab::Move => self.move_tab(ui, core, target),
+                    Tab::Map => self.map_tab(ui, core),
+                    Tab::Setup => self.setup_tab(ui, core),
+                    Tab::Log => self.log_tab(ui, core),
+                    Tab::Controller => {}
+                });
+            });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| {
+            let frame = core.capture.as_ref().and_then(Capture::frame).filter(|_| self.tab == Tab::Setup);
+            match frame {
+                Some(f) => self.region_picker(ui, core, &f),
+                None => self.viewport(ui, pose),
+            }
+        });
+    }
+
+    fn save_if_changed(&mut self, now: f64) {
+        let Some(dir) = self.dir.clone().filter(|_| now >= self.save_at) else { return };
+        self.save_at = now + 2.0;
+        let mut errors = Vec::new();
+        if self.cfg != self.saved {
+            match self.cfg.save(&dir) {
+                Ok(()) => self.saved = self.cfg.clone(),
+                Err(e) => errors.push(format!("Could not save the settings: {e:#}")),
+            }
+        }
+        if let Err(e) = self.bank.lock().unwrap().save() {
+            errors.push(format!("Could not save the learned digits: {e:#}"));
+        }
+        if !errors.is_empty() {
+            self.save_at = now + 30.0;
+            errors.into_iter().for_each(|e| self.core.lock().unwrap().log(Level::Bad, e));
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let now = clock();
+        let dt = (now - self.last_t).clamp(0.0, 0.1);
+        self.last_t = now;
+        let shared = self.core.clone();
+        let mut core = shared.lock().unwrap();
+
+        if let Some(t) = core.capture.as_ref().and_then(Capture::take_token) {
+            self.cfg.capture_token = Some(t);
+        }
+        let pose = core.obs.pose;
+        if let Some(p) = pose.filter(|_| core.obs.seq != self.trail_seq) {
+            self.trail_seq = core.obs.seq;
+            self.trail.push(k::world_to_base([p[0], p[1], p[2]]));
+            let extra = self.trail.len().saturating_sub(260);
+            self.trail.drain(..extra);
+        }
+        let mut moving = self.animate(core.live.as_ref(), dt);
+        if self.follow {
+            let off = k::forward(&self.q_vis).tip - self.camera.target;
+            self.camera.target += off * (1.0 - (-dt * 3.0).exp());
+            moving |= off.norm() > 0.005;
+        }
+        moving |= self.apply_pad(&core, dt);
+        let target = self.target(pose);
+        self.update_ghost(pose, &target);
+
+        if self.tab == Tab::Controller {
+            self.controller_page(ui, &mut core);
+        } else {
+            self.main_page(ui, &mut core, pose, &target, now);
+        }
+
+        core.settings = self.cfg.settings.clone();
+        core.set_pad_config(&self.cfg.pad);
+        self.cfg.level = core.guide.panel.level;
+        drop(core);
+        self.save_if_changed(now);
+        // Full speed while something moves on screen, otherwise a few times a second for the status texts.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if moving { 0 } else { 150 }));
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.core.lock().unwrap().stop_job();
+        self.save_at = 0.0;
+        self.save_if_changed(clock());
+    }
+}
+
+fn primary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(0x17, 0x19, 0x1d))).fill(YELLOW)
+}
+
+fn card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).strong());
+            ui.add_space(2.0);
+            body(ui);
+        });
+    ui.add_space(8.0);
+}
+
+fn style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.override_text_color = Some(TEXT);
+    v.extreme_bg_color = BG;
+    v.selection.bg_fill = Color32::from_rgb(0x5c, 0x4a, 0x12);
+    v.selection.stroke = Stroke::new(1.0, YELLOW);
+    ctx.set_visuals(v);
+}
+
+/// Open the window and run until it is closed.
+pub fn run(opts: Options) -> anyhow::Result<()> {
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("R08 Twin")
+            .with_app_id("r08-twin")
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([900.0, 560.0]),
+        renderer: eframe::Renderer::Glow,
+        depth_buffer: 24,
+        multisampling: 4,
+        ..Default::default()
+    };
+    eframe::run_native("r08-twin", native, Box::new(|cc| Ok(Box::new(App::new(cc, opts)?))))
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+pub fn default_options() -> Options {
+    Options { config_dir: config::dir(), ..Default::default() }
+}
