@@ -7,7 +7,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 import cv2, numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from r08 import digits, kinematics as K, planner
+from r08 import digits, kinematics as K
 
 OUT = os.path.join(ROOT, "rust", "tests", "fixtures")
 rng = np.random.default_rng(8)
@@ -27,16 +27,7 @@ for k in range(40):
     q, pe, re = K.solve_ik(K.table_pose_to_target(pose), prev)
     ik.append(dict(pose=pose, prev=None if prev is None else prev.tolist(), q=q.tolist(), pe=pe, re=re))
 
-plans = []
-for k in range(120):
-    cur = [round(rng.uniform(-60, 80), 1) for _ in range(3)] + [float(round(rng.uniform(-180, 180))) for _ in range(3)]
-    tgt = [None if rng.random() < .35 else (round(rng.uniform(-60, 80), 1) if a < 3 else float(round(rng.uniform(-180, 180)))) for a in range(6)]
-    lv, plus = int(rng.integers(0, 6)), bool(rng.random() < .7)
-    plan = planner.plan_presses(cur, tgt, lv, .15, 1.0, plus)
-    levels = [p.level for p in plan if not p.btn.startswith("Step")]
-    if levels != sorted(levels): continue                  # the original may also go from small to large steps, the port never does
-    plans.append(dict(cur=cur, tgt=tgt, level=lv, plus=plus, presses=[[p.btn, p.level] for p in plan], text=planner.describe_plan(plan)))
-json.dump(dict(fk=fk, ik=ik, plans=plans), open(os.path.join(OUT, "core.json"), "w"))
+json.dump(dict(fk=fk, ik=ik), open(os.path.join(OUT, "core.json"), "w"))
 
 # ---- digit reader: one sheet of noisy synthetic cells, one under another
 font = next(p for p in ("/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") if os.path.exists(p))

@@ -1,8 +1,10 @@
-//! Fewest jog-panel presses to move the read-out from one pose to another, large steps first. Pure logic.
+//! Fewest jog-panel presses to move the read-out from one pose to another. Pure logic.
+//!
+//! Large steps come first, and with each step size the axis that has the furthest to go. A plan ends within the tolerance
+//! instead of exactly on the target, so it needs few different step sizes.
 //!
 //! Positions live on a 0.05 in lattice and angles on a 0.1° lattice; every panel step is a "coin" on it.
 use crate::common::{AXES, Pose, STEP_LEVELS, Settings, Target, UNITS, axis_delta};
-use std::collections::{HashMap, VecDeque};
 
 const N_LEVELS: usize = STEP_LEVELS.len();
 
@@ -52,30 +54,45 @@ impl Press {
     }
 }
 
-/// Signed press count per coin reaching `distance` with the fewest presses (breadth-first search).
-fn min_press_counts(distance: i64, coins: &[i64]) -> Option<Vec<i64>> {
+/// Share of the tolerance that a plan may be off. The rest is for the rounding of the read-out.
+const USE_OF_TOLERANCE: f64 = 0.6;
+/// Moves of this size (inches, degrees) count as equally far.
+const EQUALLY_FAR: (f64, f64) = (36.0, 90.0);
+
+/// Signed press count per coin for getting within `slack` of `distance` with the fewest presses (breadth-first search).
+/// Without `overshoot` every press goes towards the target.
+fn min_press_counts(distance: i64, slack: i64, coins: &[i64], overshoot: bool) -> Option<Vec<i64>> {
     let limit = distance.abs() + coins.iter().max()?;
-    let mut prev: HashMap<i64, (i64, usize, i64)> = HashMap::new();
-    let mut queue = VecDeque::from([0i64]);
-    while let Some(v) = queue.pop_front() {
-        if v == distance {
-            let (mut counts, mut at) = (vec![0; coins.len()], v);
-            while at != 0 {
-                let (from, coin, sign) = prev[&at];
+    // For each reached value: the coin that led there and its sign. Index `limit` is zero.
+    let mut came: Vec<Option<(usize, i64)>> = vec![None; 2 * limit as usize + 1];
+    let at = |v: i64| (v + limit) as usize;
+    let mut layer = vec![0i64];
+    while !layer.is_empty() {
+        // Of all that take this many presses, the closest one.
+        if let Some(&end) =
+            layer.iter().filter(|v| (*v - distance).abs() <= slack).min_by_key(|v| (*v - distance).abs())
+        {
+            let (mut counts, mut v) = (vec![0; coins.len()], end);
+            while v != 0 {
+                let (coin, sign) = came[at(v)]?;
                 counts[coin] += sign;
-                at = from;
+                v -= sign * coins[coin];
             }
             return Some(counts);
         }
-        for (i, c) in coins.iter().enumerate() {
-            for sign in [1, -1] {
-                let w = v + sign * c;
-                if w != 0 && w.abs() <= limit && !prev.contains_key(&w) {
-                    prev.insert(w, (v, i, sign));
-                    queue.push_back(w);
+        let mut next = vec![];
+        for v in layer {
+            for (i, c) in coins.iter().enumerate() {
+                for sign in if overshoot { [1, -1] } else { [distance.signum(); 2] } {
+                    let w = v + sign * c;
+                    if w != 0 && w.abs() <= limit && came[at(w)].is_none() {
+                        came[at(w)] = Some((i, sign));
+                        next.push(w);
+                    }
                 }
             }
         }
+        layer = next;
     }
     None
 }
@@ -89,22 +106,49 @@ fn step_presses(from: usize, to: usize, plus_larger: bool, out: &mut Vec<Press>)
     }
 }
 
+/// Another way to carry out the same move, for when the usual one gets in trouble on the way.
+#[derive(Clone, Copy, Debug)]
+pub struct Variant {
+    /// Place of each axis in the order of the presses with the same step size, instead of the furthest first.
+    /// Z ignores both: up is first, down is last.
+    order: Option<[usize; 6]>,
+    /// May a large step go past the target, if a smaller one back saves presses?
+    overshoot: bool,
+}
+
+impl Variant {
+    const USUAL: Self = Self { order: None, overshoot: true };
+
+    /// All ways but the usual one.
+    pub fn others() -> impl Iterator<Item = Self> {
+        // As usual, X first, turns first, Y before X, turns first in reverse.
+        let fixed = [[0, 1, 2, 3, 4, 5], [3, 4, 5, 0, 1, 2], [1, 0, 2, 3, 4, 5], [4, 3, 5, 2, 1, 0]];
+        let orders = [None, Some(fixed[0]), Some(fixed[1]), Some(fixed[2]), Some(fixed[3])];
+        [true, false].into_iter().flat_map(move |overshoot| orders.map(|order| Self { order, overshoot })).skip(1)
+    }
+}
+
 /// Presses taking the read-out from `cur` to `target`, starting with the panel at `panel_level`.
 /// The steps only ever get smaller, even if the other way round would save a few step-size changes.
 pub fn plan_presses(cur: &Pose, target: &Target, panel_level: usize, s: &Settings) -> Vec<Press> {
-    let deltas: Vec<(usize, i64)> = (0..6)
+    plan_variant(cur, target, panel_level, s, Variant::USUAL)
+}
+
+pub fn plan_variant(cur: &Pose, target: &Target, panel_level: usize, s: &Settings, v: Variant) -> Vec<Press> {
+    let deltas: Vec<(usize, i64, i64)> = (0..6)
         .filter_map(|ax| {
             let d = axis_delta(ax, cur[ax], target[ax].filter(|t| t.is_finite())?);
             let tol = if ax < 3 { s.pos_tol } else { s.ang_tol };
             let n = (d / lattice(ax)).round_ties_even() as i64;
-            (d.abs() > tol && n != 0).then_some((ax, n))
+            let slack = (tol * USE_OF_TOLERANCE / lattice(ax)) as i64;
+            (d.abs() > tol && n != 0).then_some((ax, n, slack))
         })
         .collect();
     if deltas.is_empty() {
         return Vec::new();
     }
 
-    // Try "use no step coarser than `cutoff`" for every cutoff; count step-size changes as presses too.
+    // Try every range of step sizes; count step-size changes as presses too.
     struct Candidate {
         cost: i64,
         /// (axis, presses per level)
@@ -112,14 +156,18 @@ pub fn plan_presses(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
         levels: Vec<usize>,
     }
     let mut best: Option<Candidate> = None;
-    'cutoff: for cutoff in 0..N_LEVELS {
+    let ranges = (0..N_LEVELS).flat_map(|coarse| (coarse..N_LEVELS).map(move |fine| (coarse, fine)));
+    'range: for (coarse, fine) in ranges {
+        let changes = (panel_level.abs_diff(coarse) + (fine - coarse)) as i64;
+        if best.as_ref().is_some_and(|b| changes >= b.cost) {
+            continue;
+        }
         let mut counts = Vec::new();
-        for &(ax, d) in &deltas {
-            let coins: Vec<i64> =
-                (cutoff..N_LEVELS).map(|l| (step_value(l, ax) / lattice(ax)).round() as i64).collect();
-            let Some(c) = min_press_counts(d, &coins) else { continue 'cutoff };
+        for &(ax, d, slack) in &deltas {
+            let coins: Vec<i64> = (coarse..=fine).map(|l| (step_value(l, ax) / lattice(ax)).round() as i64).collect();
+            let Some(c) = min_press_counts(d, slack, &coins, v.overshoot) else { continue 'range };
             let mut per_level = [0; N_LEVELS];
-            per_level[cutoff..].copy_from_slice(&c);
+            per_level[coarse..=fine].copy_from_slice(&c);
             counts.push((ax, per_level));
         }
         let levels: Vec<usize> = (0..N_LEVELS).filter(|&l| counts.iter().any(|(_, c)| c[l] != 0)).collect();
@@ -132,13 +180,18 @@ pub fn plan_presses(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
     }
     let Some(best) = best else { return Vec::new() };
 
+    let far = |&(ax, n, _): &(usize, i64, i64)| {
+        (n as f64 * lattice(ax)).abs() / if ax < 3 { EQUALLY_FAR.0 } else { EQUALLY_FAR.1 }
+    };
+    let of = |axis: usize| deltas.iter().find(|d| d.0 == axis).expect("only axes that move have presses");
+
     let (mut plan, mut at) = (Vec::new(), panel_level);
     for &level in &best.levels {
         step_presses(at, level, s.step_plus_larger, &mut plan);
         at = level;
         let mut jogs: Vec<(usize, i64)> =
             best.counts.iter().map(|(ax, c)| (*ax, c[level])).filter(|(_, n)| *n != 0).collect();
-        // Lift before moving sideways, lower afterwards.
+        // Lift before moving sideways, lower afterwards. Otherwise the furthest first.
         jogs.sort_by_key(|&(ax, n)| {
             (
                 if ax != 2 {
@@ -148,6 +201,7 @@ pub fn plan_presses(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
                 } else {
                     2
                 },
+                v.order.map_or_else(|| deltas.iter().filter(|o| far(o) > far(of(ax))).count(), |o| o[ax]),
                 ax,
             )
         });
@@ -208,9 +262,46 @@ mod tests {
                 }
                 for axis in 0..6 {
                     let off = target[axis].map_or(0.0, |t| axis_delta(axis, at[axis], t));
-                    assert!(off.abs() < 0.06, "{} is {off} off", AXES[axis]);
+                    let tol = if axis < 3 { 0.15 } else { 1.0 };
+                    assert!(off.abs() <= tol * USE_OF_TOLERANCE + 1e-9, "{} is {off} off", AXES[axis]);
                 }
             }
         }
+    }
+
+    fn text(target: Target, panel_level: usize) -> String {
+        let cur = [60.0, 0.0, -18.0, 180.0, 0.0, 0.0];
+        describe_plan(&plan_presses(&cur, &target, panel_level, &Settings::default()))
+    }
+
+    #[test]
+    fn the_furthest_axis_goes_first() {
+        // Y has further to go than X, and the turn is the longest of all.
+        assert_eq!(
+            text([Some(72.0), Some(24.0), None, None, None, Some(90.0)], 1),
+            "Za+ ×2 @45  ›  Y+ ×2 @12  ›  X+ @12"
+        );
+        assert_eq!(text([Some(84.0), Some(12.0), None, None, None, None], 1), "X+ ×2 @12  ›  Y+ @12");
+        // But with the same step size, the tool is lifted first and lowered last.
+        assert_eq!(text([Some(72.0), None, Some(6.0), None, None, None], 1), "Z+ ×2 @12  ›  X+ @12");
+        assert_eq!(text([Some(72.0), None, Some(-42.0), None, None, None], 1), "X+ @12  ›  Z− ×2 @12");
+    }
+
+    #[test]
+    fn only_the_step_sizes_that_are_needed() {
+        // 47.95 is close enough to 48.0, so there is no need for 0.05 in steps.
+        assert_eq!(text([Some(47.95), None, None, None, None, None], 1), "X− @12");
+        assert_eq!(text([None, None, None, None, Some(45.0), None], 1), "Ya+ @45");
+        assert_eq!(text([Some(60.1), None, None, None, None, None], 1), "", "within the tolerance already");
+        // One more press of a size in use is better than two changes of the size.
+        assert_eq!(text([Some(63.0), None, None, None, None, None], 3), "X+ ×3 @1");
+    }
+
+    #[test]
+    fn planning_is_quick() {
+        let t = std::time::Instant::now();
+        let n = text([Some(-87.35), Some(93.65), Some(88.85), Some(1.0), Some(87.0), Some(-133.0)], 5).len();
+        eprintln!("{:?}", t.elapsed());
+        assert!(n > 0 && t.elapsed().as_millis() < 100);
     }
 }

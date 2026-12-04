@@ -137,6 +137,11 @@ fn clamp_joints(mut q: Joints) -> Joints {
     q
 }
 
+/// Lowest and highest angle per joint, as FANUC gives them. See [`crate::limits::angles`] for J3.
+pub fn joint_limits_deg() -> ([f64; 6], [f64; 6]) {
+    (ROBOT.limits.min_deg, ROBOT.limits.max_deg)
+}
+
 /// Shift J4/J6 by whole turns so they are as close as possible to `reference`.
 pub fn unwrap_to(mut q: Joints, reference: Option<&Joints>) -> Joints {
     for i in UNWRAP_JOINTS {
@@ -202,6 +207,11 @@ fn joint_distance_deg(a: &Joints, b: &Joints) -> f64 {
             if UNWRAP_JOINTS.contains(&i) { wrap180(d).abs() } else { d.abs() }
         })
         .sum()
+}
+
+/// The solution next to `seed`, which may not reach the target.
+pub fn solve_from(target: &ToolTarget, seed: &Joints) -> IkSolution {
+    solve_once(target, seed)
 }
 
 /// Starting guesses for J2..J6 (degrees); J1 is aimed at the target.

@@ -113,7 +113,7 @@ impl Latency {
             p.missed = true;
             self.stretched = p.wait * 1.5;
         }
-        if now - p.t > MAX_WAIT * 1.5 || !obs.fresh(now) {
+        if now - p.t > p.wait.max(MAX_WAIT * 1.5) || !obs.fresh(now) {
             self.pending = None;
         }
         None

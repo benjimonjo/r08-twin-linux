@@ -68,9 +68,18 @@ writes; delete those to undo it.
      numbers become unreadable, Discord disconnects, or you press a jog button yourself.
 
 The app measures how late the stream is: the time from a press to the first sign of movement, for every press on a robot at
-rest. From the slowest of the last six it works out how long to wait before it decides that a press had no effect. Setup shows
-both. Until the first measurement it waits 10 s. To set the time by hand, turn the measuring off there. Measuring needs the
+rest. From the slowest of the last six it works out how long to wait before it decides that a press had no effect. Until the first
+measurement it waits 10 s. **Error timeout** on the Move tab shows both; choose **Manual** there to set the time yourself, from 1 to
+60 s. It also applies to a press that is already being waited for. Measuring needs the
 plugin, because the app has to know when a button was pressed.
+
+The app works out the joint angles along every planned press and compares them with the robot's limits. If the usual order of the
+presses brings a joint within 5° of a limit, it looks for another order; if there is none, or the arm does not reach that far, the
+move does not start and the Move tab says which press is the problem. Moves away from a limit are always allowed. Within 15° you get
+a warning, also while somebody else moves the robot. Both distances are in Setup. This covers **Guide me**, **Press for me** and the
+controller's **Go**, but not single presses on the panel or with the controller. The angles are estimates from the model, and the
+real robot may have tighter limits or stop for other reasons. J4 and J6 can be turned more than once, which the numbers do not
+show, so for them there is only a warning.
 
 Moving the robot needs the **Stream Controller** role on its Discord server. The plugin checks this all the time; without the
 role, "Guide me", "Press for me", the panel buttons and the controller are blocked, and a running job stops. Without the plugin
@@ -136,9 +145,10 @@ has its own regions, which stay valid when Discord changes the quality.
 | File | Job |
 |---|---|
 | `kinematics.rs` | Forward and inverse kinematics |
-| `planner.rs` | Fewest presses to a target, large steps first |
+| `planner.rs` | Fewest presses to a target, large steps and the furthest axis first |
 | `imgproc.rs`, `digits.rs` | Digit reader |
 | `reader.rs` | Frames to an accepted pose: cell confirmation and speed gate |
+| `limits.rs` | Joint limits: warnings, and plans that stay away from them |
 | `latency.rs` | Measures the stream's delay, and how long to wait because of it |
 | `guide.rs` | Carries out a plan and verifies it. No I/O |
 | `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |
@@ -160,7 +170,7 @@ cargo test --lib -- --ignored   # live capture; needs PipeWire, an X server and 
 node --test equicord-plugin/test/
 ```
 
-`tests/golden.rs` compares kinematics, planning and digit reading with the Python code. Regenerate its data with
+`tests/golden.rs` compares kinematics and digit reading with the Python code. Regenerate its data with
 `python3 rust/tests/gen_golden.py` from the repository root.
 
 The decals and covers on the model are the meshes in `assets/robot`, traced and estimated from photos of the robot. If the

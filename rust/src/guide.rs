@@ -6,8 +6,10 @@
 //!
 //! No I/O here: [`Guide::tick`] gets observations and panel events and returns [`Action`]s.
 use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis};
+use crate::kinematics::Joints;
 use crate::latency::{UNMEASURED, visible};
-use crate::planner::{Press, describe_plan, fmt_step, plan_presses, read_res, step_value};
+use crate::limits;
+use crate::planner::{Press, describe_plan, fmt_step, read_res, step_value};
 use crate::reader::Observation;
 
 const MAX_RETRIES: u32 = 2;
@@ -85,6 +87,8 @@ pub struct Guide {
     pub panel: PanelState,
     /// How long to wait for a sign of movement after a press (s). Set this before each tick.
     pub motion_wait: f64,
+    /// Joint angles at about the current pose, if known. Set this before each tick.
+    pub joints: Option<Joints>,
     /// The same for the press that is being checked.
     wait: f64,
     /// By then the stream shows the small steps whose end could not be seen.
@@ -115,6 +119,7 @@ impl Guide {
             mode: Mode::Assist,
             panel: PanelState { level },
             motion_wait: UNMEASURED,
+            joints: None,
             wait: UNMEASURED,
             unseen_until: f64::NEG_INFINITY,
             wrong_moves: false,
@@ -133,6 +138,11 @@ impl Guide {
             level_before: level,
             out: Vec::new(),
         }
+    }
+
+    /// Use this timeout, also for the press that is being checked.
+    pub fn set_manual_wait(&mut self, wait: f64) {
+        (self.motion_wait, self.wait) = (wait, wait);
     }
 
     pub fn active(&self) -> bool {
@@ -157,7 +167,14 @@ impl Guide {
             if let Some((level, _)) = obs.step {
                 self.panel.level = level;
             }
-            self.plan = plan_presses(&pose, &target, self.panel.level, s);
+            let plan = limits::plan(&pose, &target, self.panel.level, s, self.joints.as_ref());
+            if let Some(why) = plan.blocked(s) {
+                self.banner = ("Not started".into(), why.into());
+                self.log(Level::Warn, format!("Not started, to stay within the joint limits: {why}"));
+                return std::mem::take(&mut self.out);
+            }
+            self.warn_of_limits(&plan, s);
+            self.plan = plan.presses;
             (self.target, self.mode, self.t_start) = (target, mode, now);
             (self.index, self.rounds, self.presses, self.retries) = (0, 0, 0, 0);
             let text = format!("Started: {} presses   {}", self.plan.len(), describe_plan(&self.plan));
@@ -440,12 +457,23 @@ impl Guide {
 
     // ---------------------------------------------------------------- transitions
 
+    fn warn_of_limits(&mut self, plan: &limits::Plan, s: &Settings) {
+        if let Some(n) = plan.warning(s) {
+            self.log(Level::Warn, format!("This move brings {}.", n.text()));
+        }
+    }
+
     fn replan(&mut self, now: f64, pose: &Pose, s: &Settings, why: &str, counts: bool) {
         self.rounds += counts as u32;
         if self.rounds > MAX_ROUNDS {
             return self.fail("Could not reach the target within tolerance. It may be out of reach.");
         }
-        self.plan = plan_presses(pose, &self.target, self.panel.level, s);
+        let plan = limits::plan(pose, &self.target, self.panel.level, s, self.joints.as_ref());
+        if let Some(why) = plan.blocked(s) {
+            return self.fail(&format!("Stopped to stay within the joint limits: {why}"));
+        }
+        self.warn_of_limits(&plan, s);
+        self.plan = plan.presses;
         (self.index, self.retries) = (0, 0);
         let text = format!("Re-planned ({why}): {} presses   {}", self.plan.len(), describe_plan(&self.plan));
         self.log(Level::Warn, text);

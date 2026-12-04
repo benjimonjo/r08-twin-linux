@@ -44,8 +44,13 @@ pub struct Settings {
     pub settle: f64,
     /// Measure the stream's delay and wait accordingly, instead of `motion_wait`.
     pub measure_delay: bool,
-    /// How long to wait for the robot to start moving after a press (s), if that is not measured.
+    /// Error timeout set by hand: how long the robot may take to start moving after a press (s).
     pub motion_wait: f64,
+    /// Plans do not bring a joint closer to its limit than `limit_margin` (degrees).
+    pub limit_stop: bool,
+    pub limit_margin: f64,
+    /// Warn when a joint gets this close to its limit (degrees).
+    pub limit_warn: f64,
     pub pos_tol: f64,
     pub ang_tol: f64,
     /// Does the panel's Step+ make the step bigger?
@@ -70,6 +75,9 @@ impl Default for Settings {
             settle: 0.8,
             measure_delay: true,
             motion_wait: 4.0,
+            limit_stop: true,
+            limit_margin: 5.0,
+            limit_warn: 15.0,
             pos_tol: 0.15,
             ang_tol: 1.0,
             step_plus_larger: true,

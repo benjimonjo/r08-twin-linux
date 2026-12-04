@@ -9,6 +9,7 @@ use crate::gamepad::{Pad, PadConfig, PadLogic, PadOutput, PadState};
 use crate::guide::{Action, Event, Guide, Level, Mode};
 use crate::kinematics::{IkSolution, Joints, pose_to_target, solve_ik};
 use crate::latency::{self, Latency};
+use crate::limits::{self, Near};
 use crate::panel::moves_robot;
 use crate::reader::{Observation, Region, TableReader};
 use crate::sim::Sim;
@@ -47,6 +48,8 @@ pub struct Core {
     pub log: VecDeque<LogLine>,
     /// Joint angles for the current pose.
     pub live: Option<IkSolution>,
+    /// The joint that is close to its limit now.
+    pub near_limit: Option<Near>,
     pub pad: Pad,
     pub pad_cfg: PadConfig,
     /// The controller's jog inputs must be let go before they count again.
@@ -78,6 +81,7 @@ impl Core {
             sim: None,
             log: VecDeque::new(),
             live: None,
+            near_limit: None,
             pad: Pad::default(),
             pad_cfg: PadConfig::default(),
             pad_stop: false,
@@ -135,6 +139,20 @@ impl Core {
                 self.latency.pressed_unseen(now, wait);
             }
         }
+    }
+
+    /// New joint angles for the current pose.
+    pub fn set_live(&mut self, s: IkSolution) {
+        self.live = Some(s);
+        let near = s.reachable().then(|| limits::nearest(&s.q));
+        // Once warned, a little more distance is needed before the warning ends, so that it does not flicker.
+        let warned = self.near_limit.map(|n| n.joint);
+        let near =
+            near.filter(|n| n.margin < self.settings.limit_warn + if warned == Some(n.joint) { 1.0 } else { 0.0 });
+        if let Some(n) = near.filter(|n| warned != Some(n.joint)) {
+            self.log(Level::Warn, format!("{}.", n.text()));
+        }
+        self.near_limit = near;
     }
 
     fn watch(&self) -> Option<(Watch, Feed)> {
@@ -428,7 +446,12 @@ impl Core {
         if let Some(delay) = self.latency.tick(now, &self.obs).filter(|_| first && self.settings.measure_delay) {
             self.log(Level::Info, format!("Moves show up on the stream after {delay:.1} s."));
         }
-        self.guide.motion_wait = self.motion_wait();
+        if self.settings.measure_delay {
+            self.guide.motion_wait = self.latency.wait();
+        } else {
+            self.guide.set_manual_wait(self.settings.motion_wait);
+        }
+        self.guide.joints = self.live.filter(IkSolution::reachable).map(|s| s.q);
         let events = std::mem::take(&mut self.events);
         let actions = self.guide.tick(now, &self.obs, &events, &self.settings);
         self.run(actions);
@@ -496,7 +519,7 @@ pub fn spawn(core: &SharedCore, bank: &Arc<Mutex<DigitBank>>, repaint: impl Fn()
             if let Some(p) = pose.filter(|_| pose != solved) {
                 let s = solve_ik(&pose_to_target(&p), previous.as_ref());
                 (solved, previous) = (pose, Some(s.q));
-                c.lock().unwrap().live = Some(s);
+                c.lock().unwrap().set_live(s);
                 repaint();
             } else {
                 std::thread::sleep(Duration::from_millis(15));

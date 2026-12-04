@@ -252,3 +252,38 @@ fn replans_only_once_a_late_stream_shows_the_wrong_press() {
     r.run();
     assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
 }
+
+#[test]
+fn never_goes_beyond_a_joint_limit() {
+    for mode in [Mode::Assist, Mode::Auto] {
+        let mut r = Rig::new();
+        r.start([Some(130.0), None, None, None, None, None], mode);
+        assert!(!r.guide.active() && r.pressed.is_empty());
+        assert_eq!(r.guide.banner.0, "Not started");
+        assert!(r.log.contains("joint limits"), "{}", r.log);
+        r.s.limit_stop = false;
+        r.start([Some(130.0), None, None, None, None, None], mode);
+        assert!(r.guide.active(), "can be turned off");
+    }
+}
+
+#[test]
+fn a_manual_timeout_counts_at_once() {
+    let mut r = Rig::new();
+    r.sim.ignore = 1;
+    r.start([Some(70.0), None, None, None, None, None], Mode::Auto);
+    let waits = |r: &mut Rig, wait: f64, steps: usize| {
+        for _ in 0..steps {
+            r.now += 0.05;
+            r.look();
+            let ev = std::mem::take(&mut r.events);
+            r.guide.set_manual_wait(wait);
+            let a = r.guide.tick(r.now, &r.obs, &ev, &r.s);
+            r.handle(a);
+        }
+        r.guide.active()
+    };
+    assert!(waits(&mut r, 30.0, 500), "25 s of 30");
+    assert!(!waits(&mut r, 3.0, 2), "turned down while waiting");
+    assert!(r.guide.banner.1.contains("no visible effect"), "{}", r.log);
+}

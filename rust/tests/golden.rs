@@ -1,8 +1,8 @@
 //! Checks the port against numbers produced by the Python original (see `gen_golden.py`).
-use r08_twin::common::{Pose, Settings, Target};
+use r08_twin::common::Pose;
 use r08_twin::digits::{self, DigitBank, Glyph};
 use r08_twin::imgproc::{Gray, Image};
-use r08_twin::{kinematics as k, planner};
+use r08_twin::kinematics as k;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -58,23 +58,6 @@ fn inverse_kinematics_matches() {
         same += (0..6).all(|i| (s.q[i] - q[i]).abs() < 1e-3) as usize;
     }
     assert!(same * 10 >= cases.len() * 9, "only {same}/{} joint solutions agree", cases.len());
-}
-
-#[test]
-fn plans_match() {
-    for c in json("core.json")["plans"].as_array().unwrap() {
-        let (cur, tgt): (Pose, Target) = (get(&c["cur"]), get(&c["tgt"]));
-        let s = Settings { step_plus_larger: get(&c["plus"]), ..Default::default() };
-        let plan = planner::plan_presses(&cur, &tgt, get(&c["level"]), &s);
-        let got: Vec<(String, usize)> = plan
-            .iter()
-            .map(|p| match *p {
-                planner::Press::Jog { level, .. } | planner::Press::Step { level, .. } => (p.button(), level),
-            })
-            .collect();
-        assert_eq!(got, get::<Vec<(String, usize)>>(&c["presses"]), "{cur:?} -> {tgt:?}");
-        assert_eq!(planner::describe_plan(&plan), c["text"].as_str().unwrap());
-    }
 }
 
 #[test]

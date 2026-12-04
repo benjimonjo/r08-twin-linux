@@ -14,6 +14,7 @@ pub mod guide;
 pub mod imgproc;
 pub mod kinematics;
 pub mod latency;
+pub mod limits;
 pub mod model;
 pub mod objects;
 pub mod pad_view;

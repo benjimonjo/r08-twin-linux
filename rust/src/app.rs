@@ -8,10 +8,11 @@ use crate::digits::DigitBank;
 use crate::gamepad::{self, Layer, PadConfig, PadMode};
 use crate::guide::{Level, Mode};
 use crate::kinematics::{self as k, IkSolution, Joints};
+use crate::limits;
 use crate::model::{self, Camera};
 use crate::objects::{Object, parse_points};
 use crate::pad_view::PadView;
-use crate::planner::{Press, describe_plan, fmt_step, plan_presses};
+use crate::planner::{describe_plan, fmt_step, plan_presses};
 use crate::reader::{Frame, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
 use crate::{ai, bridge::Bridge, desktop, sim::Sim, x11};
@@ -43,6 +44,8 @@ pub struct Options {
     pub config_dir: PathBuf,
 }
 
+/// What a plan depends on.
+type PlanFor = (Pose, Target, usize, Settings);
 type PadSets = (Bindings, Vec<Bindings>);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -119,6 +122,9 @@ pub struct App {
 
     pad_view: PadView,
     /// Unrounded target while the controller moves it.
+    /// The last plan that was checked against the joint limits, and the one being checked.
+    plan: Option<(PlanFor, limits::Plan)>,
+    plan_job: Option<Receiver<(PlanFor, limits::Plan)>>,
     pad_target: [Option<f64>; 6],
     /// Name in the field for saving bindings.
     pad_name: String,
@@ -250,6 +256,8 @@ impl App {
             teach_result: String::new(),
             chat_filter: ChatFilter::All,
             pad_view: PadView::default(),
+            plan: None,
+            plan_job: None,
             pad_target: [None; 6],
             pad_name: String::new(),
             pad_note: Default::default(),
@@ -283,6 +291,29 @@ impl App {
     fn set_fields(&mut self, t: &Target) {
         self.relative = false;
         self.fields = std::array::from_fn(|i| t[i].map(|v| fmt_axis(i, v)).unwrap_or_default());
+    }
+
+    /// The plan with its joint limits checked. That takes too long for every frame, so it is `None` until it is done.
+    fn checked_plan(&mut self, ui: &Ui, core: &Core, pose: &Pose, target: &Target) -> Option<limits::Plan> {
+        let wanted = (*pose, *target, core.guide.panel.level, core.settings.clone());
+        if let Some(done) = self.plan_job.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.plan_job = None;
+            self.plan = Some(done);
+        }
+        if let Some((_, plan)) = self.plan.as_ref().filter(|(of, _)| *of == wanted) {
+            return Some(plan.clone());
+        }
+        if self.plan_job.is_none() {
+            let (tx, rx) = channel();
+            let (near, ctx) = (core.guide.joints, ui.ctx().clone());
+            std::thread::spawn(move || {
+                let plan = limits::plan(&wanted.0, &wanted.1, wanted.2, &wanted.3, near.as_ref());
+                _ = tx.send((wanted, plan));
+                ctx.request_repaint();
+            });
+            self.plan_job = Some(rx);
+        }
+        None
     }
 
     /// Keep the translucent target arm in step with the fields.
@@ -704,11 +735,39 @@ impl App {
                 );
             });
 
+            ui.horizontal(|ui| {
+                let s = &mut self.cfg.settings;
+                ui.label("Error timeout").on_hover_text(
+                    "How long the robot may take to start moving after a press, as seen on the stream, before that counts \
+                     as an error",
+                );
+                ui.selectable_value(&mut s.measure_delay, true, "Automatic")
+                    .on_hover_text("From the measured delay of the stream");
+                ui.selectable_value(&mut s.measure_delay, false, "Manual");
+                if s.measure_delay {
+                    let wait = core.latency.wait();
+                    let text = match core.latency.measured() {
+                        Some((d, _)) => format!("{wait:.1} s (stream delay {d:.1} s)"),
+                        None => format!("{wait:.0} s until a move is measured"),
+                    };
+                    ui.label(RichText::new(text).color(MUTED).size(12.0));
+                } else {
+                    ui.add(egui::DragValue::new(&mut s.motion_wait).range(1.0..=60.0).speed(0.1).suffix(" s"));
+                    if let Some((d, _)) = core.latency.measured().filter(|(d, _)| *d >= s.motion_wait) {
+                        ui.colored_label(AMBER, format!("The stream is {d:.1} s late"));
+                    }
+                }
+            });
+
             let has_target = target.as_ref().is_ok_and(|t| t.iter().any(Option::is_some));
-            let plan: Vec<Press> = match (pose, target) {
-                (Some(p), Ok(t)) if !running => plan_presses(&p, t, core.guide.panel.level, &core.settings),
-                _ => vec![],
-            };
+            let mut plan = vec![];
+            let mut checked = None;
+            if let (Some(p), Ok(t), false) = (pose, target, running) {
+                plan = plan_presses(&p, t, core.guide.panel.level, &core.settings);
+                checked = self.checked_plan(ui, core, &p, t).filter(|_| !plan.is_empty());
+                plan = checked.as_ref().map_or(plan, |c| c.presses.clone());
+            }
+            let beyond = checked.as_ref().and_then(|c| c.blocked(&core.settings)).map(str::to_owned);
             if running {
                 // The status card below has the details.
             } else if let Err(e) = target {
@@ -722,11 +781,22 @@ impl App {
             } else {
                 ui.label(format!("{} presses", plan.len()));
                 ui.label(RichText::new(describe_plan(&plan)).color(MUTED).size(12.0));
-                if self.ghost.as_ref().is_some_and(|g| !g.1.reachable()) {
-                    ui.colored_label(AMBER, "The model cannot reach this pose, so the real robot may stop at a limit.");
-                }
+                let stop = checked.as_ref().and_then(|c| c.check.as_ref()?.stop.as_deref());
+                match (&checked, &beyond, stop) {
+                    (None, ..) => ui.colored_label(MUTED, "Checking the joint limits…"),
+                    (_, Some(why), _) => ui.colored_label(RED, format!("Too close to a joint limit: {why}")),
+                    (.., Some(why)) => ui.colored_label(AMBER, format!("The joint limits are off in Setup. {why}")),
+                    (Some(c), ..) if c.check.is_none() => ui.colored_label(
+                        AMBER,
+                        "The model does not fit the robot's pose, so its joints were not checked.",
+                    ),
+                    (Some(c), ..) => match c.warning(&core.settings) {
+                        Some(n) => ui.colored_label(AMBER, format!("This move brings {}.", n.text())),
+                        None => ui.colored_label(MUTED, "All joints stay clear of their limits."),
+                    },
+                };
             }
-            let ready = !plan.is_empty();
+            let ready = !plan.is_empty() && beyond.is_none();
             let blocker = core.press_blocker();
             let role_blocker = core.role_blocker();
             ui.horizontal(|ui| {
@@ -1157,27 +1227,21 @@ impl App {
                 num("Position tolerance", &mut s.pos_tol, 0.05..=2.0, " in");
                 num("Angle tolerance", &mut s.ang_tol, 0.5..=10.0, "°");
                 num("Settle time", &mut s.settle, 0.2..=5.0, " s");
-                if !s.measure_delay {
-                    num("Wait for motion", &mut s.motion_wait, 1.0..=20.0, " s");
-                }
                 num("Scans per second", &mut s.ocr_fps, 1.0..=60.0, "");
                 num("Drawn arm speed", &mut s.viz_deg_s, 5.0..=180.0, "°/s");
                 num("Drawn arm smoothing", &mut s.pose_smoothing, 0.05..=1.0, "");
             });
-            ui.checkbox(&mut s.measure_delay, "Measure the stream's delay and wait accordingly").on_hover_text(
-                "From a press to the first sign of movement. Every move of a resting robot measures it.",
-            );
-            if s.measure_delay {
-                let wait = core.motion_wait();
-                let text = match core.latency.measured() {
-                    Some((d, n)) => {
-                        let moves = if n == 1 { "move" } else { "moves" };
-                        format!("Delay {d:.1} s (last {n} {moves}). Waits up to {wait:.1} s for a press to show.")
-                    }
-                    None => format!("Not measured yet: move the robot once. Until then it waits up to {wait:.0} s."),
-                };
-                ui.label(RichText::new(text).color(MUTED).size(12.0));
-            }
+            ui.checkbox(&mut s.limit_stop, "Keep planned moves away from the joint limits")
+                .on_hover_text("The joint angles come from the model, so they are estimates");
+            ui.horizontal(|ui| {
+                ui.label("Warn at");
+                ui.add(egui::DragValue::new(&mut s.limit_warn).range(1.0..=45.0).speed(0.1).suffix("°"));
+                if s.limit_stop {
+                    ui.label("stop at");
+                    ui.add(egui::DragValue::new(&mut s.limit_margin).range(1.0..=30.0).speed(0.1).suffix("°"));
+                }
+                ui.label("from a limit");
+            });
             ui.checkbox(&mut s.step_plus_larger, "Step+ makes the step bigger");
             ui.checkbox(&mut s.self_learn, "Keep learning digits from clear readings");
             ui.horizontal(|ui| {
@@ -1439,6 +1503,10 @@ impl App {
                         }
                     }
                 });
+                if let Some(n) = core.near_limit.filter(|_| pose.is_some()) {
+                    let color = if n.margin < core.settings.limit_margin { RED } else { AMBER };
+                    ui.colored_label(color, format!("Joint limit: {}", n.text()));
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     for (t, name) in [
