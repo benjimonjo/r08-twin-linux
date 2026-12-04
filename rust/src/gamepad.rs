@@ -178,12 +178,18 @@ impl Default for PadConfig {
                 (Input::Start, Does::Abort),
                 (Input::Up, Does::StepUp),
                 (Input::Down, Does::StepDown),
+                // The same directions as the left stick has for angles.
+                (Input::West, Does::Jog(3, true)),
+                (Input::East, Does::Jog(3, false)),
+                (Input::South, Does::Jog(4, true)),
+                (Input::North, Does::Jog(4, false)),
             ]
             .into(),
             sticks: [
-                [s(Axis(1), false), s(Axis(0), false), s(Nothing, false), s(Axis(2), false)],
-                [s(Axis(3), false), s(Axis(4), false), s(Nothing, false), s(Axis(5), false)],
-                [s(OrbitX, false), s(OrbitY, false), s(PanX, false), s(PanY, false)],
+                // Y and the turn around Z count to the left, so right is minus.
+                [s(Axis(1), true), s(Axis(0), false), s(Axis(5), true), s(Axis(2), false)],
+                [s(Axis(3), true), s(Axis(4), true), s(Nothing, false), s(Axis(5), false)],
+                [s(OrbitX, true), s(OrbitY, true), s(PanX, false), s(PanY, false)],
             ],
             threshold: 0.5,
             repeat: 1.2,
@@ -193,6 +199,20 @@ impl Default for PadConfig {
 }
 
 impl PadConfig {
+    /// Saved settings contain the default bindings of their time. Replace those, but nothing the user changed.
+    pub fn upgrade(&mut self) {
+        let new = Self::default();
+        let mut old = new.clone();
+        for i in [Input::West, Input::East, Input::South, Input::North] {
+            old.buttons.remove(&i);
+        }
+        old.sticks.iter_mut().flatten().for_each(|s| s.invert = false);
+        old.sticks[0][2].to = Drives::Nothing;
+        if (&self.buttons, &self.sticks) == (&old.buttons, &old.sticks) {
+            (self.buttons, self.sticks) = (new.buttons, new.sticks);
+        }
+    }
+
     pub fn button(&self, i: Input) -> Does {
         self.buttons.get(&i).copied().unwrap_or(Does::Nothing)
     }
@@ -514,7 +534,7 @@ mod tests {
         let (c, mut l) = (cfg(), PadLogic::default());
         l.update(&pad(REST, &[]), &c, true, 0.0);
         let o = l.update(&pad(UP, &[Input::L1]), &c, true, 0.1);
-        assert_eq!((o.layer, o.press.clone(), o.view[1] > 0.9), (Layer::View, None, true));
+        assert_eq!((o.layer, o.press.clone(), o.view[1] < -0.9), (Layer::View, None, true));
         assert_eq!(l.update(&pad(UP, &[]), &c, true, 0.2).press, None);
         l.update(&pad(REST, &[]), &c, true, 0.3);
         assert_eq!(l.update(&pad(UP, &[]), &c, true, 0.4).press.as_deref(), Some("X+"));
@@ -568,6 +588,44 @@ mod tests {
         c.mode = PadMode::Target;
         let o = l.update(&pad(UP, &[Input::Up]), &c, true, 0.2);
         assert_eq!((o.press, o.jog[0]), (None, 1.0));
+    }
+
+    #[test]
+    fn default_directions() {
+        let (c, mut l) = (cfg(), PadLogic::default());
+        let mut jog = |stick: usize, down: &[Input]| {
+            let mut sticks = REST;
+            if stick < 4 {
+                sticks[stick] = 1.0;
+            }
+            let held: Vec<_> = down.iter().copied().filter(|i| matches!(i, Input::L1 | Input::R1)).collect();
+            l.update(&pad(REST, &held), &c, true, 0.0);
+            l.update(&pad(sticks, down), &c, true, 0.0).press.unwrap_or_default()
+        };
+        assert_eq!([0, 1, 2, 3].map(|s| jog(s, &[])), ["Y-", "X+", "Za-", "Z+"]);
+        assert_eq!([0, 1, 2, 3].map(|s| jog(s, &[Input::R1])), ["Xa-", "Ya-", "", "Za+"]);
+        let shapes = [Input::West, Input::East, Input::South, Input::North];
+        assert_eq!(shapes.map(|b| jog(9, &[b])), ["Xa+", "Xa-", "Ya+", "Ya-"]);
+    }
+
+    #[test]
+    fn old_default_bindings_are_replaced_but_not_changed_ones() {
+        let old = r#"{"buttons": {"L1": "HoldView", "R1": "HoldAngle", "L2Pull": "ZoomOut", "R2Pull": "ZoomIn",
+            "Start": "Abort", "Up": "StepUp", "Down": "StepDown"}, "repeat": 2.0, "sticks": [
+            [{"to": {"Axis": 1}, "invert": false}, {"to": {"Axis": 0}, "invert": false},
+             {"to": "Nothing", "invert": false}, {"to": {"Axis": 2}, "invert": false}],
+            [{"to": {"Axis": 3}, "invert": false}, {"to": {"Axis": 4}, "invert": false},
+             {"to": "Nothing", "invert": false}, {"to": {"Axis": 5}, "invert": false}],
+            [{"to": "OrbitX", "invert": false}, {"to": "OrbitY", "invert": false},
+             {"to": "PanX", "invert": false}, {"to": "PanY", "invert": false}]]}"#;
+        let mut c: PadConfig = serde_json::from_str(old).unwrap();
+        let mut mine = c.clone();
+        c.upgrade();
+        assert_eq!(c, PadConfig { repeat: 2.0, ..Default::default() });
+        mine.buttons.insert(Input::South, Does::ZoomIn);
+        let before = mine.clone();
+        mine.upgrade();
+        assert_eq!(mine, before);
     }
 
     #[test]

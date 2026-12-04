@@ -60,6 +60,10 @@ pub struct Status {
     pub safe: bool,
     /// The user allowed pressing in the plugin settings.
     pub can_press: bool,
+    /// Whether the Discord account has the role that the robot needs: `yes`, `no` or `unknown`.
+    pub role: String,
+    /// The plugin brings the panel on screen by itself when a button is pressed.
+    pub opens: bool,
     /// Text of the jog panel message.
     pub text: String,
     /// Why the jog panel cannot be used, if it cannot.
@@ -271,6 +275,8 @@ fn parse(v: &Value, link: &mut Link) -> Option<BridgeEvent> {
             link.has_panel = flag("main");
             Some(BridgeEvent::Status(Status {
                 main: flag("main"),
+                role: v["role"].as_str().unwrap_or("").to_owned(),
+                opens: flag("opens"),
                 safe: flag("safe"),
                 can_press: flag("can_press"),
                 text: v["text"].as_str().unwrap_or("").to_owned(),

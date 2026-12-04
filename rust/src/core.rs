@@ -8,6 +8,8 @@ use crate::digits::DigitBank;
 use crate::gamepad::{Pad, PadConfig, PadLogic, PadOutput, PadState};
 use crate::guide::{Action, Event, Guide, Level, Mode};
 use crate::kinematics::{IkSolution, Joints, pose_to_target, solve_ik};
+use crate::latency::{self, Latency};
+use crate::panel::moves_robot;
 use crate::reader::{Observation, Region, TableReader};
 use crate::sim::Sim;
 use std::collections::VecDeque;
@@ -32,6 +34,7 @@ pub struct Core {
     pub banner: Option<Region>,
     pub obs: Observation,
     pub guide: Guide,
+    pub latency: Latency,
     pub capture: Option<Capture>,
     pub bridge: Option<Bridge>,
     pub plugin: Option<Status>,
@@ -65,6 +68,7 @@ impl Core {
             banner: None,
             obs: Observation::default(),
             guide: Guide::new(level),
+            latency: Latency::default(),
             capture: None,
             bridge: None,
             plugin: None,
@@ -98,6 +102,7 @@ impl Core {
             Some((s, feed)) if s.key == stream.key => feed.clone(),
             _ => {
                 let (capture, feed) = Capture::discord();
+                self.latency = Latency::default();
                 self.capture = Some(capture);
                 feed
             }
@@ -108,8 +113,28 @@ impl Core {
     /// Take the picture from a screen share instead, or from nowhere.
     pub fn use_share(&mut self, capture: Option<Capture>, table: Option<Region>, banner: Option<Region>) {
         self.discord = None;
+        self.latency = Latency::default();
         self.capture = capture;
         (self.table, self.banner) = (table, banner);
+    }
+
+    /// How long to wait for the robot to start moving after a press (s).
+    pub fn motion_wait(&self) -> f64 {
+        if self.settings.measure_delay { self.latency.wait() } else { self.settings.motion_wait }
+    }
+
+    /// A panel button was pressed just now, by the app or by the user.
+    fn was_pressed(&mut self, button: &str, now: f64) {
+        if button.ends_with("Abort") {
+            self.latency.cancel();
+        } else if self.obs.fresh(now) && moves_robot(button) {
+            let wait = self.motion_wait();
+            if latency::visible(button, self.guide.panel.level, self.obs.has_banner) {
+                self.latency.pressed(now, &self.obs, wait);
+            } else {
+                self.latency.pressed_unseen(now, wait);
+            }
+        }
     }
 
     fn watch(&self) -> Option<(Watch, Feed)> {
@@ -128,23 +153,38 @@ impl Core {
         Some((watch, feed.clone()))
     }
 
+    /// Why the user may not move the robot, if the plugin is there to tell. Anything but a clear yes counts as no.
+    pub fn role_blocker(&self) -> Option<&'static str> {
+        let p = self.plugin.as_ref().filter(|_| self.sim.is_none())?;
+        match p.role.as_str() {
+            "yes" => None,
+            "no" => Some("Your Discord account does not have the Stream Controller role, which the robot needs."),
+            "unknown" => {
+                Some("Could not check for the Stream Controller role. See the plugin's “controllerRole” setting.")
+            }
+            _ => Some("The plugin has not checked for the Stream Controller role. If this stays, update the plugin."),
+        }
+    }
+
     /// Why the app cannot press panel buttons itself right now, if it cannot.
     pub fn press_blocker(&self) -> Option<&'static str> {
         if self.sim.is_some() {
             return None;
         }
+        if let Some(why) = self.role_blocker() {
+            return Some(why);
+        }
         match &self.plugin {
             None => Some("The Discord plugin is not connected."),
             Some(p) if !p.can_press => Some("Turn on “allow press” in the plugin's settings."),
-            Some(p) if !p.main => Some("Open the robot's channel in Discord so the panel is on screen."),
+            Some(p) if !p.main && !p.opens => Some("Open the robot's channel in Discord so the panel is on screen."),
             _ => None,
         }
     }
 
     pub fn start_job(&mut self, target: Target, mode: Mode) {
-        if mode == Mode::Auto
-            && let Some(why) = self.press_blocker()
-        {
+        let why = if mode == Mode::Auto { self.press_blocker() } else { self.role_blocker() };
+        if let Some(why) = why {
             return self.log(Level::Warn, why);
         }
         let actions = self.guide.start(target, mode, &self.obs, &self.settings, clock());
@@ -193,7 +233,9 @@ impl Core {
     /// May the controller press a panel button now?
     fn pad_ready(&self, now: f64) -> bool {
         let answered = self.unanswered.is_none_or(|t| now - t > PRESS_REPLY_TIMEOUT);
-        let moving = self.obs.fresh(now) && (self.obs.busy == Some(true) || now - self.obs.t_change < PAD_SETTLE);
+        // A press that the stream does not show yet counts as moving.
+        let moving = self.latency.waiting(now)
+            || self.obs.fresh(now) && (self.obs.busy == Some(true) || now - self.obs.t_change < PAD_SETTLE);
         // The plugin refuses presses less than a second apart.
         let interval = self.pad_cfg.repeat.max(1.1);
         answered && now - self.last_press >= interval && !(self.pad_cfg.wait_idle && moving)
@@ -237,6 +279,7 @@ impl Core {
         self.last_press = clock();
         let error = if let Some(sim) = &mut self.sim {
             sim.press(button);
+            self.was_pressed(button, self.last_press);
             self.events.push(Event::PressResult { button: button.into(), error: None });
             None
         } else if let Some(b) = &self.bridge {
@@ -303,16 +346,27 @@ impl Core {
                 }
                 self.obs.step = level.map(|l| (l, now));
                 self.plugin = Some(s);
+                // The role can be taken away in the middle of a job.
+                if let Some(why) = self.role_blocker().filter(|_| self.guide.active()) {
+                    let a = self.guide.cancel(why);
+                    self.run(a);
+                }
             }
             BridgeEvent::Chat(list) => list.into_iter().for_each(|m| self.chat.add(m)),
             BridgeEvent::ChatDeleted(id) => self.chat.remove(&id),
-            BridgeEvent::Clicked(b) => self.events.push(Event::UserClick(b)),
+            BridgeEvent::Clicked(b) => {
+                self.was_pressed(&b, now);
+                self.events.push(Event::UserClick(b));
+            }
             BridgeEvent::PressResult { button, error } => {
                 self.unanswered = None;
                 if let Some(e) = &error {
                     self.press_failed(&button, e);
-                } else if !self.guide.active() {
-                    self.log(Level::Info, format!("Pressed {button}"));
+                } else {
+                    self.was_pressed(&button, now);
+                    if !self.guide.active() {
+                        self.log(Level::Info, format!("Pressed {button}"));
+                    }
                 }
                 // With no job running this only keeps the step size up to date.
                 self.events.push(if error.is_none() && !self.guide.active() {
@@ -337,6 +391,11 @@ impl Core {
                 self.guide.panel.level = sim.level;
             }
         }
+        let first = self.latency.measured().is_none();
+        if let Some(delay) = self.latency.tick(now, &self.obs).filter(|_| first && self.settings.measure_delay) {
+            self.log(Level::Info, format!("Moves show up on the stream after {delay:.1} s."));
+        }
+        self.guide.motion_wait = self.motion_wait();
         let events = std::mem::take(&mut self.events);
         let actions = self.guide.tick(now, &self.obs, &events, &self.settings);
         self.run(actions);

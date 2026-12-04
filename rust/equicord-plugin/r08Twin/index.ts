@@ -7,17 +7,18 @@
  */
 import "./style.css";
 
+import { isPluginEnabled } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import {
-    ApplicationStreamingStore, ChannelRouter, ChannelStatusStore, ChannelStore, GuildMemberStore, GuildStore, MessageStore,
-    SelectedChannelStore, UserStore
+    ApplicationStreamingStore, ChannelRouter, ChannelStatusStore, ChannelStore, FluxDispatcher, GuildMemberStore, GuildRoleStore,
+    GuildStore, MessageStore, PopoutWindowStore, SelectedChannelStore, UserStore
 } from "@webpack/common";
 
 import { ChatLog, type Names } from "./chat";
 import {
-    ABORT_IDS, BUTTON_IDS, findElement, findMessage, identify, isNewerPanel, messageText, PANEL_PROBES, ROBOT_GUILD,
-    showsLabel
+    ABORT_IDS, BUTTON_IDS, findInPages, findMessage, hasRole, identify, isNewerPanel, messageText, PANEL_PROBES,
+    ROBOT_GUILD, shownChannels, showsLabel
 } from "./panel";
 import * as stream from "./stream";
 
@@ -35,6 +36,16 @@ const settings = definePluginSettings({
         description: "Let R08 Twin press panel buttons. Off: it can only highlight the next button. Abort always works.",
         default: false,
     },
+    controllerRole: {
+        type: OptionType.STRING,
+        description: "Role on the robot's server that is needed to move the robot",
+        default: "Stream Controller",
+    },
+    openChannel: {
+        type: OptionType.BOOLEAN,
+        description: "Open the controls when R08 Twin presses a button: in the sidebar with the SidebarChat plugin, otherwise in the main chat. Off: only Abort does that.",
+        default: false,
+    },
     port: {
         type: OptionType.NUMBER,
         description: "Port of the R08 Twin app on this computer",
@@ -42,7 +53,7 @@ const settings = definePluginSettings({
     },
     channelId: {
         type: OptionType.STRING,
-        description: "Channel with the robot control panels. Filled in by itself when you open that channel.",
+        description: "Channel with the robot control panels. Filled in by itself when the panel is posted, updated or opened.",
         default: "",
     },
     panelId: {
@@ -64,18 +75,41 @@ let connected = false;
 let statusTimer: ReturnType<typeof setInterval> | undefined;
 let highlighted: string | undefined;
 let lastPress = 0;
+/** Counts Aborts, so that a press that is still waiting for its button can tell. */
+let aborts = 0;
 let chat = new ChatLog();
 
 const messages = (channelId = settings.store.channelId): any[] =>
     (MessageStore.getMessages(channelId) as any)?.toArray?.() ?? [];
 const sendPicture = (data: Uint8Array) => Native.picture(data as Uint8Array<ArrayBuffer>);
 
-/** The controls move to another channel now and then. Use the one you have open if it shows a jog panel. */
-function followPanel() {
+/** May this account use the robot? */
+const roleCheck = () => hasRole(
+    settings.store.controllerRole,
+    GuildRoleStore.getSortedRoles(ROBOT_GUILD) ?? [],
+    GuildMemberStore.getMember(ROBOT_GUILD, UserStore.getCurrentUser()?.id)?.roles
+);
+
+/** Discord's main page and its popped out windows. */
+const pages = (): Document[] => [
+    document,
+    ...PopoutWindowStore.getWindowKeys().filter(k => PopoutWindowStore.getWindowOpen(k))
+        .map(k => PopoutWindowStore.getWindow(k)?.document).filter(d => d !== undefined),
+];
+
+/** Look for the panel in every chat that is on screen. */
+function lookForPanel() {
+    const shown = new Set(pages().flatMap(p => [...shownChannels(p)]));
+    const main = SelectedChannelStore.getChannelId();
+    if (main) shown.add(main);
+    shown.forEach(id => followPanel(id, messages(id)));
+}
+
+/** The controls move to another channel now and then. Use this one if there is a jog panel among the messages. */
+function followPanel(open: string, list: any[]) {
     const { channelId, panelId } = settings.store;
-    const open = SelectedChannelStore.getChannelId();
-    if (!open || ChannelStore.getChannel(open)?.guild_id !== ROBOT_GUILD) return;
-    const found = findMessage(messages(open), PANEL_PROBES.main)?.id;
+    if (ChannelStore.getChannel(open)?.guild_id !== ROBOT_GUILD) return;
+    const found = findMessage(list, PANEL_PROBES.main)?.id;
     if (!found || (open === channelId && found === panelId)) return;
     const old = messages(channelId);
     const gone = open === channelId || !ChannelStore.getChannel(channelId)
@@ -132,7 +166,7 @@ function send(data: object) {
 function locate(customId: string): HTMLButtonElement | string {
     const message = findMessage(messages(), customId);
     return message
-        ? findElement(document, message, customId)
+        ? findInPages(pages(), message, customId)
         : "the panel was not found; open the robot's channel in Discord";
 }
 
@@ -145,6 +179,8 @@ function sendStatus() {
         main: typeof found !== "string",
         safe: typeof locate(PANEL_PROBES.safe) !== "string",
         can_press: settings.store.allowPress,
+        role: roleCheck(),
+        opens: settings.store.openChannel && !!ChannelStore.getChannel(settings.store.channelId),
         text: main ? messageText(main) : "",
         note: typeof found === "string" ? found : "",
         streams: streamList(),
@@ -155,26 +191,65 @@ function sendStatus() {
 
 function drawHighlight() {
     const wanted = highlighted ? locate(highlighted) : undefined;
-    document.querySelectorAll(".r08-next").forEach(e => e !== wanted && e.classList.remove("r08-next"));
-    if (wanted instanceof HTMLElement) wanted.classList.add("r08-next");
+    for (const page of pages()) {
+        page.querySelectorAll<HTMLElement>(".r08-next").forEach(e => {
+            if (e === wanted) return;
+            e.classList.remove("r08-next");
+            e.style.outline = "";
+        });
+    }
+    if (!wanted || typeof wanted === "string") return;
+    wanted.classList.add("r08-next");
+    // Popped out windows may not have the plugin's style sheet.
+    wanted.style.outline = "3px solid #f2c230";
+}
+
+/** Open the controls and wait for a button. */
+async function bringUp(customId: string, abort: boolean) {
+    const { channelId } = settings.store;
+    const appears = async (ms: number) => {
+        let button = locate(customId);
+        for (let t = 0; t < ms && typeof button === "string"; t += 100) {
+            await sleep(100);
+            button = locate(customId);
+        }
+        return button;
+    };
+    if (isPluginEnabled("SidebarChat")) {
+        try {
+            FluxDispatcher.dispatch({ type: "VC_SIDEBAR_CHAT_NEW", guildId: ROBOT_GUILD, id: channelId } as any);
+        } catch { }
+        // The sidebar is hidden while a thread is open, for example. Abort matters enough to take over the main chat then.
+        const button = await appears(abort ? 1500 : 3000);
+        if (!abort || typeof button !== "string") return button;
+    }
+    ChannelRouter.transitionToChannel(channelId);
+    return appears(3000);
 }
 
 async function press(customId: string): Promise<string | undefined> {
     if (!BUTTON_IDS.has(customId)) return "that is not a robot panel button";
     const abort = ABORT_IDS.has(customId);
-    if (!abort) {
+    if (abort) aborts++;
+    const abortsBefore = aborts;
+    const refusal = () => {
+        if (abort) return;
         if (!settings.store.allowPress) return "pressing is turned off in the R08 Twin plugin settings";
+        const role = roleCheck();
+        if (role === "no") return `your account does not have the "${settings.store.controllerRole}" role`;
+        if (role === "unknown") return `the "${settings.store.controllerRole}" role could not be checked`;
+        if (aborts !== abortsBefore || !connected) return "stopped before the button was found";
         if (Date.now() - lastPress < COOLDOWN_MS) return "too soon after the last press";
-    }
-    followPanel();
+    };
+    const early = refusal();
+    if (early) return early;
+    lookForPanel();
     let button = locate(customId);
-    if (abort && typeof button === "string" && settings.store.channelId) {
-        // Abort matters enough to bring the channel up for it.
-        ChannelRouter.transitionToChannel(settings.store.channelId);
-        for (let i = 0; i < 30 && typeof button === "string"; i++) {
-            await sleep(100);
-            button = locate(customId);
-        }
+    if (typeof button === "string" && settings.store.channelId && (abort || settings.store.openChannel)) {
+        button = await bringUp(customId, abort);
+        // Things may have changed during the wait.
+        const late = refusal();
+        if (late) return late;
     }
     if (typeof button === "string") return button;
     if (button.disabled || button.getAttribute("aria-disabled") === "true") return "the button is disabled";
@@ -207,7 +282,8 @@ async function onMessage(text: string) {
 /** Everything that has to be looked at regularly. */
 function update() {
     if (!connected) return;
-    followPanel();
+    pages().forEach(p => p.addEventListener("click", onClick, true)); // adding it again does nothing
+    lookForPanel();
     stream.check(sendPicture);
     sendStatus();
     for (const id of chatChannels()) sendChat(messages(id));
@@ -218,7 +294,7 @@ async function stayConnected(me: object) {
         // With several accounts open in tabs, each one runs this plugin. Those that are not on the
         // robot's server stay out of it.
         // The app lets a window that shows the panel take over from one that does not.
-        followPanel();
+        lookForPanel();
         const panel = typeof locate(PANEL_PROBES.main) !== "string";
         if (GuildStore.getGuild(ROBOT_GUILD) && (await Native.open(settings.store.port, panel)) && running === me) {
             connected = true;
@@ -238,8 +314,10 @@ async function stayConnected(me: object) {
 
 /** Tell the app what *you* press. Clicks made by this plugin are not "trusted" and are skipped. */
 function onClick(event: MouseEvent) {
-    if (!event.isTrusted || !(event.target instanceof Element) || !connected) return;
-    const customId = identify(document, messages(), event.target);
+    // Popped out windows have an Element class of their own.
+    const target = event.target as Element | null;
+    if (!event.isTrusted || !target?.closest || !connected) return;
+    const customId = identify(messages(), target);
     if (customId) send({ type: "clicked", custom_id: customId });
 }
 
@@ -252,7 +330,11 @@ export default definePlugin({
     flux: {
         // Discord only keeps messages of channels you have opened; these arrive for the others, too.
         MESSAGE_CREATE({ message, optimistic }: any) {
+            if (message?.author?.bot) followPanel(message.channel_id, [message]);
             if (!optimistic && connected && chatChannels().has(message?.channel_id)) sendChat([message]);
+        },
+        MESSAGE_UPDATE({ message }: any) {
+            if (message?.author?.bot) followPanel(message.channel_id, [message]);
         },
         MESSAGE_DELETE({ id, channelId }: any) {
             if (connected && chatChannels().has(channelId)) send({ type: "chat_deleted", id });
@@ -261,7 +343,6 @@ export default definePlugin({
 
     start() {
         running = {};
-        document.addEventListener("click", onClick, true);
         statusTimer = setInterval(update, STATUS_MS);
         stayConnected(running);
     },
@@ -269,7 +350,7 @@ export default definePlugin({
     stop() {
         running = undefined;
         connected = false;
-        document.removeEventListener("click", onClick, true);
+        pages().forEach(p => p.removeEventListener("click", onClick, true));
         clearInterval(statusTimer);
         highlighted = undefined;
         drawHighlight();

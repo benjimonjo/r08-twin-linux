@@ -590,9 +590,10 @@ impl App {
             }
             let ready = !plan.is_empty();
             let blocker = core.press_blocker();
+            let role_blocker = core.role_blocker();
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(ready, primary("Guide me"))
+                    .add_enabled(ready && role_blocker.is_none(), primary("Guide me"))
                     .on_hover_text("Shows the next button; you press it")
                     .clicked()
                 {
@@ -603,7 +604,9 @@ impl App {
                     core.start_job(*target.as_ref().unwrap(), Mode::Auto);
                 }
             });
-            if let Some(why) = blocker {
+            if let Some(why) = role_blocker {
+                ui.colored_label(RED, format!("Moving is blocked: {why}"));
+            } else if let Some(why) = blocker {
                 ui.label(RichText::new(format!("“Press for me” is off: {why}")).color(MUTED).size(12.0));
             }
         });
@@ -736,7 +739,12 @@ impl App {
                 if self.ai_reply.is_some() {
                     ui.spinner();
                 }
-                ui.label(RichText::new("Only fills in the fields above.").color(MUTED).size(12.0));
+                let hint = if self.ai_reply.is_some() {
+                    "The first answer takes longer: Ollama and the model are started."
+                } else {
+                    "Only fills in the fields above."
+                };
+                ui.label(RichText::new(hint).color(MUTED).size(12.0));
             });
         });
         if let Some(reply) = self.ai_reply.as_ref().and_then(|r| r.try_recv().ok()) {
@@ -970,8 +978,21 @@ impl App {
             };
             if let Some(p) = &core.plugin {
                 for (ok, yes, no) in [
-                    (p.main, "Jog panel found", "Jog panel not on screen"),
+                    (
+                        p.main,
+                        "Jog panel found",
+                        if p.opens {
+                            "Jog panel not on screen; it is opened for a press"
+                        } else {
+                            "Jog panel not on screen"
+                        },
+                    ),
                     (p.safe, "Safe-position panel found", "Safe-position panel not on screen"),
+                    (
+                        p.role == "yes",
+                        "Stream Controller role found",
+                        "No Stream Controller role: moving the robot is blocked",
+                    ),
                     (p.can_press, "Pressing allowed", "Pressing not allowed in the plugin settings"),
                 ] {
                     ui.colored_label(if ok { GREEN } else { AMBER }, if ok { yes } else { no });
@@ -998,11 +1019,27 @@ impl App {
                 num("Position tolerance", &mut s.pos_tol, 0.05..=2.0, " in");
                 num("Angle tolerance", &mut s.ang_tol, 0.5..=10.0, "°");
                 num("Settle time", &mut s.settle, 0.2..=5.0, " s");
-                num("Wait for motion", &mut s.motion_wait, 1.0..=20.0, " s");
+                if !s.measure_delay {
+                    num("Wait for motion", &mut s.motion_wait, 1.0..=20.0, " s");
+                }
                 num("Scans per second", &mut s.ocr_fps, 1.0..=60.0, "");
                 num("Drawn arm speed", &mut s.viz_deg_s, 5.0..=180.0, "°/s");
                 num("Drawn arm smoothing", &mut s.pose_smoothing, 0.05..=1.0, "");
             });
+            ui.checkbox(&mut s.measure_delay, "Measure the stream's delay and wait accordingly").on_hover_text(
+                "From a press to the first sign of movement. Every move of a resting robot measures it.",
+            );
+            if s.measure_delay {
+                let wait = core.motion_wait();
+                let text = match core.latency.measured() {
+                    Some((d, n)) => {
+                        let moves = if n == 1 { "move" } else { "moves" };
+                        format!("Delay {d:.1} s (last {n} {moves}). Waits up to {wait:.1} s for a press to show.")
+                    }
+                    None => format!("Not measured yet: move the robot once. Until then it waits up to {wait:.0} s."),
+                };
+                ui.label(RichText::new(text).color(MUTED).size(12.0));
+            }
             ui.checkbox(&mut s.step_plus_larger, "Step+ makes the step bigger");
             ui.checkbox(&mut s.self_learn, "Keep learning digits from clear readings");
             ui.horizontal(|ui| {
@@ -1364,6 +1401,7 @@ impl eframe::App for App {
         self.core.lock().unwrap().stop_job();
         self.save_at = 0.0;
         self.save_if_changed(clock());
+        ai::shut_down();
     }
 }
 

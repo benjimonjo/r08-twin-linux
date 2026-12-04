@@ -11,11 +11,18 @@ Connects the robot's Discord button panels to the R08 Twin app on the same compu
 It talks only to `127.0.0.1`. It does not use your token or send requests to Discord itself: a press is a click on the
 real button, and only the buttons listed in `r08Twin/panel.ts` can be pressed.
 
-Presses do not use the mouse. The pointer stays where it is, and Discord can be behind other windows. The robot's channel
-has to be the one open in Discord, though, with the panel loaded.
+Presses do not use the mouse. The pointer stays where it is, and Discord can be behind other windows. The controls have to
+be open in Discord, though, with the panel loaded: in the main chat, or next to it with Equicord's SidebarChat plugin
+(right-click the channel, then **Open Sidebar Chat** or **Popout chat**).
 
-The plugin finds that channel by itself: open the channel with the control panel once, also after the controls have moved.
-Only the robot's own server counts.
+Moving the robot needs the **Stream Controller** role on its server. Without it, or if it cannot be checked, the plugin presses
+nothing but Abort and the app starts no moves, not even with "Guide me". If the role is renamed, change **controllerRole**.
+
+Turn on **openChannel** to let the plugin open the controls when the app presses a button. It uses the sidebar if SidebarChat
+is enabled, otherwise the main chat. Abort always opens them, and takes over the main chat if the sidebar cannot be shown.
+
+The plugin finds that channel by itself when the bot posts or updates the panel, also after the controls have moved. If
+Discord does not pass that on, open the channel once. Only the robot's own server counts.
 
 > Client mods are against Discord's terms of service, and so is automating a user account. Having the app press buttons
 > may count as that. "Guide me", where you do the clicking, is the more careful choice.
@@ -55,7 +62,7 @@ the same computer. A window that shows the jog panel connects to `/?panel=1` and
 | From | Message |
 |---|---|
 | plugin | `{"type":"hello","protocol":1}` |
-| plugin | `{"type":"status","main":bool,"safe":bool,"can_press":bool,"text":string,"note":string,"streams":[…],"video_note":string}`; the notes say why the jog panel or the picture cannot be used |
+| plugin | `{"type":"status","main":bool,"safe":bool,"can_press":bool,"role":"yes", "no" or "unknown","opens":bool,"text":string,"note":string,"streams":[…],"video_note":string}`; the notes say why the jog panel or the picture cannot be used |
 | plugin | `{"type":"chat","messages":[{"id","channel","author","bot","streamer","time","text"}]}`; new or edited |
 | plugin | `{"type":"chat_deleted","id":string}` |
 | plugin | binary: parts of the picture, see `picture.ts` |

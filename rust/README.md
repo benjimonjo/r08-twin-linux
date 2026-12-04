@@ -47,6 +47,15 @@ cargo run --release
    - **Press for me**: the app presses the buttons. It stops if a press has no effect, a move goes the wrong way, the
      numbers become unreadable, Discord disconnects, or you press a jog button yourself.
 
+The app measures how late the stream is: the time from a press to the first sign of movement, for every press on a robot at
+rest. From the slowest of the last six it works out how long to wait before it decides that a press had no effect. Setup shows
+both. Until the first measurement it waits 10 s. To set the time by hand, turn the measuring off there. Measuring needs the
+plugin, because the app has to know when a button was pressed.
+
+Moving the robot needs the **Stream Controller** role on its Discord server. The plugin checks this all the time; without the
+role, "Guide me", "Press for me", the panel buttons and the controller are blocked, and a running job stops. Without the plugin
+the app cannot check, and cannot press anything either.
+
 **ABORT** stops the job and presses Abort on the panel. If that could not be sent, the Log tab says so in red. It goes
 through Discord, so do not treat it as a safety device.
 
@@ -57,6 +66,12 @@ Without the plugin, "Guide me" still works: confirm each press with **I pressed 
 Shows what the plugin knows about the streams on the robot's server (who, where, channel status, viewers, picture size), the
 control panel's text, and chat from the robot's channel and the streams' channels. If a message names a position, such as
 `X 62.5 Y -10 Z -20`, a button puts it into the target fields. Chat never moves the robot, and it is not saved.
+
+## Local AI
+
+**Ask local AI for a pose** on the Move tab uses [Ollama](https://ollama.com), which is optional. If it is not running, the app
+starts it when you press **Suggest**, and stops it again when you close the app. An Ollama that was already running is left
+alone. The model and address are in Setup; get a model with `ollama pull qwen2.5:7b-instruct`.
 
 ## Game controller
 
@@ -69,7 +84,8 @@ follows the controller you are using.
   1.1 s. If several directions are held, the strongest one counts. Nothing is queued: let go and no more presses are sent,
   but a press that was already sent still finishes unless you abort.
 
-By default L1 makes the sticks move the 3D view and R1 makes them turn the tool. The triggers zoom, D-pad up/down changes
+By default the left stick moves X and Y, and the right stick moves Z (↕) and turns Za (↔). The shape buttons (A, B, X and Y on
+other controllers) turn Xa and Ya. L1 makes the sticks move the 3D view and R1 makes them turn the tool. The triggers zoom, D-pad up/down changes
 the step size and Options/Menu is ABORT. After changing between these, or after a press was refused, return the stick to the middle
 before it jogs again. The controller also works while Discord has the focus.
 
@@ -91,6 +107,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `planner.rs` | Fewest presses to a target |
 | `imgproc.rs`, `digits.rs` | Digit reader |
 | `reader.rs` | Frames to an accepted pose: cell confirmation and speed gate |
+| `latency.rs` | Measures the stream's delay, and how long to wait because of it |
 | `guide.rs` | Carries out a plan and verifies it. No I/O |
 | `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |
 | `chat.rs` | Chat from Discord, and positions named in it |
@@ -111,6 +128,10 @@ node --test equicord-plugin/test/
 
 `tests/golden.rs` compares kinematics, planning and digit reading with the Python code. Regenerate its data with
 `python3 rust/tests/gen_golden.py` from the repository root.
+
+The decals and covers on the model are the meshes in `assets/robot`, traced and estimated from photos of the robot. If the
+covers change, edit `assets/robot/make.py` and run `python3 rust/assets/robot/make.py` from the repository root (needs
+numpy and opencv-python), then build again.
 
 ## Not carried over
 

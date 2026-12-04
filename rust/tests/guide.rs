@@ -1,8 +1,10 @@
 //! Runs whole jobs against the simulated robot.
 use r08_twin::common::{Settings, Target};
 use r08_twin::guide::{Action, Event, Guide, Mode};
+use r08_twin::latency::{Latency, visible};
 use r08_twin::reader::Observation;
 use r08_twin::sim::Sim;
+use std::collections::VecDeque;
 
 const START: [f64; 6] = [60.0, 0.0, -18.0, 180.0, -3.0, 0.0];
 
@@ -15,6 +17,12 @@ struct Rig {
     events: Vec<Event>,
     pressed: Vec<String>,
     log: String,
+    /// The stream shows everything this much later.
+    delay: f64,
+    banner: bool,
+    live: Observation,
+    stream: VecDeque<(f64, Observation)>,
+    latency: Latency,
 }
 
 impl Rig {
@@ -28,6 +36,11 @@ impl Rig {
             events: vec![],
             pressed: vec![],
             log: String::new(),
+            delay: 0.0,
+            banner: true,
+            live: Observation::default(),
+            stream: VecDeque::new(),
+            latency: Latency::default(),
         };
         rig.sim.tick(rig.now, &mut rig.obs);
         rig
@@ -54,10 +67,41 @@ impl Rig {
     }
     fn step(&mut self) {
         self.now += 0.05;
-        self.sim.tick(self.now, &mut self.obs);
         let ev = std::mem::take(&mut self.events);
+        self.look();
+        for e in &ev {
+            if let Event::UserClick(b) | Event::PressResult { button: b, error: None } = e
+                && visible(b, self.guide.panel.level, self.obs.has_banner)
+            {
+                self.latency.pressed(self.now, &self.obs, self.latency.wait());
+            }
+        }
+        self.latency.tick(self.now, &self.obs);
+        self.guide.motion_wait = self.latency.wait();
         let a = self.guide.tick(self.now, &self.obs, &ev, &self.s);
         self.handle(a);
+    }
+    fn look(&mut self) {
+        if self.delay == 0.0 {
+            return self.sim.tick(self.now, &mut self.obs);
+        }
+        self.sim.tick(self.now, &mut self.live);
+        self.stream.push_back((self.now, self.live.clone()));
+        while self.stream.front().is_some_and(|(t, _)| *t <= self.now - self.delay) {
+            let (_, old) = self.stream.pop_front().unwrap();
+            self.obs.set_pose(old.pose.unwrap(), self.now);
+            (self.obs.has_banner, self.obs.busy) = (self.banner, old.busy.filter(|_| self.banner));
+            if self.obs.busy == Some(true) {
+                self.obs.last_moving = self.now;
+            }
+        }
+        // The panel's text does not come from the stream.
+        self.obs.step = self.live.step;
+    }
+    fn lagging(delay: f64, banner: bool) -> Self {
+        let mut rig = Self { delay, banner, ..Self::new() };
+        (0..200).for_each(|_| rig.step());
+        rig
     }
     /// Run until the job ends; in assist mode a willing user presses whatever is asked.
     fn run(&mut self) {
@@ -174,4 +218,37 @@ fn refuses_to_start_without_a_fresh_reading() {
     r.now += 10.0;
     r.start(target(), Mode::Auto);
     assert!(!r.guide.active());
+}
+
+#[test]
+fn jobs_work_on_a_stream_that_lags() {
+    for mode in [Mode::Assist, Mode::Auto] {
+        for (delay, banner) in [(1.5, true), (1.5, false), (6.0, true), (6.0, false)] {
+            let mut r = Rig::lagging(delay, banner);
+            r.start(target(), mode);
+            r.run();
+            let case = format!("{mode:?} {delay} {banner}\n{}", r.log);
+            assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+            assert!(r.sim.error_to(&GOAL) <= 1.0, "{case}");
+            assert!(!r.log.contains("No effect") && !r.log.contains("Re-planned"), "{case}");
+            let (measured, _) = r.latency.measured().unwrap();
+            assert!((measured - delay).abs() < 0.2, "measured {measured}: {case}");
+        }
+    }
+}
+
+#[test]
+fn replans_only_once_a_late_stream_shows_the_wrong_press() {
+    let mut r = Rig::lagging(4.0, true);
+    r.start([Some(70.0), None, None, None, None, None], Mode::Assist);
+    r.press("X-");
+    r.events.push(Event::UserClick("X-".into()));
+    // The user waits for the new instructions.
+    while r.guide.expected().is_none() || r.events.len() == 1 {
+        r.step();
+    }
+    let moved = r.obs.pose.unwrap()[0];
+    assert!((moved - START[0]).abs() > 0.5, "planned from the old position\n{}", r.log);
+    r.run();
+    assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
 }

@@ -6,6 +6,7 @@
 //!
 //! No I/O here: [`Guide::tick`] gets observations and panel events and returns [`Action`]s.
 use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis};
+use crate::latency::{UNMEASURED, visible};
 use crate::planner::{Press, describe_plan, fmt_step, plan_presses, read_res, step_value};
 use crate::reader::Observation;
 
@@ -65,6 +66,8 @@ enum State {
     Sent,
     /// Checking what the press did.
     After,
+    /// Letting the stream show earlier small steps, so that they are not taken for the next press.
+    CatchUp,
     /// The user pressed something else; wait for the robot to settle, then re-plan.
     Wrong,
     Final,
@@ -80,6 +83,14 @@ pub struct Guide {
     state: State,
     mode: Mode,
     pub panel: PanelState,
+    /// How long to wait for a sign of movement after a press (s). Set this before each tick.
+    pub motion_wait: f64,
+    /// The same for the press that is being checked.
+    wait: f64,
+    /// By then the stream shows the small steps whose end could not be seen.
+    unseen_until: f64,
+    /// Was the other button that the user pressed one that moves the robot?
+    wrong_moves: bool,
     /// Short text for the UI: (title, detail).
     pub banner: (String, String),
     target: Target,
@@ -103,6 +114,10 @@ impl Guide {
             state: State::Idle,
             mode: Mode::Assist,
             panel: PanelState { level },
+            motion_wait: UNMEASURED,
+            wait: UNMEASURED,
+            unseen_until: f64::NEG_INFINITY,
+            wrong_moves: false,
             banner: ("Idle".into(), String::new()),
             target: [None; 6],
             plan: Vec::new(),
@@ -201,10 +216,15 @@ impl Guide {
                     );
                 } else if self.state == State::Aim && *b == self.plan[self.index].button() {
                     self.pressed(now);
-                } else if self.state == State::Aim || self.state == State::Wrong {
+                } else if matches!(self.state, State::Aim | State::CatchUp | State::Wrong) {
                     self.log(Level::Warn, format!("You pressed {b}; re-planning from where the robot ends up."));
                     self.panel.level = level.unwrap_or(self.panel.level);
-                    (self.state, self.t_press) = (State::Wrong, now);
+                    // A second one does not cancel waiting for the first.
+                    let moves = level.is_none();
+                    if moves || self.state != State::Wrong {
+                        (self.wrong_moves, self.wait, self.t_press) = (moves, self.motion_wait, now);
+                    }
+                    self.state = State::Wrong;
                     self.out.push(Action::ClearHighlight);
                     self.banner = ("Checking…".into(), format!("you pressed {b}"));
                 } else if let Some(level) = level {
@@ -244,6 +264,7 @@ impl Guide {
             return self.fail("Stopped after too many presses; something is not responding as expected.");
         }
         (self.state, self.t_press, self.last_press) = (State::After, now, now);
+        self.wait = self.motion_wait;
         self.out.push(Action::ClearHighlight);
         self.banner = ("Checking…".into(), format!("waiting for the robot after {}", self.plan[self.index].button()));
     }
@@ -268,8 +289,16 @@ impl Guide {
                 }
             }
             State::After => self.poll_after(now, obs, pose, s),
+            State::CatchUp => {
+                if now >= self.unseen_until && self.settled(now, obs, s) {
+                    self.aim();
+                }
+            }
             State::Wrong => {
-                if now - self.t_press >= 1.2 && self.settled(now, obs, s) {
+                // Until the stream shows the move, the numbers are from before it.
+                let dt = now - self.t_press;
+                let seen = !self.wrong_moves || obs.last_moving > self.t_press || obs.t_change > self.t_press;
+                if dt >= 1.2 && (seen || dt >= self.wait) && self.settled(now, obs, s) {
                     self.replan(now, pose, s, "different button pressed", false);
                 }
             }
@@ -297,15 +326,18 @@ impl Guide {
             } else if saw_moving {
                 dt >= 0.6 && (self.settled(now, obs, s) || dt >= SETTLE_MAX)
             } else {
-                dt >= s.motion_wait
+                dt >= self.wait
             };
             if done {
+                if !obs.has_banner {
+                    self.unseen_until = self.t_press + self.wait;
+                }
                 self.advance(now);
             }
             return;
         }
         if obs.seq == self.seq_before {
-            if dt > s.motion_wait && obs.busy != Some(true) {
+            if dt > self.wait && obs.busy != Some(true) {
                 self.no_effect();
             }
             return;
@@ -380,6 +412,9 @@ impl Guide {
 
     fn poll_final(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
         let dt = now - self.t_press;
+        if now < self.unseen_until {
+            return;
+        }
         if dt < FINAL_MIN_WAIT || (!self.settled(now, obs, s) && dt < SETTLE_MAX) {
             return;
         }
@@ -424,8 +459,15 @@ impl Guide {
     }
 
     fn next(&mut self, now: f64) {
-        if self.index < self.plan.len() {
-            self.aim();
+        if let Some(p) = self.plan.get(self.index) {
+            let checked = matches!(p, Press::Jog { level, .. } if visible(&p.button(), *level, false));
+            if checked && now < self.unseen_until {
+                self.state = State::CatchUp;
+                self.out.push(Action::ClearHighlight);
+                self.banner = ("Checking…".into(), "waiting for the stream to catch up".into());
+            } else {
+                self.aim();
+            }
         } else {
             (self.state, self.t_press) = (State::Final, now);
             self.out.push(Action::ClearHighlight);

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BUTTON_IDS, findElement, findMessage, identify, listButtons, messageText, showsLabel } from "../r08Twin/panel.ts";
+import { BUTTON_IDS, findElement, findInPages, findMessage, identify, listButtons, messageText, shownChannels, showsLabel } from "../r08Twin/panel.ts";
 
 const btn = (customId: string, label: string) => ({ type: 2, style: 1, customId, label });
 const link = { type: 2, style: 5, url: "https://example.com", label: "Help" };
@@ -71,9 +71,9 @@ test("link buttons do not shift the others", () => {
 test("identifies a clicked button, but only known ones", () => {
     const other = panel("10", row(btn("move:x_plus", "X+"), btn("something:else", "Else")));
     const { doc, buttons } = page("10", ["X+", "Else"]);
-    assert.equal(identify(doc, [other], buttons[0]), "move:x_plus");
-    assert.equal(identify(doc, [other], buttons[1]), undefined);
-    assert.equal(identify(doc, [], buttons[0]), undefined);
+    assert.equal(identify([other], buttons[0]), "move:x_plus");
+    assert.equal(identify([other], buttons[1]), undefined);
+    assert.equal(identify([], buttons[0]), undefined);
     assert.ok(!BUTTON_IDS.has("something:else"));
 });
 
@@ -84,4 +84,15 @@ test("collects panel text", () => {
         components: [{ type: 17, components: [{ type: 10, content: "hello" }] }],
     };
     assert.equal(messageText(m), "Panel\nRobot\nStep size: 5 in / 22.5 deg\nhello");
+});
+
+test("looks in every window", () => {
+    const empty = page("99", []).doc;
+    const broken = page("10", ["X+"]).doc;
+    const popout = page("10", ["X+", "Y+", "Abort"]);
+    assert.equal(findInPages([empty, broken, popout.doc], MAIN, "move:y_plus"), popout.buttons[1]);
+    assert.match(findInPages([empty, broken], MAIN, "move:x_plus") as string, /not recognised/);
+    assert.match(findInPages([empty], MAIN, "move:x_plus") as string, /not on screen/);
+    const list = ["chat-messages-5-1", "chat-messages-5-2", "chat-messages-7-3", "chat-messages-x"].map(id => ({ id }));
+    assert.deepEqual([...shownChannels({ querySelectorAll: () => list } as any)], ["5", "7"]);
 });

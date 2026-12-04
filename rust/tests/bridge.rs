@@ -125,8 +125,7 @@ fn automatic_job_needs_permission_and_stops_on_disconnect() {
     let b = Bridge::start(0).unwrap();
     let mut ws = discord(b.port);
     core.bridge = Some(b);
-    let status =
-        |can: bool| json!({"type": "status", "main": true, "safe": true, "can_press": can, "text": "Step: 1 in / 2"});
+    let status = |can: bool| json!({"type": "status", "main": true, "safe": true, "can_press": can, "role": "yes", "text": "Step: 1 in / 2"});
     let target = [Some(62.0), None, None, None, None, None];
 
     say(&mut ws, status(false));
@@ -224,4 +223,40 @@ fn reads_a_stream_and_chat_through_the_plugin() {
     let chat: Vec<_> = core.chat.newest_first().collect();
     assert_eq!((chat.len(), chat[0].author.as_str(), chat[0].poses.len()), (1, "A", 1));
     assert_eq!(core.plugin.as_ref().unwrap().streams[0].viewers, 7);
+}
+
+#[test]
+fn the_panel_may_be_off_screen_if_the_plugin_opens_it() {
+    use r08_twin::bridge::Status;
+    let mut core = Core::new(Settings::default(), 2);
+    let status = |main, opens| Some(Status { can_press: true, role: "yes".into(), main, opens, ..Default::default() });
+    for (main, opens, ok) in [(true, false, true), (false, true, true), (false, false, false)] {
+        core.plugin = status(main, opens);
+        assert_eq!(core.press_blocker().is_none(), ok);
+    }
+}
+
+#[test]
+fn without_the_role_nothing_moves() {
+    let mut core = Core::new(Settings::default(), 2);
+    let b = Bridge::start(0).unwrap();
+    let mut ws = discord(b.port);
+    core.bridge = Some(b);
+    core.obs.set_pose([60.0, 0.0, -18.0, 180.0, -3.0, 0.0], r08_twin::common::clock());
+    let target = [Some(62.0), None, None, None, None, None];
+    let status = |role: &str| json!({"type": "status", "main": true, "can_press": true, "role": role, "text": role});
+    for (role, ok) in [("no", false), ("unknown", false), ("", false), ("yes", true)] {
+        say(&mut ws, status(role));
+        until(&mut core, |c| c.plugin.as_ref().is_some_and(|p| p.main && p.text == role));
+        assert_eq!(core.press_blocker().is_none(), ok, "{role}");
+        for mode in [Mode::Assist, Mode::Auto] {
+            core.start_job(target, mode);
+            assert_eq!(core.guide.active(), ok, "{role}");
+            core.stop_job();
+        }
+    }
+    // Losing it stops a job, also one where the user does the clicking.
+    core.start_job(target, Mode::Assist);
+    say(&mut ws, status("no"));
+    until(&mut core, |c| !c.guide.active());
 }

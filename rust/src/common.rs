@@ -42,7 +42,9 @@ pub fn fmt_axis(axis: usize, v: f64) -> String {
 pub struct Settings {
     /// Pose must stay unchanged this long (s) before it is checked.
     pub settle: f64,
-    /// How long to wait for the robot to start moving after a press (s).
+    /// Measure the stream's delay and wait accordingly, instead of `motion_wait`.
+    pub measure_delay: bool,
+    /// How long to wait for the robot to start moving after a press (s), if that is not measured.
     pub motion_wait: f64,
     pub pos_tol: f64,
     pub ang_tol: f64,
@@ -66,6 +68,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             settle: 0.8,
+            measure_delay: true,
             motion_wait: 4.0,
             pos_tol: 0.15,
             ang_tol: 1.0,

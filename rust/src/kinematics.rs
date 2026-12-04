@@ -9,8 +9,8 @@ use std::sync::LazyLock;
 pub type Joints = [f64; 6];
 type V3 = Vector3<f64>;
 
-/// Tool spikes: (length from the flange face, sideways offset), inches.
-pub const SPIKES_IN: [(f64, f64); 3] = [(10.8, -1.5), (7.2, 0.0), (14.4, 1.5)];
+/// Tool spikes: (length from the flange face, offset along flange Y), inches.
+pub const SPIKES_IN: [(f64, f64); 3] = [(10.8, 1.5), (7.2, 0.0), (14.4, -1.5)];
 /// The panel's X/Y/Z is the tip of this spike.
 pub const TCP_SPIKE: usize = 2;
 
@@ -90,7 +90,7 @@ pub fn forward(q: &Joints) -> Fk {
     }
     let (length, offset) = SPIKES_IN[TCP_SPIKE];
     let flange = &frames[6];
-    let tip = column3(flange, 3) + column3(flange, 0) * (offset * INCH) + column3(flange, 2) * (length * INCH);
+    let tip = column3(flange, 3) + column3(flange, 1) * (offset * INCH) + column3(flange, 2) * (length * INCH);
     Fk { frames, joint_pos, joint_axis, tip }
 }
 

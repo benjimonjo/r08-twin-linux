@@ -15,9 +15,11 @@ pub struct Vertex {
     pub col: [f32; 3],
 }
 
-const YELLOW: [u8; 3] = [0xf5, 0xc9, 0x00];
-const METAL: [u8; 3] = [0xae, 0xb4, 0xb7];
-const TIP: [u8; 3] = [0xd9, 0xd2, 0xb0];
+/// The robot's paint, taken from pictures of the stream.
+const YELLOW: [u8; 3] = [0xde, 0xba, 0x18];
+/// What the mesh files have in its place.
+const MESH_YELLOW: [u8; 3] = [0xff, 0xff, 0x00];
+const STEEL: [u8; 3] = [0xa8, 0xa0, 0x8e];
 const RED: [u8; 3] = [0xb8, 0x32, 0x32];
 const SEG: usize = 24;
 
@@ -31,16 +33,27 @@ static LINKS: [&[u8]; 7] = [
     include_bytes!("../../robot_files/meshes/link6.ply"),
 ];
 
+/// Decals and covers for links 1 to 3, made by `assets/robot/make.py` from photos of the robot.
+static EXTRAS: [&[u8]; 3] = [
+    include_bytes!("../assets/robot/link1.ply"),
+    include_bytes!("../assets/robot/link2.ply"),
+    include_bytes!("../assets/robot/link3.ply"),
+];
+
 /// Triangles for each joint frame (0 = base .. 6 = flange), in that frame's coordinates.
 pub fn robot_parts() -> [Vec<Vertex>; 7] {
-    let mut parts = LINKS.map(|b| parse_ply(b).expect("bundled meshes are valid"));
+    let mut parts = LINKS.map(|b| parse_ply(b, false).expect("bundled meshes are valid"));
     cylinder(&mut parts[0], V3::new(0.0, 0.0, 0.002), V3::new(0.0, 0.0, 0.012), 0.028, 0.028, RED);
+    for (part, extra) in parts[1..].iter_mut().zip(EXTRAS) {
+        part.extend(parse_ply(extra, true).expect("bundled meshes are valid"));
+    }
     tool(&mut parts[6]);
     parts
 }
 
 /// Binary little-endian PLY with float xyz + uchar rgb vertices and triangle faces; millimetres.
-fn parse_ply(b: &[u8]) -> Option<Vec<Vertex>> {
+/// `smooth` shades faces that share a corner as one surface.
+fn parse_ply(b: &[u8], smooth: bool) -> Option<Vec<Vertex>> {
     let marker = b"end_header\n";
     let start = b.windows(marker.len()).position(|w| w == marker)? + marker.len();
     let header = std::str::from_utf8(&b[..start]).ok()?;
@@ -53,9 +66,12 @@ fn parse_ply(b: &[u8]) -> Option<Vec<Vertex>> {
     let vertex = |i: usize| {
         let v = verts.get(i * 15..i * 15 + 15)?;
         let f = |k: usize| f32::from_le_bytes(v[k * 4..k * 4 + 4].try_into().unwrap()) as f64 * 0.001;
-        Some((V3::new(f(0), f(1), f(2)), [v[12], v[13], v[14]]))
+        let col = [v[12], v[13], v[14]];
+        Some((V3::new(f(0), f(1), f(2)), if col == MESH_YELLOW { YELLOW } else { col }))
     };
     let mut out = Vec::with_capacity(nf * 3);
+    let mut corners = Vec::with_capacity(if smooth { nf * 3 } else { 0 });
+    let mut normals = vec![V3::zeros(); if smooth { nv } else { 0 }];
     for face in faces.get(..nf * 13)?.chunks_exact(13) {
         if face[0] != 3 {
             return None;
@@ -63,6 +79,17 @@ fn parse_ply(b: &[u8]) -> Option<Vec<Vertex>> {
         let i = |k: usize| u32::from_le_bytes(face[1 + k * 4..5 + k * 4].try_into().unwrap()) as usize;
         let (a, b, c) = (vertex(i(0))?, vertex(i(1))?, vertex(i(2))?);
         triangle(&mut out, [a.0, b.0, c.0], a.1);
+        if smooth {
+            for k in 0..3 {
+                normals[i(k)] += (b.0 - a.0).cross(&(c.0 - a.0));
+                corners.push(i(k));
+            }
+        }
+    }
+    for (v, i) in out.iter_mut().zip(corners) {
+        if let Some(n) = normals[i].try_normalize(1e-15) {
+            v.nrm = [n.x as f32, n.y as f32, n.z as f32];
+        }
     }
     Some(out)
 }
@@ -110,19 +137,49 @@ fn cylinder(out: &mut Vec<Vertex>, p1: V3, p2: V3, r1: f64, r2: f64, col: [u8; 3
     }
 }
 
-/// Plate with three spikes, in the flange frame: spikes along Z, the row along X.
-fn tool(out: &mut Vec<Vertex>) {
-    let rect = |x: f64, z: f64, w: f64, h: f64| {
-        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| V3::new(x + a * w / 2.0, b * h / 2.0, z))
+/// A bar along Z from the plate to `end`, where it tapers to a point of about `tip` metres.
+/// `size` is half its width along the row and half its depth.
+fn bar(out: &mut Vec<Vertex>, y: f64, start: f64, end: f64, size: [f64; 2], tip: f64) {
+    const SIDES: usize = 28;
+    const TAPER: f64 = 0.05;
+    const ROWS: usize = 8;
+    // `left` is how much of the pointed part is still to come.
+    let section = |z: f64, left: f64| -> [V3; SIDES] {
+        let point = left.powf(0.8);
+        std::array::from_fn(|i| {
+            let (s, c) = ((i as f64 + 0.5) / SIDES as f64 * std::f64::consts::TAU).sin_cos();
+            // Between a circle and a square.
+            let square = 1.0 / (c.powi(4) + s.powi(4)).powf(0.25);
+            let r = size.map(|half| tip + (half - tip) * point);
+            V3::new(-s * square * r[1], y + c * square * r[0], z)
+        })
     };
-    prism(out, rect(0.0, -0.012, 0.24, 0.05), rect(0.0, 0.016, 0.24, 0.05), YELLOW);
+    let mut above = section(start, 1.0);
+    for row in 0..=ROWS {
+        let left = 1.0 - row as f64 / ROWS as f64;
+        let below = section(end - TAPER * left, left);
+        for i in 0..SIDES {
+            let j = (i + 1) % SIDES;
+            quad(out, [above[i], above[j], below[j], below[i]], YELLOW);
+        }
+        above = below;
+    }
+    let point = V3::new(0.0, y, end);
+    for i in 0..SIDES {
+        triangle(out, [point, above[i], above[(i + 1) % SIDES]], YELLOW);
+    }
+}
+
+/// Round steel plate with three spikes close together, in the flange frame: spikes along Z, the row along Y.
+fn tool(out: &mut Vec<Vertex>) {
+    const PLATE: f64 = 0.016;
+    cylinder(out, V3::zeros(), V3::new(0.0, 0.0, PLATE), 0.132, 0.132, STEEL);
     for (length, offset) in SPIKES_IN {
-        let (end, x) = (length * INCH, offset * INCH);
-        let at = |z: f64| V3::new(x, 0.0, z);
-        let sleeve = 0.016 + 0.095f64.min(end - 0.025);
-        prism(out, rect(x, 0.016, 0.028, 0.036), rect(x, sleeve, 0.022, 0.028), YELLOW);
-        cylinder(out, at(sleeve), at(end - 0.055), 0.0043, 0.0036, METAL);
-        cylinder(out, at(end - 0.055), at(end), 0.0036, 0.0015, TIP);
+        bar(out, offset * INCH, PLATE, length * INCH, [0.0165, 0.016], 0.0015);
+    }
+    // Thinner pieces fill the gaps between them for most of the short spike's length.
+    for (offset, length) in [(0.75, 5.4), (-0.75, 6.5)] {
+        bar(out, offset * INCH, PLATE, length * INCH, [0.007, 0.0115], 0.003);
     }
 }
 
@@ -287,6 +344,16 @@ mod tests {
         let parts = robot_parts();
         assert!(parts[1].len() >= 6156 * 3);
         assert!(parts.iter().flatten().all(|v| v.pos.iter().all(|c| c.abs() < 3.0)));
+        assert!(parts.iter().flatten().all(|v| v.col != [1.0, 1.0, 0.0]), "all yellow is the robot's paint");
+    }
+
+    #[test]
+    fn the_tool_ends_at_the_tool_tip() {
+        let parts = robot_parts();
+        let lowest = parts[6].iter().max_by(|a, b| a.pos[2].total_cmp(&b.pos[2])).unwrap();
+        let fk = crate::kinematics::forward(&[0.0; 6]);
+        let p = fk.frames[6] * V3::from(lowest.pos.map(|v| v as f64)).push(1.0);
+        assert!((p.xyz() - fk.tip).norm() < 0.002);
     }
 
     #[test]

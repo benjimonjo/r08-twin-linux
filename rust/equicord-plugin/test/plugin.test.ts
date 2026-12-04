@@ -7,10 +7,16 @@ const g = globalThis as any;
 const stubs: Record<string, string> = {
     "@api/Settings": `export const definePluginSettings = d => ({
         store: globalThis.store = Object.fromEntries(Object.entries(d).map(([k, v]) => [k, v.default])) });`,
+    "@api/PluginManager": "export const isPluginEnabled = () => globalThis.sidebar;",
     "@utils/types": "export default p => p; export const OptionType = {};",
     "@webpack/common": `export const MessageStore = { getMessages: id => ({ toArray: () => globalThis.messages[id] ?? [] }) };
         export const ChannelStore = { getChannel: id => globalThis.channels[id] };
         export const GuildStore = { getGuild: () => globalThis.guild };
+        export const FluxDispatcher = { dispatch: e => globalThis.openSidebar(e) };
+        export const PopoutWindowStore = {
+            getWindowKeys: () => Object.keys(globalThis.popouts), getWindowOpen: () => true,
+            getWindow: k => globalThis.popouts[k],
+        };
         export const SelectedChannelStore = { getChannelId: () => globalThis.openId };
         export const ApplicationStreamingStore = {
             getAllApplicationStreams: () => globalThis.streams,
@@ -18,8 +24,9 @@ const stubs: Record<string, string> = {
             getViewerIds: () => ["1", "2"],
         };
         export const ChannelStatusStore = { getChannelStatus: () => "Robot time" };
-        export const GuildMemberStore = { getNick: () => null };
-        export const UserStore = { getUser: id => ({ username: "user" + id }) };
+        export const GuildMemberStore = { getNick: () => null, getMember: () => ({ roles: globalThis.myRoles }) };
+        export const GuildRoleStore = { getSortedRoles: () => [{ id: "70", name: "🎮 Stream Controller" }] };
+        export const UserStore = { getUser: id => ({ username: "user" + id }), getCurrentUser: () => ({ id: "3" }) };
         export const ChannelRouter = { transitionToChannel: id => globalThis.openChannel(id) };`,
     "@webpack": `export const findStoreLazy = () => ({ getStreamId: (...a) => globalThis.videoId(...a) });
         export const findByCodeLazy = () => id => globalThis.openVideo(id);`,
@@ -47,6 +54,7 @@ class FakeElement {
     classes = new Set<string>();
     classList = { add: (c: string) => this.classes.add(c), remove: (c: string) => this.classes.delete(c) };
     disabled = false;
+    style: any = {};
     textContent: string;
     constructor(label: string) { this.textContent = label; }
     getAttribute() { return null; }
@@ -61,11 +69,14 @@ Object.assign(g, {
     HTMLElement: FakeElement,
     document: {
         getElementById: (id: string) => (visible && id === box.id ? box : null),
-        querySelectorAll: () => buttons.filter(b => b.classes.has("r08-next")),
+        querySelectorAll: (s: string) => s === ".r08-next" ? buttons.filter(b => b.classes.has("r08-next")) : [],
         addEventListener: (_: string, f: any) => (onClick = f),
         removeEventListener() {},
     },
     guild: {},
+    myRoles: ["1", "70"],
+    popouts: {},
+    sidebar: false,
     openId: "5",
     channels: {
         5: { name: "robot", guild_id: GUILD }, 2: { name: "stream", guild_id: GUILD }, 6: { name: "new", guild_id: GUILD },
@@ -102,7 +113,7 @@ test("plugin behaviour", async t => {
     const ask = async (data: any) => {
         sent.length = 0;
         deliver([JSON.stringify(data)]);
-        for (let i = 0; i < 300 && !sent.some(m => m.type === "press_result"); i++) {
+        for (let i = 0; i < 800 && !sent.some(m => m.type === "press_result"); i++) {
             await tick();
             if (data.type !== "press") return;
         }
@@ -115,7 +126,7 @@ test("plugin behaviour", async t => {
         assert.deepEqual(sent, [
             { type: "hello", protocol: 1 },
             {
-                type: "status", main: true, safe: false, can_press: false, text: "Step: 5 in", note: "", video_note: "",
+                type: "status", main: true, safe: false, can_press: false, role: "yes", opens: false, text: "Step: 5 in", note: "", video_note: "",
                 streams: [{
                     key: `guild:${GUILD}:2:3`, name: "user3", channel: "stream", topic: "Robot time", watching: true,
                     state: "ACTIVE", viewers: 2,
@@ -140,6 +151,14 @@ test("plugin behaviour", async t => {
         assert.match(await press("move:x_plus"), /too soon/);
         await new Promise(r => setTimeout(r, 1050));
         assert.equal(await press("move:x_plus"), null);
+        g.myRoles = ["1"];
+        assert.match(await press("move:x_plus"), /does not have the "Stream Controller" role/);
+        assert.equal(await press("robot:abort"), null, "Abort always works");
+        assert.deepEqual(clicks.splice(1), ["Abort"]);
+        g.myRoles = ["1", "70"];
+        g.store.controllerRole = "Other";
+        assert.match(await press("move:x_plus"), /could not be checked/);
+        g.store.controllerRole = "Stream Controller";
         assert.match(await press("delete:everything"), /not a robot/);
         assert.deepEqual(clicks.splice(0), ["X+"]);
     });
@@ -157,6 +176,67 @@ test("plugin behaviour", async t => {
         visible = false;
         assert.equal(await press("robot:abort"), null);
         assert.deepEqual(clicks.splice(0), ["Abort"]);
+    });
+    await t.test("opens the channel for other buttons only if allowed, and not after an Abort", async () => {
+        const open = g.openChannel;
+        await new Promise(r => setTimeout(r, 1050));
+        visible = false;
+        assert.match(await press("move:x_plus"), /not on screen/);
+        g.store.openChannel = true;
+        assert.equal(await press("move:x_plus"), null);
+        assert.deepEqual(clicks.splice(0), ["X+"]);
+        await new Promise(r => setTimeout(r, 1050));
+        visible = false;
+        g.openChannel = () => { }; // slow to load
+        sent.length = 0;
+        deliver([JSON.stringify({ type: "press", id: 7, custom_id: "move:x_plus" })]);
+        await new Promise(r => setTimeout(r, 150));
+        g.openChannel = open;
+        deliver([JSON.stringify({ type: "press", id: 8, custom_id: "robot:abort" })]);
+        await new Promise(r => setTimeout(r, 400));
+        assert.deepEqual(clicks.splice(0), ["Abort"]);
+        assert.match(sent.find(m => m.id === 7).error, /stopped/);
+        g.store.openChannel = false;
+    });
+    await t.test("opens the controls in the sidebar if there is one", async () => {
+        const open = g.openChannel;
+        const opened: string[] = [];
+        g.sidebar = true;
+        g.store.openChannel = true;
+        g.openChannel = (id: string) => { opened.push("main " + id); visible = true; };
+        g.openSidebar = (e: any) => { opened.push(`${e.type} ${e.guildId} ${e.id}`); visible = true; };
+        await new Promise(r => setTimeout(r, 1050));
+        visible = false;
+        assert.equal(await press("move:x_plus"), null);
+        assert.deepEqual(opened.splice(0), [`VC_SIDEBAR_CHAT_NEW ${GUILD} 5`]);
+        // Hidden or broken: only Abort takes over the main chat.
+        g.openSidebar = () => { throw new Error("broken"); };
+        visible = false;
+        assert.equal(await press("robot:abort"), null);
+        assert.deepEqual(opened.splice(0), ["main 5"]);
+        await new Promise(r => setTimeout(r, 1050));
+        visible = false;
+        assert.match(await press("move:x_plus"), /not on screen/);
+        assert.deepEqual(opened, []);
+        assert.deepEqual(clicks.splice(0), ["X+", "Abort"]);
+        Object.assign(g, { sidebar: false, openChannel: open });
+        g.store.openChannel = false;
+        visible = true;
+    });
+    await t.test("uses a popped out chat", async () => {
+        let popoutClick: any;
+        const inPopout = { ...g.document, addEventListener: (_: string, f: any) => (popoutClick = f),
+            getElementById: (id: string) => (id === box.id ? box : null) };
+        g.popouts = { a: { document: inPopout } };
+        visible = false; // in the main window
+        await new Promise(r => setTimeout(r, 1050));
+        assert.equal(await press("move:x_plus"), null);
+        assert.deepEqual(clicks.splice(0), ["X+"]);
+        sent.length = 0;
+        popoutClick({ isTrusted: true, target: buttons[0] });
+        assert.deepEqual(sent, [{ type: "clicked", custom_id: "move:x_plus" }]);
+        g.popouts = {};
+        visible = true;
     });
     await t.test("highlights one button", async () => {
         await ask({ type: "highlight", custom_id: "move:x_plus" });
@@ -187,6 +267,19 @@ test("plugin behaviour", async t => {
         assert.deepEqual(await look("5", "10"), ["6", "20"], "the panel left behind in the old channel");
         g.messages[6] = [{ id: "21", author: { id: "3" }, content: "moved back" }];
         assert.deepEqual(await look("5", "10"), ["5", "10"], "the newer panel is gone");
+        // Posted or updated in a channel that is not open.
+        const raw = (id: string, channel_id: string) => ({ message: {
+            id, channel_id, author: { id: "9", bot: true }, components: [{ type: 2, style: 1, custom_id: "move:x_plus", label: "X+" }],
+        } });
+        g.openId = "2";
+        plugin.flux.MESSAGE_CREATE(raw("40", "99"));
+        assert.equal(g.store.channelId, "5", "another server");
+        plugin.flux.MESSAGE_CREATE(raw("40", "6"));
+        assert.deepEqual([g.store.channelId, g.store.panelId], ["6", "40"]);
+        plugin.flux.MESSAGE_UPDATE(raw("41", "2"));
+        assert.deepEqual([g.store.channelId, g.store.panelId], ["2", "41"]);
+        plugin.flux.MESSAGE_UPDATE({ message: { id: "42", channel_id: "6" } });
+        assert.equal(g.store.channelId, "2");
     });
     await t.test("passes on chat from the robot's channels only, if allowed", () => {
         const create = (id: string, channel_id: string) => {

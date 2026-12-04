@@ -21,6 +21,16 @@ export const ABORT_IDS: ReadonlySet<string> = new Set(["robot:abort", "robot_pan
 /** The robot's Discord server. Panels anywhere else are ignored. */
 export const ROBOT_GUILD = "990738288765698169";
 
+export type RoleCheck = "yes" | "no" | "unknown";
+
+/** Does the member have the role with this name? Capitals, spaces and symbols in names do not matter. */
+export function hasRole(wanted: string, roles: { id: string; name: string; }[], mine: string[] | undefined): RoleCheck {
+    const plain = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    const ids = roles.filter(r => plain(wanted) && plain(r.name) === plain(wanted)).map(r => r.id);
+    if (!ids.length || !mine) return "unknown";
+    return ids.some(id => mine.includes(id)) ? "yes" : "no";
+}
+
 /** One button that tells each panel apart. */
 export const PANEL_PROBES = { main: "move:x_plus", safe: "robot_panel:go_to_safe_j23" } as const;
 
@@ -107,19 +117,32 @@ export function findElement(page: Page, message: any, customId: string): HTMLBut
     return elements[fits[0] + index];
 }
 
+/** Channels whose messages are on a page: the main chat, a sidebar, a popped out chat. */
+export function shownChannels(page: Pick<Document, "querySelectorAll">): Set<string> {
+    const ids = Array.from(page.querySelectorAll("[id^=chat-messages-]"), e => /^chat-messages-(\d+)-\d+$/.exec(e.id)?.[1]);
+    return new Set(ids.filter(id => id !== undefined));
+}
+
 /** Does the button show its label? If not, it is still waiting for the bot. */
 export function showsLabel(message: any, customId: string, element: HTMLButtonElement): boolean {
     const label = listButtons(message.components).find(b => b.customId === customId)?.label;
     return squash(element.textContent).includes(squash(label));
 }
 
-/** Which panel button was clicked, if any. */
-export function identify(page: Page, messages: any[], target: Element): string | undefined {
+/** The button in the first of several windows that shows it, or the reason there is none. */
+export function findInPages(pages: Page[], message: any, customId: string): HTMLButtonElement | string {
+    const found = pages.map(p => findElement(p, message, customId));
+    return found.find(f => typeof f !== "string") ?? found.find(f => !String(f).includes("not on screen")) ?? found[0];
+}
+
+/** Which panel button was clicked, if any. The same message may be shown more than once, so look only around the click. */
+export function identify(messages: any[], target: Element): string | undefined {
     const button = target.closest("button");
-    const id = button?.closest("[id^=message-accessories-]")?.id.slice("message-accessories-".length);
+    const box = button?.closest<HTMLElement>("[id^=message-accessories-]");
+    const id = box?.id.slice("message-accessories-".length);
     const message = id && messages.find(m => m.id === id && m.author?.bot);
     if (!message) return;
     return listButtons(message.components)
         .map(b => b.customId)
-        .find(c => BUTTON_IDS.has(c) && findElement(page, message, c) === button);
+        .find(c => BUTTON_IDS.has(c) && findElement({ getElementById: () => box! }, message, c) === button);
 }

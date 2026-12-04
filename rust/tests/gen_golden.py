@@ -13,6 +13,9 @@ OUT = os.path.join(ROOT, "rust", "tests", "fixtures")
 rng = np.random.default_rng(8)
 lim = K.JOINT_LIMITS_RAD
 
+# The original has the row of spikes along flange X.  Photos of the robot show it along Y, as SPIKES_IN in kinematics.rs.
+K.tool_local_tip = lambda: np.array([0.0, -1.5, 14.4]) * K.IN
+
 fk, ik = [], []
 for _ in range(60):
     q = rng.uniform(lim[:, 0], lim[:, 1])

@@ -85,6 +85,7 @@ impl Config {
             Ok(b) => {
                 let mut c: Self =
                     serde_json::from_slice(&b).with_context(|| format!("{} is damaged", path.display()))?;
+                c.pad.upgrade();
                 c.level = c.level.min(crate::common::STEP_LEVELS.len() - 1);
                 Ok(Some(c))
             }
