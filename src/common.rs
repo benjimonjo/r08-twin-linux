@@ -75,6 +75,10 @@ pub struct Settings {
     pub ai_url: String,
     /// Port of the local socket the Equicord plugin connects to.
     pub bridge_port: u16,
+    /// Look for a new release at start and every few hours.
+    pub check_updates: bool,
+    /// Download and install new releases without asking. A package still waits for the password.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -102,6 +106,8 @@ impl Default for Settings {
             ai_model: "qwen2.5:7b-instruct".into(),
             ai_url: "http://127.0.0.1:11434/api/chat".into(),
             bridge_port: 42808,
+            check_updates: true,
+            auto_update: false,
         }
     }
 }

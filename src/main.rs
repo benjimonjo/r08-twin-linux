@@ -1,4 +1,4 @@
-use r08_twin::{app, desktop};
+use r08_twin::{app, desktop, update};
 use std::path::PathBuf;
 
 const HELP: &str = "R08 Twin: live 3D twin and jog-panel guide for the R08 robot stream
@@ -34,5 +34,7 @@ fn main() -> anyhow::Result<()> {
             _ => anyhow::bail!("unknown option {a}\n\n{HELP}"),
         }
     }
-    app::run(opts)
+    app::run(opts)?;
+    // After an update, when the user asked for the new version now.
+    update::restart_if_asked()
 }

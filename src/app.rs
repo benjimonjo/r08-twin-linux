@@ -19,7 +19,8 @@ use crate::planner::{describe_plan, fmt_step, plan_presses};
 use crate::reader::{Frame, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
 use crate::routes::{self, Leg, Route, Setup};
-use crate::{ai, desktop, sim::Sim, x11};
+use crate::update::{self, Install, Stage, Updater};
+use crate::{ai, desktop, diagnostics, sim::Sim, x11};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
 use eframe::egui_glow;
 use std::path::PathBuf;
@@ -172,6 +173,10 @@ pub struct App {
     /// Bindings and saved sets before and after the last change made as a whole.
     pad_undo: Option<[PadSets; 2]>,
     pad_file: Option<Receiver<anyhow::Result<bindings::Done>>>,
+
+    updater: Updater,
+    /// When the diagnostics were last copied, to say so for a moment.
+    copied_at: f64,
 }
 
 impl App {
@@ -312,6 +317,8 @@ impl App {
             pad_note: Default::default(),
             pad_undo: None,
             pad_file: None,
+            updater: Updater::new(Install::detect()),
+            copied_at: f64::NEG_INFINITY,
         })
     }
 
@@ -1641,11 +1648,163 @@ impl App {
                     if ui.add(abort).on_hover_text("Stops the job and presses Abort on the panel").clicked() {
                         core.abort();
                     }
+                    self.update_notice(ui, core);
                     ui.min_rect()
                 })
                 .inner
             });
             chrome::drag_area(ui, bar, buttons.inner);
+        });
+    }
+
+    /// A word in the window bar when a new version is there, or has been installed.
+    fn update_notice(&mut self, ui: &mut Ui, core: &Core) {
+        let button = |text: String| egui::Button::new(RichText::new(text).color(YELLOW)).frame(false);
+        match &self.updater.stage {
+            Stage::Available(r) | Stage::Ready(r, _) => {
+                let tip = "A new version is out. Open the settings to update";
+                if ui.add(button(format!("Version {} is out", r.label()))).on_hover_text(tip).clicked() {
+                    self.settings_open = true;
+                }
+            }
+            Stage::Downloading(r, _) | Stage::Installing(r) => {
+                ui.label(RichText::new(format!("Updating to {}…", r.label())).color(MUTED));
+            }
+            Stage::Installed(r) => {
+                let idle = !core.guide.active();
+                let restart = ui.add_enabled(idle, button(format!("Restart for {}", r.label())));
+                if restart.on_hover_text("Closes the app and opens the new version").clicked() {
+                    self.restart(ui.ctx());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn restart(&mut self, ctx: &egui::Context) {
+        update::restart_after_exit(self.updater.install.program());
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+    }
+
+    /// Copy what helps to find a problem, and say so.
+    fn copy_diagnostics(&mut self, ui: &mut Ui, core: &Core) -> egui::Response {
+        let copied = clock() - self.copied_at < 3.0;
+        let b = ui.button(if copied { "Copied" } else { "Copy diagnostics" }).on_hover_text(
+            "Copies the version, system, plugin, vote and reading state and the latest log lines, to paste into a \
+             message when something does not work. It includes your Discord user name.",
+        );
+        if b.clicked() {
+            ui.ctx().copy_text(diagnostics::report(core, &self.updater.install.describe()));
+            self.copied_at = clock();
+        }
+        b
+    }
+
+    /// Version, updates and diagnostics, in the settings.
+    fn updates_card(&mut self, ui: &mut Ui, core: &Core) {
+        card(ui, "Updates", |ui| {
+            let install = &self.updater.install;
+            ui.label(format!("R08 Twin {}", update::VERSION));
+            ui.label(RichText::new(install.describe()).color(MUTED).size(12.0));
+            let cannot = install.cannot();
+            let quiet = install.quiet();
+            let (repaint, busy) = (
+                {
+                    let ctx = ui.ctx().clone();
+                    move || ctx.request_repaint()
+                },
+                self.updater.busy(),
+            );
+            let mut restart = false;
+            match self.updater.stage.clone() {
+                Stage::Idle => {
+                    ui.colored_label(MUTED, "Not checked yet.");
+                }
+                Stage::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking for a new version…");
+                    });
+                }
+                Stage::UpToDate => {
+                    ui.colored_label(GREEN, "This is the latest version.");
+                }
+                Stage::Available(r) => {
+                    ui.colored_label(YELLOW, format!("Version {} is out.", r.label()));
+                    match &cannot {
+                        Some(why) => {
+                            ui.label(RichText::new(why).color(MUTED).size(12.0));
+                        }
+                        None => {
+                            let label = if quiet { "Update" } else { "Update (asks for your password)" };
+                            if ui.add_enabled(!busy, primary(label)).clicked() {
+                                self.updater.update_now(repaint.clone());
+                            }
+                        }
+                    }
+                    ui.hyperlink_to("What is new", &r.page);
+                }
+                Stage::Downloading(r, done) => {
+                    let total = r.file_for(install).map_or(0, |a| a.size).max(1);
+                    let got = done.load(std::sync::atomic::Ordering::Relaxed);
+                    ui.label(format!("Downloading {}…", r.label()));
+                    ui.add(egui::ProgressBar::new(got as f32 / total as f32).desired_height(6.0).fill(YELLOW));
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                }
+                Stage::Ready(r, _) => {
+                    ui.colored_label(YELLOW, format!("Version {} is downloaded.", r.label()));
+                    if ui.add_enabled(!busy, primary("Install (asks for your password)")).clicked() {
+                        self.updater.update_now(repaint.clone());
+                    }
+                }
+                Stage::Installing(r) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Installing {}…", r.label()));
+                    });
+                }
+                Stage::Installed(r) => {
+                    ui.colored_label(
+                        GREEN,
+                        format!("Version {} is installed. It runs from the next start.", r.label()),
+                    );
+                    let idle = !core.guide.active();
+                    restart = ui
+                        .add_enabled(idle, primary("Restart now"))
+                        .on_disabled_hover_text("Finish or cancel the move first")
+                        .clicked();
+                }
+                Stage::Failed(e) => {
+                    ui.colored_label(AMBER, format!("The update did not work: {e}"));
+                }
+            }
+            ui.horizontal(|ui| {
+                let waiting = matches!(self.updater.stage, Stage::Installed(_) | Stage::Ready(..));
+                if ui.add_enabled(!busy && !waiting, egui::Button::new("Check now")).clicked() {
+                    self.updater.check(repaint.clone());
+                }
+                ui.hyperlink_to("All releases", update::RELEASES);
+            });
+            let s = &mut self.cfg.settings;
+            ui.checkbox(&mut s.check_updates, "Look for new versions")
+                .on_hover_text("Asks GitHub for the latest release at start and every 6 hours");
+            ui.add_enabled_ui(s.check_updates && cannot.is_none(), |ui| {
+                let tip = if quiet {
+                    "Downloads and installs a new version by itself. It runs from the next start; nothing restarts \
+                     while you work."
+                } else {
+                    "Downloads a new version by itself. Installing a package needs your password, so that waits for you."
+                };
+                ui.checkbox(&mut s.auto_update, "Update automatically").on_hover_text(tip);
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                self.copy_diagnostics(ui, core);
+                ui.label(RichText::new("for a message about a problem").color(MUTED).size(12.0));
+            });
+            if restart {
+                self.restart(ui.ctx());
+            }
         });
     }
 
@@ -1820,6 +1979,8 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut s.ai_url).desired_width(240.0));
             });
         });
+
+        self.updates_card(ui, core);
     }
 
     fn share(&mut self, core: &mut Core, source: Option<Source>) {
@@ -2000,6 +2161,8 @@ impl App {
     }
 
     fn log_tab(&mut self, ui: &mut Ui, core: &Core) {
+        self.copy_diagnostics(ui, core);
+        ui.separator();
         for l in core.log.iter().rev() {
             let color = match l.level {
                 Level::Info => TEXT,
@@ -2214,6 +2377,8 @@ impl eframe::App for App {
         self.cfg.level = core.guide.panel.level;
         drop(core);
         self.save_if_changed(now);
+        let (s, ctx) = (&self.cfg.settings, ui.ctx().clone());
+        self.updater.tick(now, s.check_updates, s.auto_update, move || ctx.request_repaint());
         // Full speed while something moves on screen, otherwise a few times a second for the status texts.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if moving { 0 } else { 150 }));
     }

@@ -264,6 +264,21 @@ impl Core {
         p.streams.iter().find(|i| i.key == s.key).map(|i| i.controllers.clone()).unwrap_or_default()
     }
 
+    /// Where a vote that Go started has got to, for the diagnostics.
+    pub fn vote_state(&self, now: f64) -> &'static str {
+        if self.role_wait.is_some() {
+            "voted; waiting for the Stream Controller role"
+        } else if self.vote_start.is_some() {
+            "the vote went through; the move starts shortly"
+        } else if self.vote_pending.is_some() {
+            "sent /vote; waiting for the answer"
+        } else if self.vote_asked(now) {
+            "asked for a second Go to vote"
+        } else {
+            "none"
+        }
+    }
+
     /// Waiting for the second Go that confirms a vote.
     pub fn vote_asked(&self, now: f64) -> bool {
         self.vote_ask.is_some_and(|t| now - t <= VOTE_CONFIRM)
