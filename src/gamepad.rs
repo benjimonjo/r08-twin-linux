@@ -556,6 +556,16 @@ fn run(core: &SharedCore, repaint: impl Fn()) -> Result<(), sdl3::Error> {
 mod tests {
     use super::*;
 
+    /// SDL, also when it is built into the program, can look for controllers, with none attached.
+    #[test]
+    fn sdl_looks_for_controllers() {
+        sdl3::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
+        let sdl = sdl3::init().unwrap();
+        let pads = sdl.gamepad().unwrap();
+        pads.update();
+        pads.gamepads().unwrap();
+    }
+
     fn cfg() -> PadConfig {
         PadConfig { enabled: true, mode: PadMode::Press, ..Default::default() }
     }

@@ -2344,6 +2344,7 @@ dependencies = [
  "pipewire",
  "pollster",
  "sdl3",
+ "sdl3-sys",
  "serde",
  "serde_json",
  "tungstenite",
