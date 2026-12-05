@@ -173,8 +173,8 @@ mod tests {
                 time: Some(n as f64 * 0.016),
                 ..Default::default()
             };
-            let output = ctx.run_ui(input, |ui| {
-                egui::Panel::top("bar").show_inside(ui, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::top("bar").show(ui, |ui| {
                     let bar = ui.max_rect().expand(3.0);
                     let buttons = ui.horizontal(|ui| {
                         ui.add(egui::Label::new("R08 Twin").selectable(false));
@@ -188,6 +188,7 @@ mod tests {
                     drag_area(ui, bar, buttons.inner);
                 });
             });
+            output.textures_delta.clear();
             let cmds = output.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
             out.push(cmds);
         }
@@ -224,4 +225,3 @@ mod tests {
         assert!(!drags(600.0, 2.0), "the top edge resizes");
     }
 }
-
