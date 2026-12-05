@@ -9,9 +9,9 @@ pkgdesc="Live 3D twin and jog-panel guide for the R08 robot stream"
 arch=('x86_64')
 url="https://github.com/benjimonjo/r08-twin-linux"
 license=('LicenseRef-Unspecified')
-depends=('glibc' 'gcc-libs' 'libpipewire' 'ttf-font')
-optdepends=('ttf-dejavu: the digit reader starts from DejaVu Sans or Liberation Sans'
-            'xdg-desktop-portal: sharing a window on Wayland')
+depends=('glibc' 'gcc-libs' 'libpipewire' 'ttf-dejavu')
+# The digit reader starts from DejaVu Sans (or Liberation Sans); any other font would not do.
+optdepends=('xdg-desktop-portal: sharing a window on Wayland')
 options=('!strip' '!debug')
 source=("r08-twin-$_label-x86_64.tar.gz")
 sha256sums=('SKIP')
