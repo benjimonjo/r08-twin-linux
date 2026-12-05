@@ -285,3 +285,20 @@ If the spikes look rotated/mirrored compared with the photos, use **Flip long-sp
 Robot dimensions / tool lengths live at the top of `r08/kinematics.py`.
 
 See `ARCHITECTURE.md` for how the code is organised (written for people and other AIs extending it).
+
+### Optional local AI pose suggestions
+
+The recommended model is **Qwen2.5 7B Instruct** served locally by
+[Ollama](https://ollama.com/). It is used only as a high-level pose suggester:
+the model fills FANUC WORLD pose fields, while R08's existing planner,
+verification, and user-confirmed **Go** action remain responsible for movement.
+
+```bash
+ollama pull qwen2.5:7b-instruct
+ollama serve
+```
+
+Click **AI pose…** in the Go-to-pose card. The endpoint and model can be
+overridden with `R08_AI_URL` and `R08_AI_MODEL`, or with the `ai_url` and
+`ai_model` settings in `r08_config.json`. The integration accepts only numeric
+pose axes and never accepts raw panel buttons or joint commands.

@@ -80,6 +80,8 @@ DEFAULT_SETTINGS = {
     "controller_enabled": False,
     "controller_input_mode": "plan",
     "direct_panel_transport": "browser",
+    "ai_model": "qwen2.5:7b-instruct",
+    "ai_url": "http://127.0.0.1:11434/api/chat",
     "browser_debug_visible": False,
     "controller_axis_invert": {},
     "controller_repeat_delay": 0.12,  # seconds between held-button/D-pad repeats

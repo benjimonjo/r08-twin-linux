@@ -12,7 +12,7 @@ Where things are:
     teach_digits / save_ocr_debug   digit-reader calibration and diagnosis
     _render             builds the Frame for render.py
 """
-import os, math, time, traceback
+import os, math, time, traceback, threading
 import numpy as np
 import cv2
 import tkinter as tk
@@ -29,6 +29,7 @@ from .gpu_usage import GpuUsageMonitor
 from .object_points import parse_xyz_points
 from .screen_reader import Shared, OcrWorker, StepReader, IKWorker, split_cells, grab_gray
 from .planner import Press, step_presses, jog_press, plan_presses, step_value, fmt_step, N_LEVELS
+from .ai_control import AIControlError, suggest_pose
 from .guide import Guide
 from .inputs import HAVE_PYNPUT, WAYLAND_SESSION, LINUX_NO_PYNPUT, Cursor, Clicks, Hotkeys, Beacon, dark_titlebar
 from .picker import Picker, ALL_KEYS, BUTTON_KEYS
@@ -421,6 +422,7 @@ class App:
         row.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         mk_button(row, "Fill with current", self.fill_current, padx=10).pack(side="left")
         mk_button(row, "Clear", self.clear_fields, padx=10).pack(side="left", padx=6)
+        mk_button(row, "AI pose…", self.ai_pose_dialog, padx=10).pack(side="left")
         self.btn_go = mk_button(row, "Go", self.go_pose, bg=C.yellow, hover="#ffd75a", fg="#15130a", padx=26)
         self.btn_go.pack(side="right")
         tk.Label(body, text="Saved poses", bg=C.card, fg=C.muted, font=FONT_SM).grid(row=4, column=0, columnspan=3, sticky="w", pady=(14, 2))
@@ -433,6 +435,70 @@ class App:
         mk_button(row, "Delete", self.delete_waypoint, padx=10).pack(side="left", padx=6)
         mk_button(row, "Go to it", self.go_waypoint, padx=10).pack(side="right")
         self._fill_waypoints()
+
+    def ai_pose_dialog(self):
+        """Ask the optional local model to fill target pose fields for review."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("AI pose suggestion")
+        dialog.transient(self.root)
+        dialog.geometry("560x260")
+        tk.Label(dialog, text="Describe a target in FANUC WORLD coordinates. The result only fills the fields; press Go yourself.",
+                 bg=C.card, fg=C.text, wraplength=520, justify="left").pack(fill="x", padx=12, pady=(12, 6))
+        prompt = tk.Text(dialog, height=5, wrap="word", bg=C.bg, fg=C.text, insertbackground=C.text,
+                         relief="flat", highlightthickness=1, highlightbackground=C.line)
+        prompt.pack(fill="both", expand=True, padx=12, pady=6)
+        status = tk.Label(dialog, text=f"Model: {self.settings.get('ai_model', 'qwen2.5:7b-instruct')}",
+                          bg=C.card, fg=C.muted, anchor="w")
+        status.pack(fill="x", padx=12)
+        actions = tk.Frame(dialog, bg=C.card)
+        actions.pack(fill="x", padx=12, pady=10)
+        result = {"running": False}
+
+        def ask():
+            if result["running"]:
+                return
+            text = prompt.get("1.0", "end-1c").strip()
+            if not text:
+                status.config(text="Describe the target first.", fg=C.amber)
+                return
+            snap = self.shared.snapshot()
+            current = dict(zip(AXES, snap.pose)) if snap.pose is not None else None
+            result["running"] = True
+            ask_btn.config(state="disabled")
+            status.config(text="Asking local model…", fg=C.yellow)
+
+            def worker():
+                try:
+                    values = suggest_pose(
+                        text, current, url=self.settings.get("ai_url"),
+                        model=self.settings.get("ai_model"))
+                    self.root.after(0, lambda: apply_result(values))
+                except AIControlError as exc:
+                    self.root.after(0, lambda: failed(str(exc)))
+                except (TypeError, ValueError, KeyError) as exc:
+                    self.root.after(0, lambda: failed(f"Invalid AI integration data: {exc}"))
+
+            threading.Thread(target=worker, name="ai-pose", daemon=True).start()
+
+        def apply_result(values):
+            result["running"] = False
+            ask_btn.config(state="normal")
+            for axis, value in values.items():
+                self.fields[AXES.index(axis)].set(_fmtv(value) if AXES.index(axis) < 3 else fmt_ang(value))
+            self.relative.set(False)
+            self._preview()
+            status.config(text="Pose filled for review. Press Go to execute it.", fg=C.green)
+
+        def failed(message):
+            result["running"] = False
+            ask_btn.config(state="normal")
+            status.config(text=message, fg=C.red)
+            self.log(f"AI pose suggestion failed: {message}", "err")
+
+        ask_btn = mk_button(actions, "Suggest", ask, bg=C.yellow, hover="#ffd75a", fg="#15130a", padx=18)
+        ask_btn.pack(side="right")
+        mk_button(actions, "Cancel", dialog.destroy, padx=12).pack(side="right", padx=6)
+        prompt.focus_set()
 
     def _build_objects_card(self, parent):
         body, head = self._card(parent, "Map objects")
