@@ -73,11 +73,6 @@ packages of every push are on the run's page under **Actions**; `sh install.sh -
 To publish a release, set the version in `Cargo.toml`, build once so that `Cargo.lock` follows, commit, and push a tag with the
 same version, such as `v0.1.0`.
 
-The same run builds the AUR package `r08-twin-bin` from `packaging/aur/PKGBUILD` and checks it with `makepkg`. A release
-also publishes it to the AUR once the repository has an `AUR_SSH_KEY` secret: the private SSH key of an AUR account (add
-its public key to the account at aur.archlinux.org). Without the secret, nothing goes to the AUR. Then Arch users can
-install it with `paru -S r08-twin-bin` or `yay -S r08-twin-bin`, and update it with the rest of the system.
-
 The picture comes from one of these:
 
 - **Discord**, through the plugin: no screen sharing, and the stream may be covered by other windows.
@@ -206,8 +201,7 @@ updates the way it was installed:
 |---|---|
 | AppImage | the new AppImage replaces the file |
 | `install.sh`, for one user | the new version replaces `~/.local/share/r08-twin-rust` |
-| `.deb`, `.rpm` or the release's Arch package | the new package is installed with apt, dnf, zypper or pacman, which asks for your password |
-| `r08-twin-bin` from the AUR | update it with your AUR helper, e.g. `paru -Syu` |
+| `.deb`, `.rpm` or the Arch package | the new package is installed with apt, dnf, zypper or pacman, which asks for your password |
 | built from source | pull and build again |
 
 Every download is checked against the release's `SHA256SUMS` first; a damaged one changes nothing. The new version runs from

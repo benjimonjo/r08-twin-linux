@@ -3,7 +3,7 @@
 //! * An AppImage is replaced by the new one, next to it.
 //! * A per-user install from `install.sh` gets the new tarball unpacked in its place.
 //! * A distribution package is installed with the distribution's own tool, through `pkexec`, which asks for the
-//!   password. One from the AUR is left to the AUR helper.
+//!   password. A package of the same name from anywhere else is left alone.
 //! * A program built from source is only told about.
 //!
 //! Every download is checked against the release's `SHA256SUMS` before it is used. Nothing restarts by itself: the new
@@ -116,9 +116,10 @@ impl Install {
     /// Why the app cannot update itself, if it cannot.
     pub fn cannot(&self) -> Option<String> {
         match self {
-            Install::Package(Manager::Pacman, name) if name != "r08-twin" => {
-                Some(format!("This is the AUR package {name}: update it with your AUR helper, e.g. paru -Syu."))
-            }
+            Install::Package(_, name) if name != "r08-twin" => Some(format!(
+                "The program comes from the package {name}, which is not from R08 Twin's releases. Update it the way \
+                 you installed it."
+            )),
             Install::Package(..) if which("pkexec").is_none() => Some(
                 "Installing a package needs pkexec, which is missing. Download the package from the releases page \
                  and install it with your package manager."
@@ -589,14 +590,14 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("r08-appimage-{}", std::process::id()));
         std::fs::write(&tmp, b"x").unwrap();
         let none = |_: &Path| None;
-        let pacman = |_: &Path| Some((Manager::Pacman, "r08-twin-bin".to_owned()));
+        let pacman = |_: &Path| Some((Manager::Pacman, "someone-elses-r08".to_owned()));
         let exe = Path::new("/home/me/.local/share/r08-twin-rust/r08-twin");
         assert_eq!(Install::detect_from(Some(tmp.clone()), exe, data, none), Install::AppImage(tmp.clone()));
         assert_eq!(Install::detect_from(None, exe, data, none), Install::User(data.join("r08-twin-rust")));
         let system = Path::new(SYSTEM_PROGRAM);
-        let aur = Install::detect_from(None, system, data, pacman);
-        assert_eq!(aur, Install::Package(Manager::Pacman, "r08-twin-bin".into()));
-        assert!(aur.cannot().unwrap().contains("AUR"));
+        let other = Install::detect_from(None, system, data, pacman);
+        assert_eq!(other, Install::Package(Manager::Pacman, "someone-elses-r08".into()));
+        assert!(other.cannot().unwrap().contains("not from R08 Twin's releases"));
         assert_eq!(Install::detect_from(None, system, data, none), Install::Other(system.into()));
         let built = Path::new("/src/target/release/r08-twin");
         assert!(Install::detect_from(None, built, data, none).cannot().is_some());
