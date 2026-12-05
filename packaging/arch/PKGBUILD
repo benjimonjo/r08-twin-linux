@@ -2,7 +2,7 @@
 #   R08_LABEL=v0.1.4 makepkg
 # It can also go to the AUR as r08-twin-bin, with the tarball's release address as its source.
 pkgname=r08-twin
-_label=${R08_LABEL:-v0.1.4}
+_label=${R08_LABEL:-v0.1.5}
 pkgver=${R08_PKGVER:-${_label#v}}
 pkgrel=1
 pkgdesc="Live 3D twin and jog-panel guide for the R08 robot stream"

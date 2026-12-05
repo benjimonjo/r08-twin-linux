@@ -18,7 +18,7 @@ pub fn icon() -> std::sync::Arc<eframe::egui::IconData> {
     ICON.clone()
 }
 
-fn data_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share");
     std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(home)
 }

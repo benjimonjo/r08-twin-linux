@@ -18,8 +18,9 @@ It runs on x86-64 Linux from Debian 13 and Ubuntu 24.04 on, and on Fedora, openS
 | Arch, CachyOS, Manjaro | `r08-twin-VERSION-x86_64.pkg.tar.zst` | `sudo pacman -U ./r08-twin-*.pkg.tar.zst` |
 | Anything else | `R08_Twin-VERSION-x86_64.AppImage` | `chmod +x R08_Twin-*.AppImage`, then start it |
 
-A package installs `r08-twin` for everybody, with its menu entry, and brings PipeWire and a font with it. To update, install
-the next release's package the same way. The packages are not signed and come from no distribution's repository.
+A package installs `r08-twin` for everybody, with its menu entry, and brings PipeWire and a font with it. From version 0.1.5
+on, the app tells you when a new release is out and can install it itself (see [Updates](#updates)); you can also install the
+next release's package the same way. The packages are not signed and come from no distribution's repository.
 
 The AppImage needs PipeWire, which every current desktop has, and FUSE to start by double-click; without FUSE, start it with
 `--appimage-extract-and-run`. `./R08_Twin-*.AppImage --install` adds it to the menu; do that again after moving the file.
@@ -30,7 +31,8 @@ Or install it for yourself only, without root, into `~/.local/share/r08-twin-rus
 curl -fsSL https://github.com/benjimonjo/r08-twin-linux/releases/latest/download/install.sh | sh
 ```
 
-If PipeWire or the font is missing, it installs them, which asks for your password. Run it again to update. To remove it but
+If PipeWire or the font is missing, it installs them, which asks for your password. The app updates itself, or run the command
+again to update. To remove it but
 keep the settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.1` installs that version.
 
 The Discord plugin is built separately, see `equicord-plugin/README.md`. The packages put a copy of it into
@@ -166,6 +168,24 @@ through Discord, so do not treat it as a safety device.
 
 Without the plugin, "Guide me" still works: confirm each press with **I pressed it** and set the panel step size by hand.
 
+## Updates
+
+The app asks GitHub for the latest release when it starts and every 6 hours. When there is a newer one, the window bar says
+so; the **Updates** card at the bottom of the settings has the **Update** button, a link to what is new, and **Check now**. It
+updates the way it was installed:
+
+| Installed as | Update |
+|---|---|
+| AppImage | the new AppImage replaces the file |
+| `install.sh`, for one user | the new version replaces `~/.local/share/r08-twin-rust` |
+| `.deb`, `.rpm` or the Arch package | the new package is installed with apt, dnf, zypper or pacman, which asks for your password |
+| built from source | pull and build again |
+
+Every download is checked against the release's `SHA256SUMS` first; a damaged one changes nothing. The new version runs from
+the next start, or press **Restart now** (not while a move runs). **Update automatically** downloads and installs new
+releases without asking, but never restarts the app; a package still waits for your password. It is off until you turn it
+on. Untick **Look for new versions** to keep the app from contacting GitHub at all.
+
 ## Stream tab
 
 Shows what the plugin knows about the streams on the robot's server (who, where, channel status, viewers, picture size), the
@@ -247,6 +267,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `bindings.rs` | Saved sets of controller bindings, and their files |
 | `gamepad.rs`, `pad_view.rs` | Game controller, and the page with its picture |
 | `desktop.rs` | The app's icon and menu entry |
+| `update.rs` | Finds, downloads, checks and installs new releases |
 | `sim.rs` | Pretend robot for `--sim` and tests |
 
 ```bash

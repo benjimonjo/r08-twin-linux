@@ -25,5 +25,6 @@ pub mod planner;
 pub mod reader;
 pub mod render;
 pub mod sim;
+pub mod update;
 pub mod votes;
 pub mod x11;
