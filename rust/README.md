@@ -81,6 +81,17 @@ writes; delete those to undo it.
    - **Press for me**: the app presses the buttons. It stops if a press has no effect, a move goes the wrong way, the
      numbers become unreadable, Discord disconnects, or you press a jog button yourself.
 
+While a job runs, **Pause** (Space) presses nothing more until **Resume**; a move that was already sent still finishes. Resume
+plans again from where the robot is, so you may jog it by hand while paused. **Cancel** ends the job. A controller button can be
+bound to "Pause / resume". When something goes wrong the job does not end but pauses with the reason in red, so that you can
+check the robot and then Resume, Cancel or ABORT.
+
+The step size is read from the panel's text before every press, so a change made by somebody else is followed. A step press
+counts once the text shows it. If the panel is slow and that takes more than 3.5 s, the job stops with an error, unless
+**Ignore step size errors** is ticked on the Move tab: then it goes on as if the press worked, and if it did not, the next move
+has the wrong size and the job plans again from it. That move may be bigger than planned, so only tick it while the panel is
+slow.
+
 The app measures how late the stream is: the time from a press to the first sign of movement, for every press on a robot at
 rest. From the slowest of the last six it works out how long to wait before it decides that a press had no effect. Until the first
 measurement it waits 10 s. **Error timeout** on the Move tab shows both; choose **Manual** there to set the time yourself, from 1 to
@@ -102,7 +113,7 @@ the app cannot check, and cannot press anything either.
 If the numbers cannot be read for a moment, the job pauses without pressing anything and goes on when they are back. **Press for
 me** gives up after 30 s. Turns use no steps below 2° (0.5° if the angle tolerance is under 1°), as the stream shows whole degrees.
 
-**ABORT** stops the job and presses Abort on the panel. If that could not be sent, the Log tab says so in red. It goes
+**ABORT** (Esc while a job runs) stops the job and presses Abort on the panel. If that could not be sent, the Log tab says so in red. It goes
 through Discord, so do not treat it as a safety device.
 
 Without the plugin, "Guide me" still works: confirm each press with **I pressed it** and set the panel step size by hand.

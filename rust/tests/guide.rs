@@ -23,6 +23,11 @@ struct Rig {
     live: Observation,
     stream: VecDeque<(f64, Observation)>,
     latency: Latency,
+    /// The panel's step text shows up this much later.
+    step_lag: f64,
+    steps: VecDeque<(f64, Option<usize>)>,
+    /// The panel does nothing the first time this button is pressed.
+    drop: Option<&'static str>,
 }
 
 impl Rig {
@@ -41,6 +46,9 @@ impl Rig {
             live: Observation::default(),
             stream: VecDeque::new(),
             latency: Latency::default(),
+            step_lag: 0.0,
+            steps: VecDeque::new(),
+            drop: None,
         };
         rig.sim.tick(rig.now, &mut rig.obs);
         rig
@@ -50,7 +58,11 @@ impl Rig {
         self.handle(a);
     }
     fn press(&mut self, b: &str) {
-        self.sim.press(b);
+        if self.drop == Some(b) {
+            self.drop = None;
+        } else {
+            self.sim.press(b);
+        }
         self.pressed.push(b.into());
     }
     fn handle(&mut self, actions: Vec<Action>) {
@@ -82,6 +94,16 @@ impl Rig {
         self.handle(a);
     }
     fn look(&mut self) {
+        self.look_at_robot();
+        if self.step_lag > 0.0 {
+            self.steps.push_back((self.now, self.obs.step.map(|s| s.0)));
+            while self.steps.len() > 1 && self.steps[1].0 <= self.now - self.step_lag {
+                self.steps.pop_front();
+            }
+            self.obs.step = self.steps[0].1.map(|l| (l, self.now));
+        }
+    }
+    fn look_at_robot(&mut self) {
         if self.delay == 0.0 {
             return self.sim.tick(self.now, &mut self.obs);
         }
@@ -106,7 +128,8 @@ impl Rig {
     /// Run until the job ends; in assist mode a willing user presses whatever is asked.
     fn run(&mut self) {
         for i in 0..40_000 {
-            if !self.guide.active() {
+            // Ended, or stopped after an error and waiting for the user.
+            if !self.guide.active() || self.guide.holding() {
                 return;
             }
             if let (0, Some(b)) = (i % 20, self.guide.expected()) {
@@ -281,7 +304,7 @@ fn a_manual_timeout_counts_at_once() {
             let a = r.guide.tick(r.now, &r.obs, &ev, &r.s);
             r.handle(a);
         }
-        r.guide.active()
+        r.guide.active() && !r.guide.holding()
     };
     assert!(waits(&mut r, 30.0, 500), "25 s of 30");
     assert!(!waits(&mut r, 3.0, 2), "turned down while waiting");
@@ -342,4 +365,172 @@ fn a_short_loss_of_the_numbers_only_pauses_the_job() {
             assert!(r.log.contains("readable again") && !r.log.contains("No effect"), "{case}");
         }
     }
+}
+
+#[test]
+fn pause_presses_nothing_and_resume_goes_on_from_where_the_robot_is() {
+    for jog in [false, true] {
+        let mut r = Rig::lagging(0.8, true);
+        r.start(target(), Mode::Auto);
+        while r.pressed.len() < 3 {
+            r.step();
+        }
+        let a = r.guide.pause();
+        r.handle(a);
+        assert!(r.guide.paused(), "{}", r.log);
+        let sent = r.pressed.len();
+        // The press already on its way is checked; then nothing happens, however long the pause.
+        (0..2400).for_each(|_| r.step());
+        assert!(r.guide.holding() && r.guide.active(), "{}", r.log);
+        assert_eq!(r.pressed.len(), sent, "{}", r.log);
+        assert_eq!(r.guide.banner.0, "Paused");
+        if jog {
+            // Moving the robot by hand while paused does not end the job.
+            r.press("X+");
+            r.events.push(Event::UserClick("X+".into()));
+            (0..400).for_each(|_| r.step());
+            assert!(r.guide.holding(), "{}", r.log);
+            assert_eq!(r.pressed.len(), sent + 1);
+        }
+        let a = r.guide.resume(r.now);
+        r.handle(a);
+        r.run();
+        assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
+        assert!(r.sim.error_to(&GOAL) <= 1.0, "{}", r.log);
+    }
+}
+
+#[test]
+fn a_lost_read_out_does_not_end_a_paused_job() {
+    let mut r = Rig::new();
+    r.start(target(), Mode::Auto);
+    while r.pressed.len() < 2 {
+        r.step();
+    }
+    let a = r.guide.pause();
+    r.handle(a);
+    (0..400).for_each(|_| r.step());
+    r.obs.t_read -= 100.0;
+    let stale = r.obs.clone();
+    for _ in 0..1000 {
+        r.now += 0.05;
+        let a = r.guide.tick(r.now, &stale, &[], &r.s);
+        r.handle(a);
+    }
+    assert!(r.guide.paused(), "{}", r.log);
+}
+
+#[test]
+fn after_an_error_nothing_is_pressed_until_resumed() {
+    for mode in [Mode::Assist, Mode::Auto] {
+        let mut r = Rig::new();
+        r.sim.ignore = if mode == Mode::Auto { 1 } else { 3 };
+        r.start([Some(70.0), None, None, None, None, None], mode);
+        r.run();
+        assert_eq!(r.guide.banner.0, "Needs attention", "{mode:?}\n{}", r.log);
+        assert!(r.guide.active() && r.guide.holding() && r.guide.expected().is_none());
+        let n = r.pressed.len();
+        (0..2000).for_each(|_| r.step());
+        assert_eq!(r.pressed.len(), n, "{}", r.log);
+        let a = r.guide.resume(r.now);
+        r.handle(a);
+        r.run();
+        assert_eq!(r.guide.banner.0, "Target reached", "{mode:?}\n{}", r.log);
+    }
+    // Cancel after an error ends the job.
+    let mut r = Rig::new();
+    r.sim.ignore = 1;
+    r.start([Some(70.0), None, None, None, None, None], Mode::Auto);
+    r.run();
+    let a = r.guide.cancel("Stopped by you");
+    r.handle(a);
+    assert!(!r.guide.active());
+}
+
+/// Needs a change of step size: from 5 in to 1 in, then down to 0.05 in.
+fn fine_target() -> Target {
+    [Some(START[0] + 3.4), None, Some(START[2] - 1.35), None, None, None]
+}
+
+#[test]
+fn a_slow_step_text_is_waited_for_or_ignored() {
+    for mode in [Mode::Assist, Mode::Auto] {
+        for (lag, ignore) in [(1.0, false), (2.5, false), (6.0, true), (6.0, false)] {
+            let mut r = Rig::new();
+            (r.step_lag, r.s.ignore_step_error) = (lag, ignore);
+            (0..200).for_each(|_| r.step());
+            r.start(fine_target(), mode);
+            r.run();
+            let case = format!("{mode:?} {lag} {ignore}\n{}", r.log);
+            let complained = r.log.contains("No effect") || r.log.contains("no visible effect");
+            if lag > 3.5 && !ignore {
+                assert!(complained, "{case}");
+                continue;
+            }
+            assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+            assert!(!complained && !r.log.contains("expected"), "{case}");
+            assert_eq!(r.log.contains("going on as if it did"), lag > 3.5, "{case}");
+        }
+    }
+}
+
+#[test]
+fn an_ignored_step_error_is_put_right_by_the_next_move() {
+    for mode in [Mode::Assist, Mode::Auto] {
+        let mut r = Rig::new();
+        r.s.ignore_step_error = true;
+        r.start(fine_target(), mode);
+        r.drop = Some("Step-");
+        r.run();
+        let case = format!("{mode:?}\n{}", r.log);
+        assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+        assert!(r.log.contains("going on as if it did"), "{case}");
+    }
+}
+
+#[test]
+fn follows_a_step_size_changed_by_someone_else() {
+    for mode in [Mode::Assist, Mode::Auto] {
+        for at in [5, 60, 150] {
+            let mut r = Rig::new();
+            r.start(fine_target(), mode);
+            for i in 0..at {
+                if !r.guide.active() {
+                    break;
+                }
+                if let (0, Some(b)) = (i % 20, r.guide.expected()) {
+                    r.press(&b);
+                    r.events.push(Event::UserClick(b));
+                }
+                r.step();
+            }
+            // Another controller in Discord, whose clicks this app does not see.
+            r.sim.level = 0;
+            // Seen before the next press; a click in the same instant cannot be helped.
+            r.step();
+            r.run();
+            let case = format!("{mode:?} {at}\n{}", r.log);
+            assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+            assert!(r.sim.error_to(&[START[0] + 3.4, 0.0, START[2] - 1.35, 180.0, -3.0, 0.0]) <= 0.2, "{case}");
+            assert!(r.log.contains("The panel shows step size 36"), "{case}");
+            assert!(!r.log.contains("expected"), "jogged at the wrong step size\n{case}");
+        }
+    }
+}
+
+#[test]
+fn a_missing_step_text_is_not_taken_for_success() {
+    let mut r = Rig::new();
+    r.start(fine_target(), Mode::Auto);
+    // The step press is not carried out, and the panel text is gone for a moment.
+    r.sim.ignore = 1;
+    while r.pressed.is_empty() {
+        r.step();
+    }
+    r.sim.shows_step = false;
+    (0..30).for_each(|_| r.step());
+    r.sim.shows_step = true;
+    r.run();
+    assert!(r.log.contains("no visible effect") || r.guide.banner.0 == "Target reached", "{}", r.log);
+    assert!(!r.log.contains("expected"), "jogged at a step size it only assumed\n{}", r.log);
 }

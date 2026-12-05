@@ -53,6 +53,8 @@ pub struct Settings {
     pub limit_warn: f64,
     pub pos_tol: f64,
     pub ang_tol: f64,
+    /// A step press that does not show on the panel text in time is taken as done. The next move shows if it was not.
+    pub ignore_step_error: bool,
     /// Does the panel's Step+ make the step bigger?
     pub step_plus_larger: bool,
     pub ocr_fps: f64,
@@ -82,6 +84,7 @@ impl Default for Settings {
             limit_warn: 15.0,
             pos_tol: 0.15,
             ang_tol: 1.0,
+            ignore_step_error: false,
             step_plus_larger: true,
             ocr_fps: 15.0,
             viz_deg_s: 25.0,

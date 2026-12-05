@@ -21,6 +21,8 @@ const PRESS_INTERVAL: f64 = 1.1;
 const TINY_PRESS_WAIT: f64 = 0.7;
 const STEP_ASSUME_DELAY: f64 = 0.5;
 const STEP_VERIFY_TIMEOUT: f64 = 3.5;
+/// After a step press was taken as done without the panel text showing it, a late text may still come this long.
+const STEP_LATE_MAX: f64 = 15.0;
 const SETTLE_MAX: f64 = 30.0;
 const FINAL_MIN_WAIT: f64 = 0.6;
 const PRESS_REPLY_TIMEOUT: f64 = 5.0;
@@ -112,9 +114,19 @@ pub struct Guide {
     /// How long that was since `t_press`, as nothing could be seen then.
     blind: f64,
     last_press: f64,
+    /// No new press until resumed. The press already sent is still checked.
+    paused: bool,
+    /// Plan again from where the robot is when resuming.
+    resumed: bool,
     before: Pose,
     seq_before: u64,
-    level_before: usize,
+    /// The step size the panel text showed just before the press.
+    step_seen: Option<usize>,
+    /// The step size a late text for an earlier step press would show. That is not this press's doing.
+    step_late: Option<usize>,
+    /// Since when a step press is believed done that the panel text did not show yet. Until it does, the text is
+    /// from before that press.
+    step_unconfirmed: Option<f64>,
     out: Vec<Action>,
 }
 
@@ -141,9 +153,13 @@ impl Guide {
             lost: None,
             blind: 0.0,
             last_press: f64::NEG_INFINITY,
+            paused: false,
+            resumed: false,
             before: [0.0; 6],
             seq_before: 0,
-            level_before: level,
+            step_seen: None,
+            step_late: None,
+            step_unconfirmed: None,
             out: Vec::new(),
         }
     }
@@ -159,13 +175,50 @@ impl Guide {
     pub fn mode(&self) -> Mode {
         self.mode
     }
+    pub fn paused(&self) -> bool {
+        self.active() && self.paused
+    }
+
+    /// Paused, and the last press is done: nothing is happening.
+    pub fn holding(&self) -> bool {
+        self.paused() && self.state == State::Aim
+    }
+
+    /// Press nothing more until [`Guide::resume`]. The robot finishes the move it was given.
+    pub fn pause(&mut self) -> Vec<Action> {
+        if self.active() && !self.paused {
+            self.paused = true;
+            self.out.push(Action::ClearHighlight);
+            if self.state == State::Aim {
+                self.aim();
+            }
+            self.log(Level::Warn, "Paused. Nothing more is pressed until you resume.");
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    /// Go on from where the robot is now. After an error the counts start again.
+    pub fn resume(&mut self, now: f64) -> Vec<Action> {
+        if self.paused() {
+            (self.rounds, self.presses, self.retries) = (0, 0, 0);
+            self.lost = self.lost.map(|_| now);
+            // Only from a standstill: otherwise the press being checked leads on as usual.
+            (self.paused, self.resumed) = (false, self.state == State::Aim);
+            if self.resumed {
+                self.banner = ("Resuming…".into(), "waiting for the robot to stand still".into());
+            }
+            self.log(Level::Info, "Resumed.");
+        }
+        std::mem::take(&mut self.out)
+    }
+
     /// (presses done, presses planned) of the current plan.
     pub fn progress(&self) -> (usize, usize) {
         (self.index.min(self.plan.len()), self.plan.len())
     }
     /// The button the user should press now.
     pub fn expected(&self) -> Option<String> {
-        (self.state == State::Aim && self.mode == Mode::Assist).then(|| self.plan[self.index].button())
+        (self.state == State::Aim && self.mode == Mode::Assist && !self.paused).then(|| self.plan[self.index].button())
     }
 
     pub fn start(&mut self, target: Target, mode: Mode, obs: &Observation, s: &Settings, now: f64) -> Vec<Action> {
@@ -185,7 +238,7 @@ impl Guide {
             self.plan = plan.presses;
             (self.target, self.mode, self.t_start) = (target, mode, now);
             (self.index, self.rounds, self.presses, self.retries) = (0, 0, 0, 0);
-            (self.lost, self.blind) = (None, 0.0);
+            (self.lost, self.blind, self.paused, self.resumed) = (None, 0.0, false, false);
             // The first click can come before the next look at the numbers.
             (self.before, self.seq_before) = (pose, obs.seq);
             let text = format!("Started: {} presses   {}", self.plan.len(), describe_plan(&self.plan));
@@ -205,6 +258,12 @@ impl Guide {
     }
 
     pub fn tick(&mut self, now: f64, obs: &Observation, events: &[Event], s: &Settings) -> Vec<Action> {
+        if let Some(t) = self.step_unconfirmed {
+            let shown = obs.step.is_some_and(|(l, _)| l == self.panel.level);
+            if shown || now - t > STEP_LATE_MAX {
+                self.step_unconfirmed = None;
+            }
+        }
         for e in events {
             self.event(e, now, s);
         }
@@ -220,7 +279,7 @@ impl Guide {
                     self.log(Level::Warn, "Lost the number read-out; waiting for it to come back.");
                 }
                 let since = *self.lost.get_or_insert(obs.t_read);
-                if self.mode == Mode::Auto && now - since > LOST_MAX {
+                if self.mode == Mode::Auto && !self.paused && now - since > LOST_MAX {
                     self.fail("Lost the number read-out for too long. Check the robot before going on.");
                 } else {
                     self.banner.1 = "Waiting for the number table to be readable again".into();
@@ -241,20 +300,23 @@ impl Guide {
             }
             Event::UserClick(b) => {
                 let level = self.step_after(b, s);
+                if level.is_some() {
+                    self.step_unconfirmed = Some(now);
+                }
                 if !self.active() {
                     self.panel.level = level.unwrap_or(self.panel.level);
                 } else if !crate::panel::moves_robot(b) && level.is_none() {
                     // Camera buttons do not matter.
-                } else if self.mode == Mode::Auto {
+                } else if self.mode == Mode::Auto && !self.paused {
                     self.panel.level = level.unwrap_or(self.panel.level);
                     self.end(
                         "Stopped",
                         &format!("You pressed {b} yourself, so automatic pressing stopped"),
                         Level::Warn,
                     );
-                } else if self.state == State::Aim && *b == self.plan[self.index].button() {
+                } else if self.state == State::Aim && !self.paused && *b == self.plan[self.index].button() {
                     self.pressed(now);
-                } else if matches!(self.state, State::Aim | State::CatchUp | State::Wrong) {
+                } else if self.paused || matches!(self.state, State::Aim | State::CatchUp | State::Wrong) {
                     self.log(Level::Warn, format!("You pressed {b}; re-planning from where the robot ends up."));
                     self.panel.level = level.unwrap_or(self.panel.level);
                     // A second one does not cancel waiting for the first.
@@ -314,10 +376,27 @@ impl Guide {
     fn poll(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
         match self.state {
             State::Idle => {}
+            State::Aim if self.paused => {}
+            State::Aim if self.resumed => {
+                // The user may have moved the robot in the meantime.
+                if self.settled(now, obs, s) {
+                    self.resumed = false;
+                    self.replan(now, pose, s, "resumed", false);
+                }
+            }
             State::Aim => {
+                // The panel shows a different step size than the plan was made for: someone else changed it, or a
+                // press was missed.
+                if let Some(level) = self.settled_step(obs).filter(|l| *l != self.panel.level) {
+                    self.log(Level::Warn, format!("The panel shows step size {}.", fmt_step(level)));
+                    self.panel.level = level;
+                    return self.replan(now, pose, s, "the panel's step size changed", true);
+                }
                 // Remember the pose from just before the press: by the time we hear about a click the robot may
                 // already have moved.
                 (self.before, self.seq_before) = (*pose, obs.seq);
+                self.step_seen = obs.step.map(|(l, _)| l);
+                self.step_late = self.step_unconfirmed.map(|_| self.panel.level);
                 if self.mode == Mode::Auto && now - self.last_press >= PRESS_INTERVAL {
                     (self.state, self.t_press) = (State::Sent, now);
                     self.out.push(Action::Press(self.plan[self.index].button()));
@@ -412,7 +491,7 @@ impl Guide {
 
     fn poll_step(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings, want: usize, dt: f64) {
         match obs.step {
-            Some((level, t)) if t >= self.t_press && level != self.level_before => {
+            Some((level, t)) if t >= self.t_press && ![self.step_seen, self.step_late].contains(&Some(level)) => {
                 self.panel.level = level;
                 if level == want {
                     self.log(Level::Good, format!("Step size is now {}", fmt_step(want)));
@@ -421,8 +500,20 @@ impl Guide {
                     self.replan(now, pose, s, "the step size is not what the plan expected", true);
                 }
             }
-            Some(_) if dt > STEP_VERIFY_TIMEOUT => self.no_effect(),
+            // The text was there before the press: wait for it, rather than guess.
+            Some(_) | None if dt > STEP_VERIFY_TIMEOUT && (obs.step.is_some() || self.step_seen.is_some()) => {
+                if s.ignore_step_error {
+                    let name = self.plan[self.index].button();
+                    self.log(Level::Warn, format!("{name} did not show on the panel; going on as if it did."));
+                    self.panel.level = want;
+                    self.step_unconfirmed = Some(now);
+                    self.advance(now);
+                } else {
+                    self.no_effect();
+                }
+            }
             Some(_) => {}
+            None if self.step_seen.is_some() => {}
             // The panel text is not available: trust the press, the next move will show if it was wrong.
             None if dt >= STEP_ASSUME_DELAY => {
                 self.panel.level = want;
@@ -430,6 +521,11 @@ impl Guide {
             }
             None => {}
         }
+    }
+
+    /// The step size the panel text shows, once it can no longer be from before a step press.
+    fn settled_step(&self, obs: &Observation) -> Option<usize> {
+        obs.step.filter(|_| self.step_unconfirmed.is_none()).map(|(l, _)| l)
     }
 
     fn no_effect(&mut self) {
@@ -529,7 +625,11 @@ impl Guide {
     fn aim(&mut self) {
         let p = self.plan[self.index];
         self.state = State::Aim;
-        self.level_before = self.panel.level;
+        if self.paused {
+            let next = format!("next: {}  ·  {} of {}", p.label(), self.index + 1, self.plan.len());
+            self.banner = ("Paused".into(), next);
+            return;
+        }
         let verb = if self.mode == Mode::Auto { "Pressing" } else { "Press" };
         self.banner = (
             format!("{verb} {}", p.button().replace('-', "−")),
@@ -538,8 +638,13 @@ impl Guide {
         self.out.push(Action::Highlight(p.button()));
     }
 
+    /// Stop pressing, but keep the job, so that the user can resume, cancel or abort.
     fn fail(&mut self, why: &str) {
-        self.end("Needs attention", why, Level::Bad);
+        (self.state, self.paused, self.resumed) = (State::Aim, true, false);
+        // While paused the plan is not looked at; resuming makes a new one.
+        self.banner = ("Needs attention".into(), why.into());
+        self.out.push(Action::ClearHighlight);
+        self.log(Level::Bad, format!("Needs attention: {why}  (Resume, Cancel or ABORT)"));
     }
 
     fn end(&mut self, title: &str, detail: &str, level: Level) {

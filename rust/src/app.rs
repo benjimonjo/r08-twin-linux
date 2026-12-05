@@ -776,6 +776,11 @@ impl App {
                 }
             });
 
+            ui.checkbox(&mut self.cfg.settings.ignore_step_error, "Ignore step size errors").on_hover_text(
+                "When the panel does not show a new step size within 3.5 s, carry on as if it had changed. \
+                 The next move shows if it did not, and the job plans again.",
+            );
+
             let has_target = target.as_ref().is_ok_and(|t| t.iter().any(Option::is_some));
             let mut plan = vec![];
             let mut checked = None;
@@ -841,7 +846,7 @@ impl App {
             let color = match title.as_str() {
                 "Target reached" => GREEN,
                 "Needs attention" => RED,
-                "Stopped" | "Not started" => AMBER,
+                "Stopped" | "Not started" | "Paused" => AMBER,
                 _ if running => YELLOW,
                 _ => TEXT,
             };
@@ -853,9 +858,40 @@ impl App {
                 let (i, n) = core.guide.progress();
                 ui.add(egui::ProgressBar::new(i as f32 / n.max(1) as f32).desired_height(6.0).fill(YELLOW));
                 ui.horizontal(|ui| {
-                    if ui.button("Stop guide").clicked() {
+                    let paused = core.guide.paused();
+                    let pause = if paused { primary("Resume") } else { primary("Pause") };
+                    let tip = if paused {
+                        "Plans again from where the robot is now and carries on (Space)"
+                    } else {
+                        "Presses nothing more until you resume. The move already sent still finishes (Space)"
+                    };
+                    if ui.add_sized([110.0, 32.0], pause).on_hover_text(tip).clicked() {
+                        core.toggle_pause();
+                    }
+                    let cancel = egui::Button::new("Cancel").min_size(vec2(80.0, 32.0));
+                    if ui.add(cancel).on_hover_text("Ends the job. The move already sent still finishes").clicked() {
                         core.stop_job();
                     }
+                    let abort = egui::Button::new(RichText::new("ABORT").strong().color(Color32::WHITE))
+                        .fill(Color32::from_rgb(0xb3, 0x2b, 0x24))
+                        .min_size(vec2(110.0, 32.0));
+                    if ui.add(abort).on_hover_text("Ends the job and stops the robot now (Esc)").clicked() {
+                        core.abort();
+                    }
+                });
+                if core.guide.paused() && !core.guide.holding() {
+                    ui.colored_label(AMBER, "Pausing: the robot finishes the move it was given.");
+                } else if core.guide.banner.0 == "Needs attention" {
+                    ui.label(
+                        RichText::new(
+                            "Nothing more is pressed. Check the robot, then Resume to go on from where it is, \
+                             Cancel to end the job, or ABORT to stop the robot.",
+                        )
+                        .color(MUTED)
+                        .size(12.0),
+                    );
+                }
+                ui.horizontal(|ui| {
                     let blind = core.plugin.is_none() && core.sim.is_none();
                     if blind && core.guide.expected().is_some() && ui.add(primary("I pressed it")).clicked() {
                         core.confirm_expected();
@@ -1653,6 +1689,16 @@ impl eframe::App for App {
             Some(t) if recent(Some(t)) => core.pad_go(&target, clock()),
             Some(_) => core.log(Level::Warn, "Controller: move not started, because this window was hidden."),
             None => {}
+        }
+
+        // Before anything is drawn, so that a focused button does not take the key as a click as well.
+        if core.guide.active() && !ui.ctx().egui_wants_keyboard_input() {
+            let (none, ctx) = (egui::Modifiers::NONE, ui.ctx());
+            if !ctx.any_popup_open() && ui.input_mut(|i| i.consume_key(none, egui::Key::Escape)) {
+                core.abort();
+            } else if ui.input_mut(|i| i.consume_key(none, egui::Key::Space)) {
+                core.toggle_pause();
+            }
         }
 
         if self.tab == Tab::Controller {

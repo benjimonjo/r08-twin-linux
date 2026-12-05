@@ -214,6 +214,12 @@ impl Core {
         self.run(actions);
     }
 
+    /// Pause the running job, or go on with it.
+    pub fn toggle_pause(&mut self) {
+        let actions = if self.guide.paused() { self.guide.resume(clock()) } else { self.guide.pause() };
+        self.run(actions);
+    }
+
     /// Stop the job and press the panel's Abort button.
     pub fn abort(&mut self) {
         let actions = self.guide.cancel("Abort");
@@ -256,7 +262,9 @@ impl Core {
 
     /// The controller's "Go": like "Press for me", with the reason on screen if it does not start.
     pub fn pad_go(&mut self, target: &Result<Target, String>, now: f64) {
-        if self.guide.active() {
+        if self.guide.paused() {
+            return self.log(Level::Warn, "Controller: a move is paused. Resume or cancel it first.");
+        } else if self.guide.active() {
             return self.log(Level::Warn, "Controller: a move is already running.");
         }
         let unanswered = self.unanswered.is_some_and(|t| now - t <= PRESS_REPLY_TIMEOUT);
@@ -296,6 +304,8 @@ impl Core {
             if out.abort {
                 (self.pad.clear, self.pad.go) = (None, None);
                 self.abort();
+            } else if out.pause && self.guide.active() {
+                self.toggle_pause();
             } else if let Some(b) = &out.press {
                 let why = if self.guide.active() { Some("Stop the running job first.") } else { self.press_blocker() };
                 match why {
@@ -389,11 +399,10 @@ impl Core {
             }
             BridgeEvent::Status(s) => {
                 let level = parse_step_level(&s.text);
-                if level != self.last_step_text {
-                    self.last_step_text = level;
-                    if let Some(l) = level.filter(|_| !self.guide.active()) {
-                        self.guide.panel.level = l;
-                    }
+                self.last_step_text = level;
+                // Between jobs the panel text is what counts. A job checks it itself.
+                if let Some(l) = level.filter(|_| !self.guide.active()) {
+                    self.guide.panel.level = l;
                 }
                 self.obs.step = level.map(|l| (l, now));
                 self.plugin = Some(s);

@@ -61,6 +61,8 @@ pub enum Does {
     StepUp,
     StepDown,
     Abort,
+    /// Pause a running move, or go on with it.
+    Pause,
     /// Empty the target fields.
     Clear,
     /// Let the app press its way to the target.
@@ -78,7 +80,7 @@ impl Does {
         [Nothing]
             .into_iter()
             .chain(jogs)
-            .chain([StepUp, StepDown, Abort, Clear, Go, HoldAngle, HoldView, ZoomIn, ZoomOut])
+            .chain([StepUp, StepDown, Abort, Pause, Clear, Go, HoldAngle, HoldView, ZoomIn, ZoomOut])
             .collect()
     }
     pub fn label(self) -> String {
@@ -88,6 +90,7 @@ impl Does {
             Self::StepUp => "Step+".into(),
             Self::StepDown => "Step−".into(),
             Self::Abort => "ABORT".into(),
+            Self::Pause => "Pause / resume".into(),
             Self::Clear => "Clear".into(),
             Self::Go => "Go".into(),
             Self::HoldAngle => "Angle hold".into(),
@@ -309,6 +312,8 @@ pub struct PadOutput {
     /// Panel button to press now.
     pub press: Option<String>,
     pub abort: bool,
+    /// Pause or resume the running move.
+    pub pause: bool,
     /// Empty the target fields now.
     pub clear: bool,
     /// Start moving to the target now.
@@ -397,6 +402,7 @@ impl PadLogic {
         }
         out.jog.iter_mut().chain(&mut out.view).for_each(|v| *v = v.clamp(-1.0, 1.0));
 
+        out.pause = hit(Does::Pause);
         out.clear = hit(Does::Clear);
         // Not while the target is still being moved: a stick is easily pressed by accident while it is pushed.
         out.go = hit(Does::Go) && !out.clear && out.jog == [0.0; 6];
@@ -408,7 +414,7 @@ impl PadLogic {
         if out.abort {
             self.disarm();
             out.jog = [0.0; 6];
-            (out.clear, out.go) = (false, false);
+            (out.clear, out.go, out.pause) = (false, false, false);
             return out;
         }
         if c.mode == PadMode::Target {
