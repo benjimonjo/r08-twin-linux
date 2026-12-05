@@ -451,3 +451,49 @@ fn switching_the_port_switches_the_account() {
     say(&mut alt, status("myalt"));
     until(&mut core, |c| c.plugin.as_ref().is_some_and(|p| p.account == "myalt"));
 }
+
+#[test]
+fn without_the_role_go_votes_for_it_and_starts_when_it_comes() {
+    let mut core = Core::new(Settings { vote_on_go: true, ..Default::default() }, 2);
+    core.bridge = Some(Bridge::start(0).unwrap());
+    let mut ws = discord(core.bridge.as_ref().unwrap().port);
+    let status = |role: &str| {
+        json!({"type": "status", "main": true, "can_press": true, "role": role, "text": "Step: 1 in / 2",
+            "streams": [{"key": "guild:990738288765698169:2:3", "controllers": []}]})
+    };
+    say(&mut ws, status("no"));
+    until(&mut core, |c| c.plugin.as_ref().is_some_and(|p| p.role == "no"));
+    assert!(core.press_blocker().is_some() && core.go_blocker().is_none(), "Go may vote for the role");
+    let target = [Some(62.0), None, None, None, None, None];
+    let now = r08_twin::common::clock;
+
+    core.go(target, now());
+    assert_eq!(core.guide.banner.0, "Press Go again");
+    assert!(core.guide.banner.1.contains("Stream Controller role"), "{}", core.guide.banner.1);
+    core.go(target, now());
+    let vote = loop {
+        let m = hear(&mut ws);
+        if m["type"] == "vote" {
+            break m;
+        }
+    };
+    assert_eq!(vote["stream"], "guild:990738288765698169:2:3", "votes in the stream on the robot's server");
+    say(&mut ws, json!({"type": "vote_result", "error": null}));
+    until(&mut core, |c| c.guide.banner.0 == "Voted");
+    for _ in 0..20 {
+        until(&mut core, |_| true);
+    }
+    assert!(!core.guide.active(), "waits for the role");
+    say(&mut ws, status("yes"));
+    until(&mut core, |c| c.guide.active());
+    assert_eq!(core.guide.mode(), Mode::Auto);
+    core.stop_job();
+
+    // With voting turned off, it says where the role comes from.
+    say(&mut ws, status("no"));
+    until(&mut core, |c| c.plugin.as_ref().is_some_and(|p| p.role == "no"));
+    core.settings.vote_on_go = false;
+    core.go(target, now());
+    assert!(!core.guide.active() && core.guide.banner.0 == "Not started");
+    assert!(core.guide.banner.1.contains("comes from the stream's vote"), "{}", core.guide.banner.1);
+}

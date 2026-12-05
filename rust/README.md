@@ -89,8 +89,13 @@ check the robot and then Resume, Cancel or ABORT.
 If the stream's **Votes** box (bottom left) is empty, **Press for me** and the controller's **Go** do not start at once: the
 Progress card asks you to press again within 10 s. The second press sends `/vote` for your own Discord account in the
 stream's voice channel, and the move starts 2 s after Discord took the vote. If somebody has voted, or the box cannot be
-seen, the move starts at once. It is off unless you tick **Vote for myself when nobody has** in the settings. Voting needs the
-plugin's **allowPress** setting and works only for streams on the robot's server.
+seen, the move starts at once. It is off unless you tick **Vote for myself when nobody has, or when I lack the Stream
+Controller role** in the settings. Voting needs the plugin's **allowPress** setting and works only for streams on the robot's
+server.
+
+The Stream Controller role comes from that vote. With the setting on, Go without the role asks the same way, votes, and starts
+the move as soon as the plugin sees that you have the role. If the role has not come after 60 s, perhaps because somebody else
+has more votes, the move does not start. It votes in the stream the app reads, or else in a stream on the robot's server.
 
 The same second press is asked for when somebody else in the stream's voice channel has the Stream Controller role (bots
 do not count); the message names them. Then the second press only starts the move, unless nobody has voted either. Turn
@@ -134,7 +139,8 @@ controller's **Go**, but not single presses on the panel or with the controller.
 real robot may have tighter limits or stop for other reasons. J4 and J6 turn without end, so they have no limits here.
 
 Moving the robot needs the **Stream Controller** role on its Discord server. The plugin checks this all the time; without the
-role, "Guide me", "Press for me", the panel buttons and the controller are blocked, and a running job stops. Without the plugin
+role, "Guide me", the panel buttons and a running job stop; "Press for me" and the controller's Go can only vote for it, as
+described above. Without the plugin
 the app cannot check, and cannot press anything either.
 
 If the numbers cannot be read for a moment, the job pauses without pressing anything and goes on when they are back. **Press for

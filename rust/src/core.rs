@@ -29,6 +29,8 @@ const VOTE_CONFIRM: f64 = 10.0;
 const VOTE_REPLY_TIMEOUT: f64 = 15.0;
 /// Time for the bot to count the vote before the first press.
 const VOTE_SETTLE: f64 = 2.0;
+/// After voting without the Stream Controller role, how long to wait for the bot to give it.
+const VOTE_ROLE_TIMEOUT: f64 = 60.0;
 
 pub struct LogLine {
     pub t: f64,
@@ -74,6 +76,8 @@ pub struct Core {
     vote_pending: Option<(Target, f64)>,
     /// The vote went through; the move starts at this time.
     vote_start: Option<(Target, f64)>,
+    /// Voted for lack of the role: the move starts when the role comes, or not after the time given.
+    role_wait: Option<(Target, f64)>,
 }
 
 pub type SharedCore = Arc<Mutex<Core>>;
@@ -108,6 +112,7 @@ impl Core {
             vote_ask: None,
             vote_pending: None,
             vote_start: None,
+            role_wait: None,
         }
     }
 
@@ -212,6 +217,44 @@ impl Core {
         (votes::anybody(&frame) == Some(false)).then(|| s.key.clone())
     }
 
+    /// The plugin says that this account does not have the Stream Controller role. It comes from the vote.
+    fn role_missing(&self) -> bool {
+        self.sim.is_none() && self.plugin.as_ref().is_some_and(|p| p.role == "no")
+    }
+
+    /// Where Go would vote to get the role: the stream being read, or else a stream on the robot's server.
+    fn vote_stream(&self) -> Option<String> {
+        if !self.settings.vote_on_go || self.sim.is_some() {
+            return None;
+        }
+        let reading = self.discord.as_ref().map(|(s, _)| s.key.clone()).filter(|k| votes::on_robot_server(k));
+        let any = || self.plugin.as_ref()?.streams.iter().map(|s| s.key.clone()).find(|k| votes::on_robot_server(k));
+        reading.or_else(any)
+    }
+
+    /// Why "Press for me" and the controller's Go cannot start a move. Without the role, Go may still vote for it.
+    pub fn go_blocker(&self) -> Option<&'static str> {
+        if self.role_missing() {
+            if self.vote_stream().is_none() {
+                return Some(if self.settings.vote_on_go {
+                    "Your Discord account does not have the Stream Controller role. It comes from the stream's vote, \
+                     but there is no stream on the robot's server to vote in."
+                } else {
+                    "Your Discord account does not have the Stream Controller role. It comes from the stream's vote: \
+                     /vote for yourself, or turn on “Vote for myself” in the settings."
+                });
+            }
+            return match &self.plugin {
+                Some(p) if !p.can_press => Some("Turn on “allow press” in the plugin's settings."),
+                Some(p) if !p.main && !p.opens => {
+                    Some("Open the robot's channel in Discord so the panel is on screen.")
+                }
+                _ => None,
+            };
+        }
+        self.press_blocker()
+    }
+
     /// Others in the voice channel of the stream who could move the robot too.
     fn other_controllers(&self) -> Vec<String> {
         let (Some((s, _)), Some(p)) = (&self.discord, &self.plugin) else { return vec![] };
@@ -229,11 +272,18 @@ impl Core {
     /// "Press for me" and the controller's Go. If nobody has voted, the first one only asks; the second one votes for
     /// you, and the move starts once the vote went through.
     pub fn go(&mut self, target: Target, now: f64) {
-        if self.vote_pending.is_some() || self.vote_start.is_some() {
+        if self.vote_pending.is_some() || self.vote_start.is_some() || self.role_wait.is_some() {
             return self.log(Level::Warn, "Already voting; the move starts in a moment.");
         }
-        let (vote, others) = (self.vote_needed(), self.other_controllers());
-        if vote.is_none() && others.is_empty() || self.press_blocker().is_some() {
+        if let Some(why) = self.go_blocker() {
+            self.vote_ask = None;
+            self.guide.banner = ("Not started".into(), why.into());
+            return self.log(Level::Warn, why);
+        }
+        let no_role = self.role_missing();
+        let vote = if no_role { self.vote_stream() } else { self.vote_needed() };
+        let others = self.other_controllers();
+        if vote.is_none() && others.is_empty() {
             self.vote_ask = None;
             return self.start_job(target, Mode::Auto);
         }
@@ -244,7 +294,10 @@ impl Core {
                 let verb = if others.len() == 1 { "has" } else { "have" };
                 why += &format!("{} in the voice chat {verb} the Stream Controller role too. ", others.join(", "));
             }
-            if vote.is_some() {
+            if no_role {
+                why += "You do not have the Stream Controller role; it comes from the vote. Press Go again within 10 s \
+                        to vote for yourself with /vote. The move starts once you have the role.";
+            } else if vote.is_some() {
                 why += "Nobody has voted. Press Go again within 10 s to vote for yourself with /vote and start.";
             } else {
                 why += "Press Go again within 10 s to start anyway.";
@@ -330,7 +383,7 @@ impl Core {
 
     /// A move that waits for its vote does not start.
     fn forget_vote(&mut self) {
-        if self.vote_pending.take().is_some() || self.vote_start.take().is_some() {
+        if self.vote_pending.take().is_some() | self.vote_start.take().is_some() | self.role_wait.take().is_some() {
             self.guide.banner = ("Stopped".into(), "the move that waited for the vote does not start".into());
         }
         self.vote_ask = None;
@@ -382,7 +435,7 @@ impl Core {
             Ok(t) if t.iter().all(Option::is_none) => "There is no target.",
             Ok(_) if !self.obs.fresh(now) => "The number table is not readable right now.",
             Ok(_) if unanswered || self.moving(now) => "The robot is still moving.",
-            Ok(t) => match self.press_blocker() {
+            Ok(t) => match self.go_blocker() {
                 Some(why) => why,
                 None => {
                     self.pad_stop = true;
@@ -545,6 +598,11 @@ impl Core {
             BridgeEvent::VoteResult(error) => {
                 if let Some((target, _)) = self.vote_pending.take() {
                     match error {
+                        None if self.role_missing() => {
+                            self.log(Level::Good, "Voted for yourself. Waiting for the Stream Controller role.");
+                            self.guide.banner = ("Voted".into(), "the move starts when you have the role".into());
+                            self.role_wait = Some((target, now + VOTE_ROLE_TIMEOUT));
+                        }
                         None => {
                             self.log(Level::Good, "Voted for yourself.");
                             self.guide.banner = ("Voted".into(), "the move starts in a moment".into());
@@ -591,6 +649,19 @@ impl Core {
         if let Some((target, _)) = self.vote_start.filter(|(_, t)| now >= *t) {
             self.vote_start = None;
             self.start_job(target, Mode::Auto);
+        }
+        if let Some((target, until)) = self.role_wait {
+            if self.plugin.as_ref().is_some_and(|p| p.role == "yes") {
+                self.role_wait = None;
+                self.log(Level::Good, "You have the Stream Controller role now.");
+                self.start_job(target, Mode::Auto);
+            } else if now > until || self.plugin.is_none() {
+                self.role_wait = None;
+                let why = "You voted, but did not get the Stream Controller role in time. Somebody else may have more \
+                           votes, or the vote is still running.";
+                self.guide.banner = ("Not started".into(), why.into());
+                self.log(Level::Warn, why);
+            }
         }
         if let Some(b) = &self.bridge {
             b.watch(self.watch());

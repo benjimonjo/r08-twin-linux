@@ -794,7 +794,7 @@ impl App {
                 };
             }
             let ready = !plan.is_empty() && beyond.is_none();
-            let blocker = core.press_blocker();
+            let blocker = core.go_blocker();
             let role_blocker = core.role_blocker();
             ui.horizontal(|ui| {
                 if ui
@@ -811,7 +811,13 @@ impl App {
                     core.go(*target.as_ref().unwrap(), clock());
                 }
             });
-            if let Some(why) = role_blocker {
+            if let (Some(_), None) = (role_blocker, blocker) {
+                ui.colored_label(
+                    AMBER,
+                    "You do not have the Stream Controller role. “Press for me” votes for you first, and starts \
+                     when the role comes.",
+                );
+            } else if let Some(why) = role_blocker.and(blocker) {
                 ui.colored_label(RED, format!("Moving is blocked: {why}"));
             } else if let Some(why) = blocker {
                 ui.label(RichText::new(format!("“Press for me” is off: {why}")).color(MUTED).size(12.0));
@@ -1450,9 +1456,15 @@ impl App {
         });
 
         card(ui, "Before a move starts", |ui| {
-            ui.checkbox(&mut self.cfg.settings.vote_on_go, "Vote for myself when nobody has").on_hover_text(
-                "When the stream's Votes box is empty, “Press for me” and the controller's Go ask for a second press, \
-                 then send /vote for your Discord account in the stream's voice channel and start the move.",
+            ui.checkbox(
+                &mut self.cfg.settings.vote_on_go,
+                "Vote for myself when nobody has, or when I lack the Stream Controller role",
+            )
+            .on_hover_text(
+                "When the stream's Votes box is empty, or your account does not have the Stream Controller role, \
+                 “Press for me” and the controller's Go ask for a second press, then send /vote for your Discord \
+                 account in the stream's voice channel. The move starts once the vote went through and you have the \
+                 role; without the role after 60 s, it does not start.",
             );
             ui.checkbox(
                 &mut self.cfg.settings.warn_controllers,
