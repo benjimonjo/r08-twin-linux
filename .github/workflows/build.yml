@@ -21,9 +21,6 @@ jobs:
     runs-on: ubuntu-24.04
     container: debian:13
     timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v7
 
@@ -59,8 +56,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            rust/target
-          key: cargo-debian-13-${{ hashFiles('rust/Cargo.lock') }}
+            target
+          key: cargo-debian-13-${{ hashFiles('Cargo.lock') }}
 
       - name: Check and test
         run: |
@@ -98,8 +95,8 @@ jobs:
         with:
           name: r08-twin-x86_64
           path: |
-            rust/dist/*.tar.gz*
-            rust/dist/install.sh
+            dist/*.tar.gz*
+            dist/install.sh
           if-no-files-found: error
 
   plugin:
@@ -111,7 +108,6 @@ jobs:
         with:
           node-version: 24
       - name: Test the Discord plugin
-        working-directory: rust
         run: node --test equicord-plugin/test/*.test.ts
 
   # The one binary has to run everywhere: let the installer add what is missing on each distribution, then start the

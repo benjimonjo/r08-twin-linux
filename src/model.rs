@@ -27,15 +27,15 @@ const SEG: usize = 24;
 pub const PARTS: usize = 9;
 
 static MESHES: [&[u8]; PARTS] = [
-    include_bytes!("../../robot_files/meshes/link0_base.ply"),
-    include_bytes!("../../robot_files/meshes/link1.ply"),
-    include_bytes!("../../robot_files/meshes/link2.ply"),
-    include_bytes!("../../robot_files/meshes/link3.ply"),
-    include_bytes!("../../robot_files/meshes/link4.ply"),
-    include_bytes!("../../robot_files/meshes/link5.ply"),
-    include_bytes!("../../robot_files/meshes/link6.ply"),
-    include_bytes!("../../robot_files/meshes/balancer_cylinder.ply"),
-    include_bytes!("../../robot_files/meshes/balancer_rod.ply"),
+    include_bytes!("../robot_files/meshes/link0_base.ply"),
+    include_bytes!("../robot_files/meshes/link1.ply"),
+    include_bytes!("../robot_files/meshes/link2.ply"),
+    include_bytes!("../robot_files/meshes/link3.ply"),
+    include_bytes!("../robot_files/meshes/link4.ply"),
+    include_bytes!("../robot_files/meshes/link5.ply"),
+    include_bytes!("../robot_files/meshes/link6.ply"),
+    include_bytes!("../robot_files/meshes/balancer_cylinder.ply"),
+    include_bytes!("../robot_files/meshes/balancer_rod.ply"),
 ];
 
 /// Decals and covers with the number of their part, made by `assets/robot/make.py` from photos of the robot.

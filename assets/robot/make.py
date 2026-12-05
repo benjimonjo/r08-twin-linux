@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Make the decals and covers of the real robot, as photos of the stream show them.
-    python3 rust/assets/robot/make.py
+    python3 assets/robot/make.py
 Needs numpy, scipy and opencv-python.  Writes link2.ply and link3.ply next to this file: extra triangles for those
 parts, in the parts' own frames (mm).  Faces that share a corner are shaded as one smooth surface.  The .sdf files are
 the shapes that the tarp lies on (see src/cloth.rs, which also makes sheet.bin).  stencil.png holds the letters R, 0 and 8, traced from a photo.
@@ -10,7 +10,7 @@ import cv2, numpy as np
 from scipy.spatial import cKDTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MESHES = os.path.join(HERE, "..", "..", "..", "robot_files", "meshes")
+MESHES = os.path.join(HERE, "..", "..", "robot_files", "meshes")
 BLACK, CLAW, TEXT = (38, 36, 34), (176, 178, 176), (120, 38, 22)
 WRAP, BOX, CABLE = (46, 54, 64), (40, 42, 46), (30, 32, 36)
 SLEEVE, PLATE, PAINT = (106, 108, 96), (232, 214, 130), (222, 186, 24)

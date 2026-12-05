@@ -42,7 +42,7 @@ struct RobotFile {
 }
 
 static ROBOT: LazyLock<RobotFile> =
-    LazyLock::new(|| serde_json::from_str(include_str!("../../robot_files/robot.json")).expect("robot.json is valid"));
+    LazyLock::new(|| serde_json::from_str(include_str!("../robot_files/robot.json")).expect("robot.json is valid"));
 
 /// Origin of the panel's WORLD frame in the base frame: on the J1 axis at J2 height.
 pub fn world_origin() -> V3 {

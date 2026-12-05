@@ -1,4 +1,4 @@
-//! Checks the port against numbers produced by the Python original (see `gen_golden.py`).
+//! Checks the port against numbers produced by the Python original (`rust/tests/gen_golden.py` in the history).
 use r08_twin::common::Pose;
 use r08_twin::digits::{self, DigitBank, Glyph};
 use r08_twin::imgproc::{Gray, Image};

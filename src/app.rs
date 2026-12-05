@@ -165,8 +165,7 @@ impl App {
             Ok(None) => {
                 first_start = true;
                 // Take over the Python app's setup if we are run from its folder.
-                let old =
-                    ["r08_config.json", "../r08_config.json"].map(PathBuf::from).into_iter().find(|p| p.is_file());
+                let old = Some(PathBuf::from("r08_config.json")).filter(|p| p.is_file());
                 match old.as_deref().map(Config::import_python) {
                     Some(Ok(c)) => {
                         let old_bank = old.unwrap().with_file_name("r08_digits.npz");

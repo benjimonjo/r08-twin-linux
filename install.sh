@@ -1,114 +1,146 @@
 #!/bin/sh
+# Download R08 Twin, install it for this user, and add it to the desktop's menu. Run it again to update.
+#
+#   curl -fsSL https://github.com/benjimonjo/r08-twin-linux/releases/latest/download/install.sh | sh
+#
+# Options, after "sh -s --" if the script comes from curl:
+#   v0.1.0         Install this version instead of the latest
+#   --file FILE    Install this package instead of downloading one
+#   --uninstall    Remove the app and its menu entry; settings stay
 set -eu
 
-REPO_URL="${R08_REPO_URL:-https://github.com/benjimonjo/r08_twin.git}"
-REF="${R08_REF:-main}"
-INSTALL_DIR="${R08_INSTALL_DIR:-$HOME/.local/share/r08-twin}"
-BIN_DIR="${R08_BIN_DIR:-$HOME/.local/bin}"
-DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-DESKTOP_FILE="$DESKTOP_DIR/r08-twin.desktop"
-SOURCE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-CLONE_SOURCE="$REPO_URL"
+REPO=https://github.com/benjimonjo/r08-twin-linux
+# Not "r08-twin": the Python app's installer uses that name.
+NAME=r08-twin-rust
 
-if [ -d "$SOURCE_DIR/.git" ]; then
-    CLONE_SOURCE="$SOURCE_DIR"
-fi
+say() { printf '%s\n' "$*"; }
+die() { printf 'R08 Twin: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "this needs \"$1\". Please install it and try again."; }
 
-info() {
-    printf '%s\n' "R08 installer: $*"
-}
-
-fail() {
-    printf '%s\n' "R08 installer: $*" >&2
-    exit 1
-}
-
-warn_stream_requirement() {
-    printf '%s\n' ""
-    printf '%s\n' "WARNING: R08 only works with the Excessive Overkill robot stream."
-    printf '%s\n' "The installer cannot make R08 work with other streams or layouts."
-    printf '%s\n' ""
-}
-
-install_system_dependencies() {
-    if command -v apt-get >/dev/null 2>&1; then
-        sudo apt-get update
-        sudo apt-get install -y \
-            git build-essential python3 python3-venv python3-dev python3-gi gir1.2-xdp-1.0 \
-            gstreamer1.0-pipewire tesseract-ocr \
-            libegl1 libgl1 libglvnd0 libgl1-mesa-dri mesa-utils \
-            xdg-desktop-portal xdg-desktop-portal-kde
-    elif command -v dnf >/dev/null 2>&1; then
-        sudo dnf install -y \
-            git gcc gcc-c++ make python3 python3-devel python3-gobject \
-            libportal-devel pipewire-gstreamer tesseract \
-            mesa-libEGL mesa-libGL mesa-dri-drivers libglvnd-egl libglvnd-opengl \
-            xdg-desktop-portal xdg-desktop-portal-kde
-    elif command -v pacman >/dev/null 2>&1; then
-        sudo pacman -Syu --needed --noconfirm --disable-sandbox \
-            git base-devel python python-gobject \
-            libportal gst-plugin-pipewire tesseract tesseract-data-eng \
-            mesa libglvnd \
-            xdg-desktop-portal xdg-desktop-portal-kde \
-            qt6-multimedia-gstreamer pipewire-jack
-    elif command -v zypper >/dev/null 2>&1; then
-        sudo zypper --non-interactive install \
-            git gcc gcc-c++ make python3 python3-devel python3-gobject \
-            libportal-devel gstreamer-plugin-pipewire tesseract-ocr \
-            Mesa-libEGL1 Mesa-libGL1 Mesa-dri-drivers libglvnd \
-            xdg-desktop-portal xdg-desktop-portal-kde
+as_root() {
+    say "Running: $*"
+    if [ "$(id -u)" = 0 ]; then
+        "$@"
     else
-        fail "unsupported distribution; install the packages listed in README.md and rerun with R08_SKIP_SYSTEM_DEPS=1"
+        need sudo
+        sudo "$@"
     fi
 }
 
-warn_stream_requirement
-if [ "${R08_SKIP_SYSTEM_DEPS:-0}" != "1" ]; then
-    install_system_dependencies
-fi
+missing_libraries() { LC_ALL=C ldd "$1" 2>&1 | grep 'not found' || true; }
 
-command -v python3 >/dev/null 2>&1 || fail "python3 is required"
-command -v git >/dev/null 2>&1 || fail "git is required"
+has_font() {
+    [ -n "$(find /usr/share/fonts /usr/local/share/fonts \
+        \( -name DejaVuSans.ttf -o -name LiberationSans-Regular.ttf \) 2>/dev/null | head -n 1)" ]
+}
 
-mkdir -p "$(dirname "$INSTALL_DIR")"
-if [ -d "$INSTALL_DIR/.git" ]; then
-    git -C "$INSTALL_DIR" fetch --depth 1 origin "$REF"
-    git -C "$INSTALL_DIR" checkout -q FETCH_HEAD
-else
-    [ ! -e "$INSTALL_DIR" ] ||
-        fail "install directory already exists and is not a git checkout: $INSTALL_DIR"
-    git -c "safe.directory=$SOURCE_DIR" clone --depth 1 --branch "$REF" "$CLONE_SOURCE" "$INSTALL_DIR"
-fi
+install_packages() {
+    say "Installing the libraries and the font that the app needs."
+    if command -v pacman >/dev/null 2>&1; then
+        as_root pacman -S --needed --noconfirm libpipewire sdl3 ttf-dejavu
+    elif command -v dnf >/dev/null 2>&1; then
+        as_root dnf install -y pipewire-libs SDL3 dejavu-sans-fonts
+    elif command -v apt-get >/dev/null 2>&1; then
+        as_root apt-get update
+        as_root apt-get install -y libpipewire-0.3-0t64 libsdl3-0 fonts-dejavu-core
+    elif command -v zypper >/dev/null 2>&1; then
+        as_root zypper --non-interactive install libpipewire-0_3-0 libSDL3-0 dejavu-fonts
+    else
+        return 1
+    fi </dev/null
+}
 
-python3 -m venv "$INSTALL_DIR/.venv"
-"$INSTALL_DIR/.venv/bin/python" -m pip install --upgrade pip
-"$INSTALL_DIR/.venv/bin/python" -m pip install -r "$INSTALL_DIR/requirements.txt"
-"$INSTALL_DIR/.venv/bin/python" -m playwright install chromium
+refresh_menu() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$data/applications" >/dev/null 2>&1 || true
+    fi
+}
 
-mkdir -p "$BIN_DIR" "$DESKTOP_DIR"
-cat > "$BIN_DIR/r08-twin" <<EOF
-#!/bin/sh
-exec "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/run.py" "\$@"
-EOF
-chmod +x "$BIN_DIR/r08-twin"
+uninstall() {
+    rm -rf "${app:?}"
+    if [ -L "$link" ]; then rm -f "$link"; fi
+    rm -f "$data/applications/$NAME.desktop" "$data/icons/hicolor/scalable/apps/$NAME.svg" \
+        "$data/icons/hicolor/256x256/apps/$NAME.png"
+    refresh_menu
+    say "Removed R08 Twin. Your settings are still in ~/.config/r08-twin."
+}
 
-cat > "$DESKTOP_FILE" <<EOF
-[Desktop Entry]
-Type=Application
-Name=R08 Live Twin
-Comment=FANUC R-2000iA/200F live 3D twin
-Exec=$BIN_DIR/r08-twin
-Terminal=false
-Categories=Science;Engineering;
-StartupNotify=true
-EOF
-chmod 644 "$DESKTOP_FILE"
+# Everything is in functions, so that a download that breaks off runs nothing.
+main() {
+    version='' file='' remove=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --uninstall) remove=1 ;;
+            --file) [ $# -ge 2 ] || die "--file needs a package"; file=$2; shift ;;
+            v[0-9]*) version=$1 ;;
+            *) die "unknown option $1" ;;
+        esac
+        shift
+    done
 
-if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-fi
+    [ -z "${SUDO_USER:-}" ] || die "run this without sudo. It installs for your own user and asks for the password if needed."
+    [ -n "${HOME:-}" ] || die "HOME is not set"
+    case ${XDG_DATA_HOME:-} in
+        /*) data=$XDG_DATA_HOME ;;
+        *) data=$HOME/.local/share ;;
+    esac
+    app=$data/$NAME
+    link=$HOME/.local/bin/$NAME
+    if [ -n "$remove" ]; then uninstall; return; fi
 
-info "installed to $INSTALL_DIR"
-info "launcher: $BIN_DIR/r08-twin"
-info "desktop shortcut: $DESKTOP_FILE"
-info "if '$BIN_DIR' is not on PATH, launch from the application menu or add it to PATH"
+    [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || die "there are only packages for Linux on x86-64."
+    need tar; need gzip; need ldd
+
+    mkdir -p "$data" "$HOME/.local/bin"
+    # Next to the final place, so that moving it there is one step.
+    tmp=$(mktemp -d "$data/.$NAME.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    if [ -z "$file" ]; then
+        need curl; need sha256sum
+        if [ -z "$version" ]; then
+            # The address of the latest release leads to the one with its version.
+            version=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$REPO/releases/latest") || die "could not reach GitHub."
+            version=${version##*/}
+            case $version in v[0-9]*) ;; *) die "could not find the latest release." ;; esac
+        fi
+        package=r08-twin-$version-x86_64.tar.gz
+        say "Downloading R08 Twin $version"
+        for f in "$package" "$package.sha256"; do
+            curl -fSL --retry 3 --progress-bar -o "$tmp/$f" "$REPO/releases/download/$version/$f" ||
+                die "could not download $f."
+        done
+        (cd "$tmp" && sha256sum -c "$package.sha256" >/dev/null) || die "the download is damaged. Please try again."
+        file=$tmp/$package
+    fi
+    mkdir "$tmp/app"
+    tar -xzf "$file" -C "$tmp/app" --strip-components=1 --no-same-owner
+    [ -x "$tmp/app/r08-twin" ] || die "$file is not an R08 Twin package."
+
+    if [ -n "$(missing_libraries "$tmp/app/r08-twin")" ] || ! has_font; then
+        install_packages || say "Could not install the packages."
+        missing=$(missing_libraries "$tmp/app/r08-twin")
+        if [ -n "$missing" ]; then
+            say "$missing" >&2
+            die "nothing was installed, as these are missing. The app needs PipeWire, SDL 3 and a distribution at least as new as Debian 13 or Ubuntu 26.04."
+        fi
+        has_font || say "Note: without the DejaVu Sans or Liberation Sans font, the app may misread numbers at first."
+    fi
+
+    if [ -e "$app" ]; then mv "$app" "$tmp/old"; fi
+    if ! mv "$tmp/app" "$app"; then
+        if [ -e "$tmp/old" ]; then mv "$tmp/old" "$app"; fi
+        die "could not write to $app."
+    fi
+    ln -sf "$app/r08-twin" "$link"
+    "$app/r08-twin" --install >/dev/null || die "could not add the menu entry."
+    refresh_menu
+
+    say ""
+    say "Installed. Open \"R08 Twin\" from your menu, or run $link"
+    say "If it was open, close it and start it again."
+    say "To read the stream and press buttons through Discord, see $app/equicord-plugin/README.md"
+}
+
+main "$@"

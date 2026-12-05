@@ -1,9 +1,6 @@
-r08_config.json
-r08_digits.npz
-r08/__pycache__/
-r08/__pycache__/common.cpython-314.pyc
-r08_config.json
+target/
+# Left over from the Python app, on some computers.
 __pycache__/
 ocr_debug/
-robocord/__pycache__/
-robocord/tests/
+r08_config.json
+r08_digits.npz

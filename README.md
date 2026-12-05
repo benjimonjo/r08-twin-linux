@@ -1,355 +1,254 @@
-# R08-twin-linux – FANUC R-2000iA/200F
+# R08 Twin
 
-The active robot appearance is loaded from `robot_files`, using the separate
-colorized PLY links and `robot.json` DH data. The exported materials preserve
-the FANUC-style yellow housings, charcoal base/covers, and red motor details.
-Each link is transformed by its joint frame, so detected motion is reflected
-in the articulated model. The older STEP and STL assets remain available as
-reference files.
+Reads the Position/Angle table off the robot stream, shows a live 3D twin, works out the fewest jog-panel presses to a
+target pose, and checks every move against the read-out. A small Equicord plugin connects it to the robot's button panels in Discord.
 
-Reads the Position/Angle table off the stream, shows a live 3D twin, and guides you click-by-click on the jog panel.
+> **Warning:** it only works with the **Excessive Overkill robot stream**.
 
-## Rust app
-
-This branch also has a rewrite in Rust, in [`rust/`](rust/). It is one program with no Python, and it can read the
-stream and press the jog panel through a Discord plugin instead of screen sharing.
-
-> **Warning:** like the Python app, it only works with the **Excessive Overkill robot stream**.
-
-### Install the app
+## Install
 
 ```bash
 curl -fsSL https://github.com/benjimonjo/r08-twin-linux/releases/latest/download/install.sh | sh
 ```
 
-This downloads the latest release, checks it, and installs it into `~/.local/share/r08-twin-rust`, with a menu entry and
-the command `r08-twin-rust` in `~/.local/bin`. If PipeWire, SDL 3 or the font is missing, it installs them, which asks for
-your password. It needs x86-64 and a recent distribution: Debian 13, Ubuntu 26.04, Fedora, openSUSE Tumbleweed, Arch or
-CachyOS.
+This downloads the latest release, checks it, and puts it into `~/.local/share/r08-twin-rust`, with a menu entry and the command
+`r08-twin-rust` in `~/.local/bin`. If PipeWire, SDL 3 or the font is missing, it installs the packages, which asks for your
+password. It needs x86-64 and Debian 13, Ubuntu 26.04, Fedora, openSUSE Tumbleweed, Arch or something equally new.
 
-- **Update:** run the same command again.
-- **A particular version:** `curl -fsSL …/install.sh | sh -s -- v0.1.2`
-- **Remove** (keeps the settings): `curl -fsSL …/install.sh | sh -s -- --uninstall`
+Run it again to update. To remove the app but keep its settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.1` installs that
+version. The Discord plugin is built separately, see `equicord-plugin/README.md`.
 
-### Install the Discord plugin (optional)
-
-With the plugin, the app reads the stream inside Discord (no screen sharing, and Discord may be covered), outlines the
-next button, and can press the buttons for you. It needs [Equicord](https://github.com/Equicord/Equicord) built from source,
-plus Git, Node.js and pnpm.
+## Try it without installing
 
 ```bash
-git clone https://github.com/Equicord/Equicord ~/Equicord
-cd path/to/r08-twin-linux/rust
-./equicord-plugin/install.sh       # copies the plugin into ~/Equicord and builds it; run again to update
-cd ~/Equicord && pnpm inject       # once, if Discord does not use this Equicord yet
+cargo run --release -- --sim
 ```
 
-Then quit Discord completely, start it again, and enable **R08Twin** under Equicord → Plugins. Details, settings and the
-use of several Discord accounts are in [`rust/equicord-plugin/README.md`](rust/equicord-plugin/README.md).
+`--sim` uses a pretend robot and sends nothing anywhere.
 
-### Build it yourself
+## Use it with the stream
 
-```bash
-cd rust
-cargo run --release -- --sim       # try it with a pretend robot; nothing is sent anywhere
-cargo run --release                # the real thing
-cargo run --release -- --install   # add it to the desktop's menu
-```
+Works on Wayland and X11 desktops. To build it you need Rust 1.95 or newer (from [rustup](https://rustup.rs) if your
+distribution's is too old) and:
 
-Building needs Rust 1.95 or newer and, for example on Arch or CachyOS,
-`sudo pacman -S --needed base-devel clang pipewire sdl3`. The packages for other distributions, and how to use the app,
-are in [`rust/README.md`](rust/README.md).
-
-## Install & run (Python app)
-
-R08-twin-linux currently targets Linux, with the native Qt frontend used on
-Wayland sessions.
-
-> **Warning:** R08 only works with the **Excessive Overkill robot stream**.
-> It will not work with other streams or layouts.
-
-### 1. Install Linux dependencies
-
-For a one-command install on a supported distribution, run:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/benjimonjo/r08_twin/main/install.sh | sh
-```
-
-This detects `apt`, `dnf`, `pacman`, or `zypper`, installs the system
-dependencies, clones R08 into `~/.local/share/r08-twin`, creates its virtual
-environment, and adds an application-menu shortcut. Review the script before
-running it if your local security policy does not allow piping downloaded
-scripts to a shell. Set `R08_SKIP_SYSTEM_DEPS=1` to skip package-manager
-installation, or set `R08_INSTALL_DIR` to choose another install directory.
-
-To install from a checked-out copy instead:
-
-```bash
-./install.sh
-```
-
-Choose the command for your distribution. Debian-based derivatives such as
-Linux Mint and Pop!_OS use the Debian/Ubuntu command.
-
-#### Debian, Ubuntu, Linux Mint, and Pop!_OS
-
-```bash
-sudo apt update
-sudo apt install \
-  build-essential python3-venv python3-dev python3-gi gir1.2-xdp-1.0 \
-  gstreamer1.0-pipewire tesseract-ocr \
-  xdg-desktop-portal xdg-desktop-portal-kde
-```
-
-#### Fedora
-
-```bash
-sudo dnf install \
-  gcc gcc-c++ make python3 python3-devel python3-gobject \
-  libportal-devel pipewire-gstreamer tesseract \
-  xdg-desktop-portal xdg-desktop-portal-kde
-```
-
-#### Arch Linux and Manjaro
-
-```bash
-sudo pacman -S --needed --disable-sandbox \
-  base-devel python python-gobject \
-  libportal gst-plugin-pipewire tesseract tesseract-data-eng \
-  xdg-desktop-portal xdg-desktop-portal-kde \
-  qt6-multimedia-gstreamer pipewire-jack
-```
-
-#### openSUSE Tumbleweed and Leap
-
-```bash
-sudo zypper install \
-  gcc gcc-c++ make python3 python3-devel python3-gobject \
-  libportal-devel gstreamer-plugin-pipewire tesseract-ocr \
-  xdg-desktop-portal xdg-desktop-portal-kde
-```
-
-If a package name differs on your release, install the equivalent packages
-for Python GObject bindings, libportal/Xdp introspection, GStreamer PipeWire
-support, Tesseract, and the desktop portal backend. The KDE portal backend
-(`xdg-desktop-portal-kde`) is required for the Wayland screen-share chooser;
-GNOME users can substitute `xdg-desktop-portal-gnome`.
-
-### 2. Create a virtual environment and install Python dependencies
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
-
-The requirements include the Qt, OCR, capture, input, and rendering packages.
-`moderngl` is optional at runtime; without it, R08 uses the CPU renderer.
-On Wayland, R08 selects EGL device 0 for the GPU renderer. Set
-`R08_GPU_DEVICE_INDEX` before launching if your active GPU has a different EGL
-device index. If the renderer still reports CPU mode, check that the loaded
-NVIDIA kernel module version matches the installed NVIDIA userspace libraries.
-`pygame` is optional and enables the **Controller** menu. Connect a game
-controller, open **Controller → Configure button mapping**, and choose the
-named buttons for the six position and six angle directions plus Step+/Step−.
-For recognized PlayStation controllers, for example, the menu shows names such
-as `Triangle`, `Square`, `Circle`, and `Cross` together with their SDL button
-numbers, as well as `D-pad Up`, `D-pad Down`, `D-pad Left`, and `D-pad Right`.
-Joystick axes are also available, and each mapping row has a **Bind** button:
-click it and press the desired controller button, D-pad direction, or move the
-desired joystick direction. Holding a mapped button or D-pad direction repeats
-the jog, while joystick movement is proportional to stick deflection.
-#### Controller mapping
-
-- Trigger axes are normalized from 0% when released to 100% when fully pressed.
-- By default, the left trigger zooms in and the right trigger zooms out.
-- Holding the **Angle modifier** switches the sticks to Xa/Ya/Za.
-- Holding the **View modifier** switches the sticks to 3D orbit/pan.
-- **View zoom in** and **View zoom out** can be assigned to buttons or D-pad
-  directions.
-
-The mapping dialog separates Position, Angle, and View into panes. Each pane
-shows a controller diagram adapted to the detected PlayStation, Xbox, Nintendo,
-or generic controller type. The editor is arranged by physical controller
-input, with the function selector beside each button, trigger, D-pad direction,
-or axis. Modifier buttons and stick axes can be remapped, and camera axes can
-be inverted independently.
-The function menus are overlaid next to their corresponding controller
-glyphs, so each physical input can be configured in place.
-The selectors follow the controller callouts: Share, Touchpad, Options, L2/R2,
-L1/R1, four D-pad directions, face buttons, LX/LY/RX/RY, and stick-click/PS
-controls are placed in their corresponding positions.
-The Xbox, PS5/DualSense, and PS4/DualShock diagrams use their matching
-controller artwork and callout layout.
-You can also click an input on the controller diagram to open its function
-selector, following the DS4Windows-style button-selection workflow.
-PlayStation devices use the bundled PS4 controller glyph, while Xbox devices
-use a matching Xbox-style diagram. Current bindings are shown around the
-corresponding controller buttons and update as you edit them.
-#### Direct browser control
-
-For direct Discord browser control, **Show browser window (debug)** is
-available in the Controller menu. The menu also reports whether the browser
-window is visible, whether the main and safe panels were found, and the visible
-button labels in each panel.
-**Controller input readout** shows every detected button, D-pad state, and
-joystick axis value live.
-The **Abort** action can also be assigned with **Bind**; it triggers once when
-the selected control is pressed and does not repeat while held.
-The held-button/D-pad repeat delay is configurable in **Settings** or under
-**Controller → Set held-input repeat delay**. **Controller → Set controller
-input mode** switches between planning a target pose and direct mode. Direct
-mode repeatedly clicks the calibrated robot-panel buttons and requires
-**Automated input (Wayland portal)** plus panel calibration.
-Direct mode can use **Discord browser (Option B)** instead of pointer
-automation. This opens a persistent Chromium profile, uses the real Discord
-button UI after you log in manually, and does not require a Discord token.
-The installer installs Playwright and its Chromium browser automatically. For a
-manual virtual-environment install, run:
-
-```bash
-python -m pip install playwright
-python -m playwright install chromium
-```
-
-Choose the transport under **Controller → Set controller input mode**. The
-first launch is visible for manual Discord login; later launches use the saved
-login session headlessly. If the session expires, R08 reopens the browser
-visibly for login.
-
-### 3. Start the application
-
-```bash
-source .venv/bin/activate
-python run.py
-```
-
-On first use, the desktop portal asks you to choose the required screen or
-window captures. R08 saves separate PipeWire restore tokens in
-`r08_config.json` for the primary R08 stream, movement-controls stream, and
-pointer workspace. If a saved token is no longer valid, R08 removes it and
-prompts you to select that capture again.
-
-The Wayland UI provides live viewing, screen setup, movement planning, object
-mapping, digit teaching, and optional automated panel input. Automated input
-requires the KDE RemoteDesktop pointer permission and pauses if the screen
-reader cannot verify an action.
-Full setup now asks for the panel's step-size text region on the movement-panel
-capture. The step OCR worker reads it continuously (about twice per second) and
-syncs the selected jog size.
-Panel button recognition also detects the camera controls (`Up`, `Down`, `Left`,
-`Right`, `Zoom+`, `Zoom-`, `Reset Camera`, and `Switch Camera`) from their
-regular layout, including the dark buttons that are not found by color
-segmentation.
-It also recognizes and exposes the panel safety controls `Abort`, `Backup`,
-`Safe J23`, and `Safe J456` in the UI and button review calibration. The two
-safe-position buttons are kept separate because the panel contains both.
-Camera jog step buttons are exposed as `Camera Step+` and `Camera Step-`,
-separate from the robot position step buttons.
-Once calibrated, these controls are available in the UI's **Panel camera
-controls** group. They use the same manual-confirm or optional automated panel
-action flow as robot movement buttons.
-The native UI also has a **Configuration** tab containing the capture, number
-table, panel-button, camera-video, step-size, and status setup actions. Its
-**Find arm reach limits** action samples the configured joint limits and stores
-an estimated TCP workspace bounding box in the configuration.
-The optional **Debug** tab is enabled from **Settings → Show Debug tab** and
-appears beside Configuration in the main window.
-The Live twin view includes **Map camera onto robot** and **Overlay camera
-feed**. Configure the Discord camera region, select Camera 1 or Camera 2,
-switch that PTZ camera to its home position, then choose
-**Configuration -> Calibrate active camera using robot points** and click the
-landmarks in this order: base, J1 through J6, flange, and tool tip. Each camera
-has its own saved calibration. The camera texture can be projected onto the
-reconstructed robot, or the live camera image can be blended over the 3D view
-with the adjustable overlay control in the Live twin toolbar.
-After making an initial landmark calibration for a camera, use
-**Auto-refine active camera from robot yellow** to refine its pose from the
-known robot coordinates and FANUC-yellow silhouette. This works best with the
-camera at its saved home position, the robot visible, and stable lighting.
-The automatic pass requires the initial calibration as a safe geometric seed;
-it reports a failure instead of saving an unreliable transform when too few
-yellow landmarks can be matched.
-3D camera presets, follow/trail display, camera overlays, active-camera
-selection, Gaussian view, axis visibility, performance indicators, and the GPU
-or CPU computation method are available from the **3D View** menu. The menu
-also includes a toggle for the `GPU (OpenGL)` renderer label shown in the
-viewport. The GPU method toggle takes effect after restarting R08.
-Configuration actions are available from the **Configuration** tab.
-The main window includes a toggleable **Debug** window. It is a scrollable
-diagnostics panel containing application logs, OCR snapshots and cell previews,
-the Digit reader's live output and teaching controls, OCR pose readouts,
-continuous step-size OCR status and values, automatic button
-recognition results and coordinates, automatic step-region detection, capture
-errors, and other recognition diagnostics. The live camera preview and
-calibration status are also available in this Debug window.
-The Panel camera controls group continuously OCRs the movement-panel feed for
-the active Camera 1/Camera 2 indicator and updates the selected camera
-calibration automatically. If the panel does not expose a readable camera
-indicator, the readout remains unknown rather than guessing.
-The robot position table and Discord camera region use the same primary
-PipeWire capture session, so they can be selected from one shared screen
-stream. Use **Configuration -> Clear saved PipeWire tokens** when you want the
-desktop chooser to appear again.
-Automated pointer input accepts normal PipeWire/RemoteDesktop scaling
-differences between the capture stream and input stream instead of rejecting
-the session for a mismatched aspect ratio.
-When the panel was captured as a window, the pointer permission prompt also
-requests that panel window; select the same window again. When the panel was
-captured as a monitor, select that monitor instead. R08 stops before moving
-the mouse if the selected stream does not match the calibrated panel source.
-Calibrated landmark markers are recomputed from the current live joint pose, so
-they move with the robot instead of remaining fixed at their original image
-coordinates. The Live twin view also shows the moving `C0`, `C1`, etc. markers
-when camera mapping is enabled.
-While a coarse jog step is selected, the position reader increases its sampling
-rate and rereads all six positions so large movements are not skipped.
-The Settings dialog includes **Pose smoothing strength** for regular
-interpolation between the slower OCR coordinate updates. When a calibrated
-camera feed is enabled, **Camera pose contribution** blends visual coordinates
-from the tracked FANUC-yellow arm into that smoothing path; if the yellow mask
-cannot provide enough reliable landmarks, R08 falls back to the OCR pose.
-`pytesseract` and the Tesseract system executable are required for continuous
-step-size OCR and automatic panel-button recognition; manual button setup
-remains available.
-On X11, Windows, and macOS the app continues to use `mss` directly.
-* Put this folder where your old `r08_config.json` is (or copy that file in) – your setup carries over.
-* `moderngl` = smooth GPU 3D. Without it the app still works using a slower CPU renderer (it tells you in the log).
-* Tesseract is **not needed** for the six position numbers. It is used for continuous step-size reading and optional button-label recognition.
-
-## What changed vs v2
-| Problem | Fix |
+| Distribution | Packages |
 |---|---|
-| Model was wrong | Rebuilt as R-2000iA/200F from the separate `robot_files` links: flat tool plate plus three slim, separated local spikes. The spike lengths follow the last-joint (J6) axis, with the row offset perpendicular to it. The TCP is the tip of the longest 14.4 in spike, and detected coordinates are interpreted at that tool point. |
-| 5↔9 and other misreads | New digit reader (`r08/digits.py`): glyph segmentation + template matching trained on *your* font, strict layout rules (`+65.3`, `+170`), two-scan confirmation, plus the speed gate. Tested 600/600 on noisy synthetic cells using seed fonts that differ from the real one. |
-| Lag | GPU renderer (OpenGL, 4× MSAA) in the main thread; OCR is ~100× cheaper (no Tesseract calls); render only when something changed. |
+| Arch, CachyOS, Manjaro | `sudo pacman -S --needed base-devel clang pipewire sdl3` |
+| Fedora | `sudo dnf install gcc clang pkgconf pipewire-devel SDL3-devel` |
+| Debian 13, recent Ubuntu | `sudo apt install build-essential clang pkg-config libpipewire-0.3-dev libsdl3-dev` |
+| openSUSE | `sudo zypper install gcc clang pkgconf pipewire-devel SDL3-devel` |
 
-## First-time steps
-1. Setup ▸ Run full setup (same as before).
-2. **Digit reader ▸ Teach digits…** – type what the stream shows right now (e.g. `+65.3`, `+170`), press Learn. Repeat at 2–3 poses. Samples are saved in `r08_digits.npz`.
-3. If a number is ever wrong: **Save OCR snapshot** → look in `ocr_debug/` (`cell*_seg.png` shows what the reader saw, `report.txt` what it read), then Teach digits with the correct text.
+Debian 12 and Ubuntu 24.04 have no SDL 3 package. To *run* the finished program, only the PipeWire and SDL 3 libraries are
+needed, and the DejaVu Sans or Liberation Sans font, which the digit reader starts from; GStreamer is not.
 
-## Tool orientation
-If the spikes look rotated/mirrored compared with the photos, use **Flip long-spike side** / **Turn row 90°** (saved in config).
-Robot dimensions / tool lengths live at the top of `r08/kinematics.py`.
+### Finished builds
 
-See `ARCHITECTURE.md` for how the code is organised (written for people and other AIs extending it).
+GitHub builds and tests the app on every push (`.github/workflows/build.yml`) and keeps the package on the run's page under
+**Actions**. It holds the program for x86-64 and the Discord plugin. `sh install.sh --file PACKAGE.tar.gz` installs one. To
+run it without installing, these are needed:
 
-### Optional local AI pose suggestions
+| Distribution | Packages |
+|---|---|
+| Arch, CachyOS, Manjaro | `sudo pacman -S --needed libpipewire sdl3 ttf-dejavu` |
+| Fedora | `sudo dnf install pipewire-libs SDL3 dejavu-sans-fonts` |
+| Debian 13, Ubuntu 26.04 | `sudo apt install libpipewire-0.3-0t64 libsdl3-0 fonts-dejavu-core` |
+| openSUSE | `sudo zypper install libpipewire-0_3-0 libSDL3-0 dejavu-fonts` |
 
-The recommended model is **Qwen2.5 7B Instruct** served locally by
-[Ollama](https://ollama.com/). It is used only as a high-level pose suggester:
-the model fills FANUC WORLD pose fields, while R08's existing planner,
-verification, and user-confirmed **Go** action remain responsible for movement.
+To publish a release, set the version in `Cargo.toml`, build once so that `Cargo.lock` follows, commit, and push a tag with the
+same version, such as `v0.1.0`.
+
+The picture comes from one of these:
+
+- **Discord**, through the plugin: no screen sharing, and the stream may be covered by other windows.
+- **Wayland**: the desktop's own share dialog, then PipeWire. Needs the portal that belongs to your desktop
+  (`xdg-desktop-portal-kde`, `-gnome`, `-wlr`, `-hyprland`, …), which most desktops install by themselves.
+- **X11**: the X server itself, without a portal. **Share a window…** lists the desktop, the monitors and the open windows. A
+  window may be covered by others, but not minimised.
 
 ```bash
-ollama pull qwen2.5:7b-instruct
-ollama serve
+cargo run --release
 ```
 
-Click **AI pose…** in the Go-to-pose card. The endpoint and model can be
-overridden with `R08_AI_URL` and `R08_AI_MODEL`, or with the `ai_url` and
-`ai_model` settings in `r08_config.json`. The integration accepts only numeric
-pose axes and never accepts raw panel buttons or joint commands.
+`cargo run --release -- --install` adds the app and its icon to your desktop's menu. Wayland desktops need this to show the app's
+icon on its window; without it they show a Wayland logo. Run it again if you move the program. It prints the three files it
+writes; delete those to undo it.
+
+1. Install the plugin: see [equicord-plugin/README.md](equicord-plugin/README.md).
+2. Watch the stream in Discord, then choose it in **Setup**. Or use **Share a window…** there, which also works without the
+   plugin.
+3. Drag a box around the number table, and optionally around the IDLE/MOVING banner.
+4. On **Move**, type a target and choose:
+   - **Guide me**: the next button is outlined in Discord and you press it.
+   - **Press for me**: the app presses the buttons. It stops if a press has no effect, a move goes the wrong way, the
+     numbers become unreadable, Discord disconnects, or you press a jog button yourself.
+
+While a job runs, **Pause** (Space) presses nothing more until **Resume**; a move that was already sent still finishes. Resume
+plans again from where the robot is, so you may jog it by hand while paused. **Cancel** ends the job. A controller button can be
+bound to "Pause / resume". When something goes wrong the job does not end but pauses with the reason in red, so that you can
+check the robot and then Resume, Cancel or ABORT.
+
+If the stream's **Votes** box (bottom left) is empty, **Press for me** and the controller's **Go** do not start at once: the
+Progress card asks you to press again within 10 s. The second press sends `/vote` for your own Discord account in the
+stream's voice channel, and the move starts 2 s after Discord took the vote. If somebody has voted, or the box cannot be
+seen, the move starts at once. It is off unless you tick **Vote for myself when nobody has, or when I lack the Stream
+Controller role** in the settings. Voting needs the plugin's **allowPress** setting and works only for streams on the robot's
+server.
+
+The Stream Controller role comes from that vote. With the setting on, Go without the role asks the same way, votes, and starts
+the move as soon as the plugin sees that you have the role. If the role has not come after 60 s, perhaps because somebody else
+has more votes, the move does not start. It votes in the stream the app reads, or else in a stream on the robot's server.
+
+The same second press is asked for when somebody else in the stream's voice channel has the Stream Controller role (bots
+do not count); the message names them. Then the second press only starts the move, unless nobody has voted either. Turn
+this off with **Ask first when another Stream Controller is in the voice chat**.
+
+The robot refuses some turns depending on where the arm is. Its banner then shows MOVING for about a second and IDLE again,
+and the numbers stay the same; the app takes that as a refusal at once, without waiting for the error timeout. Without the
+banner, or if a press simply had no effect, the app waits once more in case the move was only late, and then tries the same
+press once more, as it may have got lost. If the turn is still refused, the app moves
+the other axes first and tries the turn from there, then in smaller steps, and as a last try lifts the tool 12 in, turns up
+there and comes back down to the same height. The joint limits are checked for that too. Only when all of that is refused,
+or turns are refused five times in one job, does the job stop. In **Guide me** you are first asked to press the button
+again, in case the click was missed. Refused moves of X, Y or Z still stop the job.
+
+The window has the app's own title bar instead of the desktop's: **ABORT** is always at the top right, next to the cog for
+the settings and the buttons to minimise, maximise and close. Drag the bar to move the window, double-click it to maximise,
+and drag an edge to resize. The settings open in a window of their own.
+
+To switch between Discord accounts, e.g. your main and an alt, give each account's R08Twin plugin its own port (42808 and
+42809, say) and type the port of the one you want under **Discord plugin** in the settings, then press Enter or **Use**. The app
+lets the other plugin go and waits on the new port; the settings show which account is connected. If both accounts run in
+the same Discord, they share the plugin's settings: put the alt in **accountPorts** instead, e.g. `myalt: 42809`.
+
+The step size is read from the panel's text before every press, so a change made by somebody else is followed. A step press
+counts once the text shows it. If the panel is slow and that takes more than 3.5 s, the job stops with an error, unless
+**Ignore step size errors** is ticked in the settings: then it goes on as if the press worked, and if it did not, the next move
+has the wrong size and the job plans again from it. That move may be bigger than planned, so only tick it while the panel is
+slow.
+
+The app measures how late the stream is: the time from a press to the first sign of movement, for every press on a robot at
+rest. From the slowest of the last six it works out how long to wait before it decides that a press had no effect. Until the first
+measurement it waits 10 s. **Error timeout** in the settings shows both; choose **Manual** there to set the time yourself, from 1 to
+60 s. It also applies to a press that is already being waited for. Measuring needs the
+plugin, because the app has to know when a button was pressed.
+
+The app works out the joint angles along every planned press and compares them with the robot's limits. If the usual order of the
+presses brings a joint within 5° of a limit, it looks for another order; if there is none, or the arm does not reach that far, the
+move does not start and the Move tab says which press is the problem. Moves away from a limit are always allowed. Within 15° you get
+a warning, also while somebody else moves the robot. Both distances are in the settings. This covers **Guide me**, **Press for me** and the
+controller's **Go**, but not single presses on the panel or with the controller. The angles are estimates from the model, and the
+real robot may have tighter limits or stop for other reasons. J4 and J6 turn without end, so they have no limits here.
+
+Moving the robot needs the **Stream Controller** role on its Discord server. The plugin checks this all the time; without the
+role, "Guide me", the panel buttons and a running job stop; "Press for me" and the controller's Go can only vote for it, as
+described above. Without the plugin
+the app cannot check, and cannot press anything either.
+
+If the numbers cannot be read for a moment, the job pauses without pressing anything and goes on when they are back. **Press for
+me** gives up after 30 s. Turns use no steps below 2° (0.5° if the angle tolerance is under 1°), as the stream shows whole degrees.
+
+**ABORT** (Esc while a job runs) stops the job and presses Abort on the panel. If that could not be sent, the Log tab says so in red. It goes
+through Discord, so do not treat it as a safety device.
+
+Without the plugin, "Guide me" still works: confirm each press with **I pressed it** and set the panel step size by hand.
+
+## Stream tab
+
+Shows what the plugin knows about the streams on the robot's server (who, where, channel status, viewers, picture size), the
+control panel's text, and chat from the robot's channel and the streams' channels. If a message names a position, such as
+`X 62.5 Y -10 Z -20`, a button puts it into the target fields. Chat never moves the robot, and it is not saved.
+
+## Local AI
+
+**Ask local AI for a pose** on the Move tab uses [Ollama](https://ollama.com), which is optional. If it is not running, the app
+starts it when you press **Suggest**, and stops it again when you close the app. An Ollama that was already running is left
+alone. The model and address are in the settings; get a model with `ollama pull qwen2.5:7b-instruct`.
+
+The AI gets your question, the current pose and everything on the Map tab, so "5 inches above Plate 1" works. With **Show it the
+camera** it also gets one picture of the robot stream. That needs a model that can see, such as `ollama pull qwen3.5:4b`. If the
+model in the settings cannot, the smallest installed one that can answers instead, and the Log tab says so. The picture goes to the AI
+address in the settings, which is your own computer unless you change it.
+
+It only fills in the target fields. The app does the sums, and lifts a target that is below the top of a mapped object. It also
+checks the target the way Go does: if the arm cannot reach it, or would come too close to a joint limit on the way, the model
+is told why and asked again, up to twice. If its answer is still beyond the limits, the app takes the farthest pose towards it
+that is within them, and says so under the suggestion. The model
+can still be wrong, above all about things that are only in the picture, as the camera is not calibrated. Check the numbers and the
+3D view before you start.
+
+## Game controller
+
+Open the **Controller** tab and turn on **Use controller**. The picture matches your controller (DualSense, DualShock 4,
+Xbox, Switch Pro) and lights up what you press; click the box next to an input to choose what it does. **Automatic**
+follows the controller you are using.
+
+- **Moves the target only** (default): the sticks move the target pose in the window. Press the right stick to start the move.
+- **Presses the panel**: the sticks move the robot, one panel press at a time while you hold them, at most one every
+  1.1 s. If several directions are held, the strongest one counts. Nothing is queued: let go and no more presses are sent,
+  but a press that was already sent still finishes unless you abort.
+
+By default the left stick moves X and Y, and the right stick moves Z (↕) and turns Za (↔). The shape buttons (A, B, X and Y on
+other controllers) turn Xa and Ya. L1 makes the sticks move the 3D view and R1 makes them turn the tool. The triggers zoom, D-pad up/down changes
+the step size, D-pad left/right turns Za, and Options/Menu is ABORT.
+
+Create/View/− clears the target, and pressing the right stick (R3) starts the move to it, as **Press for me** does. It starts
+only while no stick or button is moving anything, the robot stands still and the app's window is not hidden; the Move tab says
+why if it does not start. Both are called **Clear** and **Go** in the list, so you can put them on other buttons.
+
+After changing between these, or after a press was refused, return the stick to the middle
+before it jogs again. The controller also works while Discord has the focus.
+
+The **Bindings** row keeps different sets of bindings. Type a name and press **Save**; the list switches between the saved sets
+and **Default**. **Export…** writes the current bindings to a file that others can **Import…**. An import is added to the list and
+used at once, and never replaces a saved set. **Undo** takes back the last switch, save, delete or import. A set holds what the
+buttons and sticks do, not the threshold or the other settings. The file dialog comes from the desktop's portal. Without one,
+exports go to `~/.config/r08-twin/bindings/`, and a file can be dropped onto the Controller tab where the desktop supports that.
+
+Touchpad and Mute need SDL's direct access to the controller, which needs the udev rules that come with Steam
+(`steam-devices` or `game-devices-udev`).
+
+## Settings
+
+Settings are in `~/.config/r08-twin/`. Regions
+are pixels of the shared picture, so mark them again if you share something else than before. A stream read through Discord
+has its own regions, which stay valid when Discord changes the quality.
+
+## Code
+
+| File | Job |
+|---|---|
+| `kinematics.rs` | Forward and inverse kinematics |
+| `planner.rs` | Fewest presses to a target, large steps and the furthest axis first |
+| `imgproc.rs`, `digits.rs` | Digit reader |
+| `reader.rs` | Frames to an accepted pose: cell confirmation and speed gate |
+| `limits.rs` | Joint limits: warnings, and plans that stay away from them |
+| `latency.rs` | Measures the stream's delay, and how long to wait because of it |
+| `guide.rs` | Carries out a plan and verifies it. No I/O |
+| `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |
+| `chat.rs` | Chat from Discord, and positions named in it |
+| `core.rs` | Background threads that tie these together |
+| `capture.rs`, `x11.rs` | Screen share through the portal and PipeWire, or from the X server |
+| `cloth.rs` | The tarp over the turntable, as a cloth simulation that sleeps while the arm stands still |
+| `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
+| `bindings.rs` | Saved sets of controller bindings, and their files |
+| `gamepad.rs`, `pad_view.rs` | Game controller, and the page with its picture |
+| `desktop.rs` | The app's icon and menu entry |
+| `sim.rs` | Pretend robot for `--sim` and tests |
+
+```bash
+cargo test
+cargo test --lib -- --ignored   # live capture; needs PipeWire, an X server and gst-launch-1.0
+```
+
+```bash
+node --test equicord-plugin/test/
+```
+
+`tests/golden.rs` compares kinematics and digit reading with numbers from the original Python app, kept in
+`tests/fixtures`. The app is on the `python-original` branch; the script that made the numbers, `rust/tests/gen_golden.py`,
+went with it and is in the history before the Python code was removed.
+
+The decals and covers on the model are the meshes in `assets/robot`, traced and estimated from photos of the robot. If the
+covers change, edit `assets/robot/make.py` and run `python3 assets/robot/make.py` (needs
+numpy, scipy and opencv-python), then build again. The tarp is simulated in `src/cloth.rs`, where its size and stiffness are; after
+changing them, run `cargo test --release drop_the_sheet -- --ignored` to drape it anew.
