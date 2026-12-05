@@ -5,6 +5,12 @@ target pose, and checks every move against the read-out. A small Equicord plugin
 
 > **Warning:** it only works with the **Excessive Overkill robot stream**.
 
+> **Experimental:** this is the `features` branch, the work-in-progress branch. It has features that are not tested yet
+> and may change or not work: routes through waypoints, export and import of waypoints and objects, warnings about numbers
+> the reader is unsure of, copy diagnostics, backup and restore, and copy and paste. Do not rely on it to move the robot. The
+> tested version is on [`main`](https://github.com/benjimonjo/r08-twin-linux) and in the
+> [releases](https://github.com/benjimonjo/r08-twin-linux/releases); features move there once they have been tested.
+
 ## Install
 
 It runs on x86-64 Linux from Debian 13 and Ubuntu 24.04 on, and on Fedora, openSUSE, Arch and the like. Each
@@ -18,9 +24,9 @@ It runs on x86-64 Linux from Debian 13 and Ubuntu 24.04 on, and on Fedora, openS
 | Arch, CachyOS, Manjaro | `r08-twin-VERSION-x86_64.pkg.tar.zst` | `sudo pacman -U ./r08-twin-*.pkg.tar.zst` |
 | Anything else | `R08_Twin-VERSION-x86_64.AppImage` | `chmod +x R08_Twin-*.AppImage`, then start it |
 
-A package installs `r08-twin` for everybody, with its menu entry, and brings PipeWire and a font with it. The app tells you
-when a new release is out and can install it itself (see [Updates](#updates)); you can also install the next release's package
-the same way. The packages are not signed and come from no distribution's repository.
+A package installs `r08-twin` for everybody, with its menu entry, and brings PipeWire and a font with it. From version 0.1.5
+on, the app tells you when a new release is out and can install it itself (see [Updates](#updates)); you can also install the
+next release's package the same way. The packages are not signed and come from no distribution's repository.
 
 The AppImage needs PipeWire, which every current desktop has, and FUSE to start by double-click; without FUSE, start it with
 `--appimage-extract-and-run`. `./R08_Twin-*.AppImage --install` adds it to the menu; do that again after moving the file.
@@ -306,6 +312,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `diagnostics.rs` | The report that **Copy diagnostics** copies |
 | `gamepad.rs`, `pad_view.rs` | Game controller, and the page with its picture |
 | `desktop.rs` | The app's icon and menu entry |
+| `update.rs` | Finds, downloads, checks and installs new releases |
 | `sim.rs` | Pretend robot for `--sim` and tests |
 
 ```bash
