@@ -7,7 +7,7 @@ target pose, and checks every move against the read-out. A small Equicord plugin
 
 ## Install
 
-It runs on x86-64 Linux from Debian 12 and Ubuntu 22.04 on, and on Fedora, openSUSE, Arch and the like. Each
+It runs on x86-64 Linux from Debian 13 and Ubuntu 24.04 on, and on Fedora, openSUSE, Arch and the like. Each
 [release](https://github.com/benjimonjo/r08-twin-linux/releases/latest) has a package for your distribution:
 
 | Distribution | Download | Install with |
@@ -56,16 +56,16 @@ distribution's is too old) and:
 | Debian 13, recent Ubuntu | `sudo apt install build-essential clang pkg-config libpipewire-0.3-dev libsdl3-dev` |
 | openSUSE | `sudo zypper install gcc clang pkgconf pipewire-devel SDL3-devel` |
 
-Without an SDL 3 package (Debian 12, Ubuntu 24.04 and older), build SDL 3 into the program instead, which needs `cmake`
+Without an SDL 3 package (Ubuntu 24.04 and older), build SDL 3 into the program instead, which needs `cmake`
 and `libudev-dev` in place of the SDL 3 package: `cargo build --release --features static-sdl`. The release packages are built
 that way. To *run* the program, only the PipeWire library is needed then, and the DejaVu Sans or Liberation Sans font, which
 the digit reader starts from; GStreamer is not.
 
 ### Finished builds
 
-GitHub builds the program on Ubuntu 22.04, so that it runs on every newer distribution, and makes all the packages above
+GitHub builds the program on Ubuntu 24.04, so that it runs on every newer distribution, and makes all the packages above
 from it (`packaging/package.sh`, and `packaging/arch/PKGBUILD` for Arch). Each package is then installed and started on a
-fresh Debian 12 and 13, Ubuntu 22.04 and 26.04, Fedora, openSUSE Tumbleweed and Arch (`.github/workflows/build.yml`). The
+fresh Debian 13, Ubuntu 24.04 and 26.04, Fedora, openSUSE Tumbleweed and Arch (`.github/workflows/build.yml`). The
 packages of every push are on the run's page under **Actions**; `sh install.sh --file PACKAGE.tar.gz` installs the tarball.
 
 To publish a release, set the version in `Cargo.toml`, build once so that `Cargo.lock` follows, commit, and push a tag with the

@@ -18,9 +18,10 @@ concurrency:
 jobs:
   build:
     # An old distribution, so that the program runs on everything newer: its glibc is the oldest one needed. SDL 3 is
-    # built into the program, as old distributions have no package for it.
+    # built into the program, as older distributions have no package for it. Ubuntu 22.04 and Debian 12 are too old:
+    # the PipeWire bindings need PipeWire 1.0.
     runs-on: ubuntu-24.04
-    container: ubuntu:22.04
+    container: ubuntu:24.04
     timeout-minutes: 60
     steps:
       - name: Install build dependencies
@@ -59,7 +60,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-ubuntu-22.04-${{ hashFiles('Cargo.lock') }}
+          key: cargo-ubuntu-24.04-${{ hashFiles('Cargo.lock') }}
 
       - name: Check and test
         run: |
@@ -158,15 +159,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: debian:12
-            prepare: apt-get update && apt-get install -y desktop-file-utils
-            add: apt-get install -y ./r08-twin_*.deb
-            remove: apt-get remove -y r08-twin
           - image: debian:13
             prepare: apt-get update && apt-get install -y desktop-file-utils
             add: apt-get install -y ./r08-twin_*.deb
             remove: apt-get remove -y r08-twin
-          - image: ubuntu:22.04
+          - image: ubuntu:24.04
             prepare: apt-get update && apt-get install -y desktop-file-utils
             add: apt-get install -y ./r08-twin_*.deb
             remove: apt-get remove -y r08-twin
