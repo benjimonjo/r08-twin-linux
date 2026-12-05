@@ -3,6 +3,8 @@
 //! The model gets the request, the current pose, the mapped objects and, if it can see, a picture from the robot's camera.
 //! It only fills in pose numbers. It never chooses panel buttons, and nothing moves until the user starts the job.
 use crate::common::{AXES, Pose, Settings, Target, wrap180};
+use crate::kinematics::Joints;
+use crate::limits;
 use crate::objects::Object;
 use crate::reader::Frame;
 use anyhow::{Context, Result, bail};
@@ -93,6 +95,10 @@ const NOTE_LENGTH: usize = 300;
 /// Inches above an object for a target that was too low, and how far beside the object that counts.
 const CLEARANCE: f64 = 2.0;
 const BESIDE: f64 = 1.0;
+/// How often the model is asked again when its target is beyond the arm's limits.
+const RETRIES: usize = 2;
+/// Steps of halving when a target is pulled back towards the current pose to fit the limits.
+const PULL_BACK_STEPS: usize = 8;
 
 const SYSTEM: &str = r#"You help to position the tool of a large FANUC robot arm. Answer with JSON only:
 {"note": "one short sentence: what you aim at", "place": {...}, "move": {...}}
@@ -117,6 +123,9 @@ pub struct Scene {
     pub pose: Option<Pose>,
     pub objects: Vec<Object>,
     pub picture: Option<Arc<Frame>>,
+    /// The panel's step level and the joint angles a moment ago, to check the target the way Go would.
+    pub level: usize,
+    pub joints: Option<Joints>,
 }
 
 pub struct Suggestion {
@@ -200,32 +209,87 @@ pub fn suggest(prompt: &str, scene: &Scene, s: &Settings) -> Result<Suggestion> 
     if let Some(p) = picture {
         question["images"] = json!([p]);
     }
-    let mut body = json!({
-        "model": model, "stream": false, "format": "json",
-        "messages": [{"role": "system", "content": SYSTEM}, question],
-    });
-    if can.iter().flatten().any(|a| a == "thinking") {
-        body["think"] = json!(false);
-    }
-    let reply = agent(180)
-        .post(&s.ai_url)
-        .header("Content-Type", "application/json")
-        .send(body.to_string())
-        .map_err(|e| match e {
-            ureq::Error::StatusCode(404) => {
-                anyhow::anyhow!("the model {model} is not installed; get it with “ollama pull {model}”")
+    let mut messages = vec![json!({"role": "system", "content": SYSTEM}), question];
+    let thinks = can.iter().flatten().any(|a| a == "thinking");
+    let ask = |messages: &[Value]| -> Result<String> {
+        let mut body = json!({"model": model, "stream": false, "format": "json", "messages": messages});
+        if thinks {
+            body["think"] = json!(false);
+        }
+        let reply = agent(180)
+            .post(&s.ai_url)
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(404) => {
+                    anyhow::anyhow!("the model {model} is not installed; get it with “ollama pull {model}”")
+                }
+                e => anyhow::Error::new(e).context("the AI server did not answer properly"),
+            })?
+            .body_mut()
+            .read_to_string()?;
+        let reply: Value = serde_json::from_str(&reply).context("the AI server sent an invalid response")?;
+        Ok(reply["message"]["content"].as_str().context("the AI server's response has no text")?.to_owned())
+    };
+    let mut tries = 0;
+    loop {
+        let text = ask(&messages)?;
+        let mut target = parse(&text, scene.pose.as_ref())?;
+        let mut notes = vec![];
+        notes.extend(keep_above(&mut target, scene));
+        let Some(why) = beyond_limits(&target, scene, s) else {
+            if tries > 0 {
+                notes.insert(
+                    0,
+                    format!("It was asked again ({tries}×) because its answer was beyond the arm's limits."),
+                );
             }
-            e => anyhow::Error::new(e).context("the AI server did not answer properly"),
-        })?
-        .body_mut()
-        .read_to_string()?;
-    let reply: Value = serde_json::from_str(&reply).context("the AI server sent an invalid response")?;
-    let text = reply["message"]["content"].as_str().context("the AI server's response has no text")?;
-    let mut target = parse(text, scene.pose.as_ref())?;
-    if let Some(lifted) = keep_above(&mut target, scene) {
-        info = format!("{info} {lifted}").trim().to_owned();
+            return Ok(Suggestion { target, note: note(&text), info: [info, notes.join(" ")].join(" ").trim().into() });
+        };
+        if tries < RETRIES {
+            tries += 1;
+            messages.push(json!({"role": "assistant", "content": text}));
+            let again = format!(
+                "The arm cannot go there: {why} Answer again with a target it can reach, closer to current_pose."
+            );
+            messages.push(json!({"role": "user", "content": again}));
+            continue;
+        }
+        let Some(target) = pull_back(&target, scene, s) else {
+            bail!("it suggested a pose beyond the arm's limits, also when asked again: {why}");
+        };
+        notes.push(format!(
+            "Its answers were beyond the arm's limits ({why}), so the app took the nearest pose on the way there that \
+             is within them."
+        ));
+        return Ok(Suggestion { target, note: note(&text), info: [info, notes.join(" ")].join(" ").trim().into() });
     }
-    Ok(Suggestion { target, note: note(text), info })
+}
+
+/// Why Go would refuse this target, if it would: beyond reach or too close to a joint limit on the way.
+fn beyond_limits(target: &Target, scene: &Scene, s: &Settings) -> Option<String> {
+    let pose = scene.pose.as_ref()?;
+    let s = Settings { limit_stop: true, ..s.clone() };
+    limits::plan(pose, target, scene.level, &s, scene.joints.as_ref()).check?.stop
+}
+
+/// The farthest point from the current pose towards `target` that is within the limits, if any is worth moving to.
+fn pull_back(target: &Target, scene: &Scene, s: &Settings) -> Option<Target> {
+    let pose = scene.pose?;
+    let at = |f: f64| -> Target {
+        std::array::from_fn(|i| {
+            let to = target[i]?;
+            let d = if i < 3 { to - pose[i] } else { wrap180(to - pose[i]) };
+            let v = pose[i] + d * f;
+            Some((if i < 3 { v } else { wrap180(v) } * 100.0).round() / 100.0)
+        })
+    };
+    let (mut ok, mut bad) = (0.0, 1.0);
+    for _ in 0..PULL_BACK_STEPS {
+        let mid = (ok + bad) / 2.0;
+        if beyond_limits(&at(mid), scene, s).is_none() { ok = mid } else { bad = mid }
+    }
+    (ok > 0.0).then(|| at(ok))
 }
 
 /// Small models mix up above and below. Lift a target that is inside or under a mapped object, and say so.
@@ -331,6 +395,8 @@ mod tests {
             pose: Some([60.0, 0.0, -10.0, 180.0, 0.0, 0.0]),
             objects: vec![plate("Plate 1", 50.0, 20.0), plate("Plate 2", 40.0, -30.0)],
             picture: picture.map(Arc::new),
+            level: 2,
+            joints: None,
         };
         let questions =
             std::env::var("R08_AI_ASK").unwrap_or("raise the tool 10 inches|go 5 inches above Plate 2".into());
@@ -387,7 +453,13 @@ mod tests {
     fn suggestions_stay_out_of_mapped_objects() {
         let pts = vec![[50.0, 20.0, -20.0], [60.0, 20.0, -20.0], [50.0, 26.0, -20.0]];
         let plate = Object::Plate { name: "Table".into(), pts, thickness: 0.5 };
-        let scene = Scene { pose: Some([55.0, 0.0, -25.0, 180.0, 0.0, 0.0]), objects: vec![plate], picture: None };
+        let scene = Scene {
+            pose: Some([55.0, 0.0, -25.0, 180.0, 0.0, 0.0]),
+            objects: vec![plate],
+            picture: None,
+            level: 2,
+            joints: None,
+        };
         let check = |mut t: Target| (keep_above(&mut t, &scene).is_some(), t[2]);
         assert_eq!(check([None, Some(23.0), Some(-25.0), None, None, None]), (true, Some(-18.0)));
         assert_eq!(check([None, Some(23.0), None, None, None, None]), (true, Some(-18.0)), "keeps a low Z");
@@ -397,6 +469,14 @@ mod tests {
 
     /// A pretend Ollama that keeps what it was sent. `models`: name and abilities.
     fn pretend(models: &'static [(&'static str, &'static str)]) -> (Settings, Arc<Mutex<Vec<Value>>>) {
+        pretend_answers(models, &["{\"note\":\"up\\n it goes\",\"pose\":{\"Z\":-5}}"])
+    }
+
+    /// The same, answering the questions in turn with `answers`, and with the last one after that.
+    fn pretend_answers(
+        models: &'static [(&'static str, &'static str)],
+        answers: &'static [&'static str],
+    ) -> (Settings, Arc<Mutex<Vec<Value>>>) {
         use std::io::{Read, Write};
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/chat", server.local_addr().unwrap());
@@ -428,9 +508,12 @@ mod tests {
                 } else if head.contains("/api/show") {
                     let can = models.iter().find(|m| body["model"] == m.0).map_or("", |m| m.1);
                     json!({"capabilities": can.split(' ').collect::<Vec<_>>()})
+                } else if body.get("messages").is_none() {
+                    json!({})
                 } else {
-                    seen.lock().unwrap().push(body);
-                    json!({"message": {"content": "{\"note\":\"up\\n it goes\",\"pose\":{\"Z\":-5}}"}})
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(body);
+                    json!({"message": {"content": answers[(seen.len() - 1).min(answers.len() - 1)]}})
                 }
                 .to_string();
                 let _ =
@@ -448,6 +531,8 @@ mod tests {
             pose: Some([60.0, 0.0, -18.0, 180.0, 0.0, 0.0]),
             objects: vec![Object::Plate { name: "Table".into(), pts, thickness: 0.5 }],
             picture: Some(Arc::new(picture)),
+            level: 2,
+            joints: None,
         };
 
         let (s, chats) = pretend(&[("big", "completion vision"), ("small", "vision thinking"), ("text", "completion")]);
@@ -473,5 +558,39 @@ mod tests {
         let (s, chats) = pretend(&[("text", "completion")]);
         assert!(suggest("up", &scene, &s).unwrap().info.contains("without the camera"));
         assert!(chats.lock().unwrap()[0]["messages"][1].get("images").is_none());
+    }
+
+    #[test]
+    fn targets_beyond_the_limits_are_asked_again_or_pulled_back() {
+        let scene = Scene {
+            pose: Some([60.0, 0.0, -18.0, 180.0, 0.0, 0.0]),
+            objects: vec![],
+            picture: None,
+            level: 2,
+            joints: None,
+        };
+        let s = Settings::default();
+        assert!(beyond_limits(&[None, None, Some(-5.0), None, None, None], &scene, &s).is_none());
+        let far: Target = [Some(140.0), None, None, None, None, None];
+        assert!(beyond_limits(&far, &scene, &s).is_some(), "out of reach");
+
+        // Too far, then within reach on the second try.
+        let (s, chats) = pretend_answers(&[("text", "completion")], &[r#"{"place":{"X":140}}"#, r#"{"move":{"X":5}}"#]);
+        let a = suggest("far out", &scene, &s).unwrap();
+        assert_eq!(a.target[0], Some(65.0));
+        assert!(a.info.contains("asked again"), "{}", a.info);
+        let chats = chats.lock().unwrap();
+        let again = &chats[1]["messages"];
+        assert_eq!(again.as_array().unwrap().len(), 4, "the first answer and why it does not work");
+        assert!(again[3]["content"].as_str().unwrap().contains("cannot go there"), "{again}");
+
+        // Always too far: the nearest pose on the way that is within the limits.
+        let (s, chats) = pretend_answers(&[("text", "completion")], &[r#"{"place":{"X":140}}"#]);
+        let a = suggest("far out", &scene, &s).unwrap();
+        assert_eq!(chats.lock().unwrap().len(), 1 + RETRIES);
+        let x = a.target[0].unwrap();
+        assert!(x > 61.0 && x < 140.0, "{x}");
+        assert!(beyond_limits(&a.target, &scene, &Settings::default()).is_none());
+        assert!(a.info.contains("nearest pose"), "{}", a.info);
     }
 }

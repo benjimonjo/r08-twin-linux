@@ -289,7 +289,7 @@ async function vote(streamKey: string): Promise<string | undefined> {
     lastVote = Date.now();
     try {
         const index = await RestAPI.get({ url: `/guilds/${ROBOT_GUILD}/application-command-index` });
-        const found = findVote(index?.body?.application_commands);
+        const found = findVote(index?.body?.application_commands, index?.body?.applications);
         if (typeof found === "string") return found;
         const body = voteRequest(found.command, found.option, me, {
             guild: ROBOT_GUILD, channel, session: AuthenticationStore.getSessionId(),

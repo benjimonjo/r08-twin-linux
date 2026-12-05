@@ -1032,7 +1032,13 @@ impl App {
         self.ai_note.clear();
         let (tx, rx) = channel();
         let (prompt, s, ctx) = (self.ai_prompt.clone(), self.cfg.settings.clone(), ctx.clone());
-        let scene = ai::Scene { pose, objects: self.cfg.objects.clone(), picture };
+        let scene = ai::Scene {
+            pose,
+            objects: self.cfg.objects.clone(),
+            picture,
+            level: core.guide.panel.level,
+            joints: core.guide.joints,
+        };
         std::thread::spawn(move || {
             let _ = tx.send(ai::suggest(&prompt, &scene, &s));
             ctx.request_repaint();
@@ -1306,9 +1312,9 @@ impl App {
     fn window_bar(&mut self, ui: &mut Ui, core: &mut Core) {
         let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(10, 3));
         egui::Panel::top("window-bar").frame(frame).show(ui, |ui| {
-            chrome::drag_area(ui, ui.max_rect().expand(3.0));
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("R08 Twin").strong());
+            let bar = ui.max_rect().expand(3.0);
+            let buttons = ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new("R08 Twin").strong()).selectable(false));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if chrome::window_buttons(ui, true) {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1323,8 +1329,11 @@ impl App {
                     if ui.add(abort).on_hover_text("Stops the job and presses Abort on the panel").clicked() {
                         core.abort();
                     }
-                });
+                    ui.min_rect()
+                })
+                .inner
             });
+            chrome::drag_area(ui, bar, buttons.inner);
         });
     }
 
@@ -1343,13 +1352,16 @@ impl App {
             let mut close = ui.input(|i| i.viewport().close_requested());
             let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(10, 3));
             egui::Panel::top("settings-bar").frame(frame).show(ui, |ui| {
-                chrome::drag_area(ui, ui.max_rect().expand(3.0));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Settings").strong());
+                let bar = ui.max_rect().expand(3.0);
+                let buttons = ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new("Settings").strong()).selectable(false));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close |= chrome::window_buttons(ui, false);
-                    });
+                        ui.min_rect()
+                    })
+                    .inner
                 });
+                chrome::drag_area(ui, bar, buttons.inner);
             });
             egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(10)).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_tab(ui, core));

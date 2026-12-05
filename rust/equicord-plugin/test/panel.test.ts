@@ -106,4 +106,22 @@ test("finds /vote and builds its request", async () => {
     assert.match(String(findVote([{ id: "1", application_id: "2", version: "3", name: "vote", options: [] }])), /no option/);
     const found: any = findVote([{ id: "1", application_id: "2", version: "3", name: "vote", options: [{ type: 3, name: "target" }] }]);
     assert.equal(found.option.type, 3);
+    const cmd = (id: string, options?: { type: number; name: string; }[]) =>
+        ({ id, application_id: "2", version: "3", name: "vote", options });
+    // Another bot's /vote comes first.
+    const two: any = findVote([cmd("a", [{ type: 4, name: "days" }]), cmd("b", [{ type: 9, name: "target" }])]);
+    assert.deepEqual([two.command.id, two.option.type], ["b", 9]);
+    // The robot's bot first, even when the other one would fit too.
+    const apps = [{ id: "7", name: "InviteLogger" }, { id: "8", name: "R08" }];
+    const other = { ...cmd("x", [{ type: 6, name: "user" }]), application_id: "7" };
+    const robot = { ...cmd("r", [{ type: 6, name: "target" }]), application_id: "8" };
+    assert.equal((findVote([other, robot], apps) as any).command.id, "r");
+    const bare: any = findVote([cmd("c")]);
+    assert.deepEqual([bare.command.id, bare.option], ["c", { type: 6, name: "target" }]);
+    assert.match(String(findVote([cmd("d", [{ type: 4, name: "days" }])])), /days \(type 4\)/);
+    const { voteRequest } = await import("../r08Twin/vote.ts");
+    const where = { guild: "1", channel: "2", session: "s", nonce: "n" };
+    const value = (type: number) => voteRequest(cmd("e"), { type, name: "target" }, { id: "42", username: "me" }, where)
+        .data.options[0].value;
+    assert.deepEqual([value(6), value(9), value(3)], ["42", "42", "<@42>"]);
 });

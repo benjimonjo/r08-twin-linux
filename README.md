@@ -9,7 +9,58 @@ reference files.
 
 Reads the Position/Angle table off the stream, shows a live 3D twin, and guides you click-by-click on the jog panel.
 
-## Install & run
+## Rust app
+
+This branch also has a rewrite in Rust, in [`rust/`](rust/). It is one program with no Python, and it can read the
+stream and press the jog panel through a Discord plugin instead of screen sharing.
+
+> **Warning:** like the Python app, it only works with the **Excessive Overkill robot stream**.
+
+### Install the app
+
+```bash
+curl -fsSL https://github.com/benjimonjo/r08-twin-linux/releases/latest/download/install.sh | sh
+```
+
+This downloads the latest release, checks it, and installs it into `~/.local/share/r08-twin-rust`, with a menu entry and
+the command `r08-twin-rust` in `~/.local/bin`. If PipeWire, SDL 3 or the font is missing, it installs them, which asks for
+your password. It needs x86-64 and a recent distribution: Debian 13, Ubuntu 26.04, Fedora, openSUSE Tumbleweed, Arch or
+CachyOS.
+
+- **Update:** run the same command again.
+- **A particular version:** `curl -fsSL …/install.sh | sh -s -- v0.1.2`
+- **Remove** (keeps the settings): `curl -fsSL …/install.sh | sh -s -- --uninstall`
+
+### Install the Discord plugin (optional)
+
+With the plugin, the app reads the stream inside Discord (no screen sharing, and Discord may be covered), outlines the
+next button, and can press the buttons for you. It needs [Equicord](https://github.com/Equicord/Equicord) built from source,
+plus Git, Node.js and pnpm.
+
+```bash
+git clone https://github.com/Equicord/Equicord ~/Equicord
+cd path/to/r08-twin-linux/rust
+./equicord-plugin/install.sh       # copies the plugin into ~/Equicord and builds it; run again to update
+cd ~/Equicord && pnpm inject       # once, if Discord does not use this Equicord yet
+```
+
+Then quit Discord completely, start it again, and enable **R08Twin** under Equicord → Plugins. Details, settings and the
+use of several Discord accounts are in [`rust/equicord-plugin/README.md`](rust/equicord-plugin/README.md).
+
+### Build it yourself
+
+```bash
+cd rust
+cargo run --release -- --sim       # try it with a pretend robot; nothing is sent anywhere
+cargo run --release                # the real thing
+cargo run --release -- --install   # add it to the desktop's menu
+```
+
+Building needs Rust 1.95 or newer and, for example on Arch or CachyOS,
+`sudo pacman -S --needed base-devel clang pipewire sdl3`. The packages for other distributions, and how to use the app,
+are in [`rust/README.md`](rust/README.md).
+
+## Install & run (Python app)
 
 R08-twin-linux currently targets Linux, with the native Qt frontend used on
 Wayland sessions.

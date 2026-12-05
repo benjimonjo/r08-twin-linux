@@ -168,7 +168,10 @@ camera** it also gets one picture of the robot stream. That needs a model that c
 model in the settings cannot, the smallest installed one that can answers instead, and the Log tab says so. The picture goes to the AI
 address in the settings, which is your own computer unless you change it.
 
-It only fills in the target fields. The app does the sums, and lifts a target that is below the top of a mapped object. The model
+It only fills in the target fields. The app does the sums, and lifts a target that is below the top of a mapped object. It also
+checks the target the way Go does: if the arm cannot reach it, or would come too close to a joint limit on the way, the model
+is told why and asked again, up to twice. If its answer is still beyond the limits, the app takes the farthest pose towards it
+that is within them, and says so under the suggestion. The model
 can still be wrong, above all about things that are only in the picture, as the camera is not calibrated. Check the numbers and the
 3D view before you start.
 

@@ -48,15 +48,48 @@ fn button(ui: &mut Ui, icon: Icon, tip: &str) -> bool {
     resp.on_hover_text(tip).clicked()
 }
 
-/// The bar's background: drag to move the window, double-click to maximise. Call this first in the bar, with the
-/// bar's whole rectangle, so that the widgets drawn on top of it get their clicks first.
-pub fn drag_area(ui: &mut Ui, rect: Rect) {
-    let resp = ui.interact(rect, ui.scope_id().with("drag-window"), Sense::click_and_drag());
-    let maximised = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-    if resp.double_clicked() {
-        ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximised));
-    } else if resp.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+/// How far the pointer moves with the button down before the window follows it.
+const DRAG_START: f32 = 3.0;
+
+/// The bar: drag it to move the window, double-click it to maximise. Call this after the bar's widgets, with the bar's
+/// whole rectangle and the rectangle of its buttons. It reads the pointer itself instead of being a widget, so that no
+/// layout inside the bar can take a press away from it.
+pub fn drag_area(ui: &mut Ui, rect: Rect, buttons: Rect) {
+    let id = ui.scope_id().with("drag-window");
+    let (pos, pressed, down, released, double, maximised, window) = ui.input(|i| {
+        (
+            i.pointer.interact_pos(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.button_double_clicked(egui::PointerButton::Primary),
+            i.viewport().maximized.unwrap_or(false),
+            i.viewport_rect(),
+        )
+    });
+    let on_bar = |p: egui::Pos2| {
+        rect.contains(p)
+            && !buttons.contains(p)
+            && (maximised || window.shrink(EDGE).contains(p))
+            && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+    };
+    let armed: Option<egui::Pos2> = ui.data(|d| d.get_temp(id));
+    match pos {
+        Some(p) if double && on_bar(p) => {
+            ui.data_mut(|d| d.remove::<egui::Pos2>(id));
+            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximised));
+        }
+        Some(p) if pressed && on_bar(p) => ui.data_mut(|d| {
+            d.insert_temp(id, p);
+        }),
+        Some(p) if down && armed.is_some_and(|a| a.distance(p) >= DRAG_START) => {
+            ui.data_mut(|d| d.remove::<egui::Pos2>(id));
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        _ if released || !down => ui.data_mut(|d| {
+            d.remove::<egui::Pos2>(id);
+        }),
+        _ => {}
     }
 }
 
@@ -123,3 +156,72 @@ pub fn cog(ui: &mut Ui, tip: &str) -> bool {
     p.circle_filled(c, 1.6, color);
     resp.on_hover_text(tip).clicked()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, RawInput, pos2};
+
+    /// A bar like the app's, with a wide empty middle, in a window 1200 wide. Returns the commands of each frame.
+    fn run(frames: &[Vec<Event>]) -> Vec<Vec<ViewportCommand>> {
+        let ctx = egui::Context::default();
+        let mut out = vec![];
+        for (n, events) in frames.iter().enumerate() {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+                events: events.clone(),
+                time: Some(n as f64 * 0.016),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                egui::Panel::top("bar").show_inside(ui, |ui| {
+                    let bar = ui.max_rect().expand(3.0);
+                    let buttons = ui.horizontal(|ui| {
+                        ui.add(egui::Label::new("R08 Twin").selectable(false));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            window_buttons(ui, true);
+                            let _ = ui.button("ABORT");
+                            ui.min_rect()
+                        })
+                        .inner
+                    });
+                    drag_area(ui, bar, buttons.inner);
+                });
+            });
+            let cmds = output.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
+            out.push(cmds);
+        }
+        out
+    }
+
+    fn drag_from(x: f32, y: f32) -> Vec<Vec<ViewportCommand>> {
+        let press = |pressed| Event::PointerButton {
+            pos: pos2(x, y),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        run(&[
+            vec![Event::PointerMoved(pos2(x, y))],
+            vec![press(true)],
+            vec![Event::PointerMoved(pos2(x + 2.0, y + 1.0))],
+            vec![Event::PointerMoved(pos2(x + 20.0, y + 4.0))],
+            vec![Event::PointerMoved(pos2(x + 40.0, y + 8.0))],
+        ])
+    }
+
+    fn drags(x: f32, y: f32) -> bool {
+        drag_from(x, y).iter().flatten().any(|c| *c == ViewportCommand::StartDrag)
+    }
+
+    #[test]
+    fn the_whole_bar_moves_the_window_but_not_its_buttons() {
+        for x in [30.0, 200.0, 450.0, 600.0, 800.0, 950.0] {
+            assert!(drags(x, 12.0), "at x {x}");
+        }
+        assert!(!drags(1185.0, 12.0), "the close button");
+        assert!(!drags(600.0, 400.0), "below the bar");
+        assert!(!drags(600.0, 2.0), "the top edge resizes");
+    }
+}
+
