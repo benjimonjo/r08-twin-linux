@@ -2059,17 +2059,33 @@ impl App {
                             let text = pose.map_or("–".into(), |p| {
                                 format!("{}{}", fmt_axis(i, p[i]), if i < 3 { "" } else { "°" })
                             });
-                            ui.label(RichText::new(text).size(20.0).monospace().color(if fresh {
-                                TEXT
-                            } else {
-                                MUTED
-                            }));
+                            let doubtful = fresh && core.obs.doubtful[i];
+                            let color = match (fresh, doubtful) {
+                                (false, _) => MUTED,
+                                (_, true) => AMBER,
+                                _ => TEXT,
+                            };
+                            let shown = ui.label(RichText::new(text).size(20.0).monospace().color(color));
+                            if doubtful {
+                                let reads = core.obs.raw.split(" | ").nth(i).unwrap_or("").to_owned();
+                                shown.on_hover_text(format!(
+                                    "Not sure of this number: the stream reads “{reads}” and it has not settled. If \
+                                     it stays like this, teach the digits in Setup."
+                                ));
+                            }
                         });
                         if i == 2 {
                             ui.end_row();
                         }
                     }
                 });
+                if core.obs.held > 0 && now - core.obs.held_at < 3.0 {
+                    ui.colored_label(AMBER, "Ignored a reading that jumped further than the robot can move.")
+                        .on_hover_text(format!(
+                            "{} readings held back so far. A jump that is read three times in a row is believed.",
+                            core.obs.held
+                        ));
+                }
                 if let Some(n) = core.near_limit.filter(|_| pose.is_some()) {
                     let color = if n.margin < core.settings.limit_margin { RED } else { AMBER };
                     ui.colored_label(color, format!("Joint limit: {}", n.text()));

@@ -14,6 +14,8 @@ const GATE_CONFIRM: u32 = 3;
 const CHANGED_FRACTION: f64 = 0.012;
 const FORCE_REREAD_S: f64 = 3.0;
 const MAX_FAILS: u32 = 4;
+/// A number that is still not confirmed after this long (s) is shown as doubtful.
+const DOUBT_AFTER: f64 = 1.5;
 /// Two readings in a row this close (inches, degrees) can be a number that is changing.
 const NEAR: (f64, f64) = (2.5, 8.0);
 
@@ -104,10 +106,17 @@ pub struct CellState {
     candidate: Option<f64>,
     fails: u32,
     last_read: f64,
+    /// Since when a reading has waited to be confirmed.
+    unconfirmed_since: Option<f64>,
     pub text: String,
 }
 
 impl CellState {
+    /// No number, numbers that keep failing, or readings that do not settle on one value.
+    pub fn doubtful(&self, now: f64) -> bool {
+        self.value.is_none() || self.fails >= 2 || self.unconfirmed_since.is_some_and(|t| now - t > DOUBT_AFTER)
+    }
+
     /// Feed one picture of cell `i`. Digits are only read when the picture changed or something is unconfirmed.
     pub fn update(&mut self, i: usize, gray: &Gray, now: f64, bank: &mut DigitBank, self_learn: bool) {
         let mask = otsu_mask(gray);
@@ -154,14 +163,17 @@ impl CellState {
         if same(self.value) {
             self.candidate = None;
         } else if same(self.candidate) {
-            (self.value, self.candidate) = (Some(v), None);
+            (self.value, self.candidate, self.unconfirmed_since) = (Some(v), None, None);
             return true;
         } else if self.value.is_none() && self.candidate.is_some_and(|c| axis_delta(i, c, v).abs() <= near) {
             // Lost while the robot moves: no number would come twice until it stops.
             (self.value, self.candidate) = (Some(v), None);
         } else {
             self.candidate = Some(v);
+            self.unconfirmed_since.get_or_insert(self.last_read);
+            return false;
         }
+        self.unconfirmed_since = None;
         false
     }
 }
@@ -228,6 +240,11 @@ pub struct Observation {
     /// Step size shown on the panel and when it was seen.
     pub step: Option<(usize, f64)>,
     pub raw: String,
+    /// Axes whose number the reader is not sure of.
+    pub doubtful: [bool; 6],
+    /// Poses held back because they jumped further than the robot can move, and when the last one was.
+    pub held: u32,
+    pub held_at: f64,
 }
 
 impl Observation {
@@ -277,11 +294,15 @@ impl TableReader {
             self.cells[i].update(i, cell, now, bank, self_learn);
         }
         obs.raw = self.cells.each_ref().map(|c| c.text.as_str()).join(" | ");
+        obs.doubtful = self.cells.each_ref().map(|c| c.doubtful(now));
         let values: Vec<f64> = self.cells.iter().filter_map(|c| c.value).collect();
-        if let Ok(pose) = Pose::try_from(values)
-            && self.gate.offer(pose, now)
-        {
-            obs.set_pose(pose, now);
+        if let Ok(pose) = Pose::try_from(values) {
+            if self.gate.offer(pose, now) {
+                obs.set_pose(pose, now);
+            } else {
+                obs.held += 1;
+                obs.held_at = now;
+            }
         }
     }
 }
@@ -329,6 +350,25 @@ mod tests {
         assert_eq!(obs.pose, None, "one scan is not enough");
         reader.scan(&frame, &table, None, 0.1, &mut bank, false, &mut obs);
         assert_eq!(obs.pose, Some([80.7, 27.0, -29.3, -158.0, -29.0, 64.0]));
+    }
+
+    #[test]
+    fn a_number_that_does_not_settle_is_doubtful() {
+        let mut c = CellState::default();
+        assert!(c.doubtful(0.0), "nothing read yet");
+        c.last_read = 0.0;
+        c.accept(0, 10.0);
+        c.accept(0, 10.0);
+        assert!(!c.doubtful(0.1));
+        // A misread that flickers between two numbers is never confirmed.
+        for (i, v) in [18.0, 19.0, 18.5, 19.5].into_iter().enumerate() {
+            c.last_read = 0.5 * (i + 1) as f64;
+            c.accept(0, v);
+        }
+        assert_eq!(c.value, Some(10.0));
+        assert!(c.doubtful(2.2));
+        c.accept(0, 10.0);
+        assert!(!c.doubtful(2.3), "back to the confirmed number");
     }
 
     #[test]
