@@ -5,6 +5,10 @@ target pose, and checks every move against the read-out. A small Equicord plugin
 
 > **Warning:** it only works with the **Excessive Overkill robot stream**.
 
+This is the tested version. New features that are still being tried out are on the
+[`features` branch](https://github.com/benjimonjo/r08-twin-linux/tree/features), the work-in-progress branch; they come here
+once they have been tested.
+
 ## Install
 
 It runs on x86-64 Linux from Debian 13 and Ubuntu 24.04 on, and on Fedora, openSUSE, Arch and the like. Each
