@@ -252,7 +252,7 @@ impl Release {
 
     pub fn file_for(&self, install: &Install) -> Option<&Asset> {
         let suffix = install.suffix()?;
-        self.assets.iter().find(|a| a.name.ends_with(suffix) && a.name.contains(&self.tag[1..]))
+        self.assets.iter().find(|a| a.name.ends_with(suffix) && a.name.contains(&self.label()))
     }
 
     pub fn label(&self) -> String {
