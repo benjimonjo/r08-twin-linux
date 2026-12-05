@@ -111,11 +111,11 @@ pub fn add(sets: &mut Vec<Bindings>, mut b: Bindings) -> String {
 
 pub type Done = files::Done<Bindings>;
 
-const KIND: files::Kind = files::Kind { what: "Controller bindings", fallback_name: "bindings" };
+const KIND: files::Kind = files::Kind { what: "Controller bindings", fallback_name: "bindings", ext: "json" };
 
 /// Ask where to save the set. Without a file dialog it goes into `fallback`. Blocks until the user has answered.
 pub fn export(b: &Bindings, fallback: &Path) -> Result<Done> {
-    files::save(&KIND, &b.name, &b.to_json(), fallback)
+    files::save(&KIND, &b.name, b.to_json().as_bytes(), fallback)
 }
 
 /// Ask for a file and read it. Blocks until the user has answered.
@@ -196,7 +196,7 @@ mod tests {
     fn a_set_survives_its_file() {
         let dir = std::env::temp_dir().join(format!("r08-bindings-{}", std::process::id()));
         let b = Bindings::of(&mine(), "Pad");
-        let path = files::save_in(&b.name, "bindings", &b.to_json(), &dir).unwrap();
+        let path = files::save_in(&KIND, &b.name, b.to_json().as_bytes(), &dir).unwrap();
         assert_eq!(read(&path).unwrap(), b);
         std::fs::write(dir.join("big.json"), vec![b' '; 100_000]).unwrap();
         assert!(read(&dir.join("big.json")).is_err());

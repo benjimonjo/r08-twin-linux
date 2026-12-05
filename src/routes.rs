@@ -181,11 +181,11 @@ impl Setup {
     }
 }
 
-const KIND: files::Kind = files::Kind { what: "Waypoints and objects", fallback_name: "r08-setup" };
+const KIND: files::Kind = files::Kind { what: "Waypoints and objects", fallback_name: "r08-setup", ext: "json" };
 
 /// Ask where to save `setup`. Without a file dialog it goes into `fallback`. Blocks until the user has answered.
 pub fn export(setup: &Setup, fallback: &Path) -> Result<files::Done<Setup>> {
-    files::save(&KIND, "R08 setup", &setup.to_json(), fallback)
+    files::save(&KIND, "R08 setup", setup.to_json().as_bytes(), fallback)
 }
 
 /// Ask for a file and read it. Blocks until the user has answered.

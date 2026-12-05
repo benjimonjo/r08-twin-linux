@@ -90,16 +90,18 @@ impl Config {
     pub fn load(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join("config.json");
         match std::fs::read(&path) {
-            Ok(b) => {
-                let mut c: Self =
-                    serde_json::from_slice(&b).with_context(|| format!("{} is damaged", path.display()))?;
-                c.pad.upgrade();
-                c.level = c.level.min(crate::common::STEP_LEVELS.len() - 1);
-                Ok(Some(c))
-            }
+            Ok(b) => Self::from_json(&b).with_context(|| format!("{} is damaged", path.display())).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
         }
+    }
+
+    /// A config as `save` writes it, brought up to date.
+    pub fn from_json(data: &[u8]) -> Result<Self> {
+        let mut c: Self = serde_json::from_slice(data)?;
+        c.pad.upgrade();
+        c.level = c.level.min(crate::common::STEP_LEVELS.len() - 1);
+        Ok(c)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {

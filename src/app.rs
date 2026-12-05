@@ -1,4 +1,5 @@
 //! The window.
+use crate::backup::{self, Backup};
 use crate::bindings::{self, Bindings};
 use crate::capture::{Capture, CaptureState, Source};
 use crate::chrome;
@@ -175,6 +176,11 @@ pub struct App {
     pad_file: Option<Receiver<anyhow::Result<bindings::Done>>>,
 
     updater: Updater,
+    backup_file: Option<Receiver<anyhow::Result<files::Done<Backup>>>>,
+    /// A backup that was opened, waiting for the user to confirm the restore.
+    backup_open: Option<Backup>,
+    /// What happened to the last backup or restore, and whether it went well.
+    backup_note: (String, bool),
     /// When the diagnostics were last copied, to say so for a moment.
     copied_at: f64,
 }
@@ -318,6 +324,9 @@ impl App {
             pad_undo: None,
             pad_file: None,
             updater: Updater::new(Install::detect()),
+            backup_file: None,
+            backup_open: None,
+            backup_note: Default::default(),
             copied_at: f64::NEG_INFINITY,
         })
     }
@@ -1700,6 +1709,92 @@ impl App {
         b
     }
 
+    /// Save everything in one file, and bring it back from one.
+    fn backup_card(&mut self, ui: &mut Ui, core: &Core) {
+        let got = self.backup_file.as_ref().and_then(|r| r.try_recv().ok());
+        if got.is_some() {
+            self.backup_file = None;
+        }
+        match got {
+            Some(Ok(files::Done::Saved(path))) => self.backup_note = (format!("Backed up to {}", path.display()), true),
+            Some(Ok(files::Done::Opened(b))) => self.backup_open = Some(*b),
+            Some(Ok(files::Done::Cancelled)) | None => {}
+            Some(Err(e)) => self.backup_note = (format!("That did not work: {e:#}."), false),
+        }
+        card(ui, "Backup", |ui| {
+            ui.label(
+                RichText::new(
+                    "One file with all settings, waypoints, routes, mapped objects, controller bindings and learned digits.",
+                )
+                .color(MUTED)
+                .size(12.0),
+            );
+            let Some(dir) = self.dir.clone() else {
+                ui.colored_label(AMBER, "The settings cannot be saved now (see Log), so there is nothing to back up.");
+                return;
+            };
+            if let Some(b) = &self.backup_open {
+                ui.label(format!("This backup was made on {} by R08 Twin {}.", date(b.made), b.app));
+                ui.label(
+                    "Restoring replaces everything listed above and restarts the app. What is there now is kept as a \
+                     backup in the settings folder first.",
+                );
+                let (mut restore, mut cancel) = (false, false);
+                ui.horizontal(|ui| {
+                    restore = ui
+                        .add_enabled(!core.guide.active(), primary("Restore and restart"))
+                        .on_disabled_hover_text("Finish or cancel the move first")
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+                if restore {
+                    let b = self.backup_open.take().unwrap();
+                    match backup::restore(&b, &self.cfg, &dir) {
+                        Ok(_) => {
+                            // Nothing in memory may be written over what was restored.
+                            self.dir = None;
+                            self.restart(ui.ctx());
+                        }
+                        Err(e) => self.backup_note = (format!("Nothing was restored: {e:#}."), false),
+                    }
+                }
+                if cancel {
+                    self.backup_open = None;
+                }
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                let idle = self.backup_file.is_none();
+                let ctx = ui.ctx().clone();
+                let mut start = |job: Box<dyn FnOnce() -> anyhow::Result<files::Done<Backup>> + Send>| {
+                    let (tx, rx) = channel();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        _ = tx.send(job());
+                        ctx.request_repaint();
+                    });
+                    self.backup_file = Some(rx);
+                };
+                if ui.add_enabled(idle, egui::Button::new("Back up…")).clicked() {
+                    // The learned digits on disk must be the latest.
+                    let saved = self.bank.lock().unwrap().save();
+                    match saved.and_then(|()| backup::make(&self.cfg, &dir)) {
+                        Ok(data) => {
+                            let fallback = dir.join("backups");
+                            start(Box::new(move || backup::export(data, &fallback)));
+                        }
+                        Err(e) => self.backup_note = (format!("That did not work: {e:#}."), false),
+                    }
+                }
+                if ui.add_enabled(idle, egui::Button::new("Restore…")).clicked() {
+                    start(Box::new(backup::import));
+                }
+                let (text, good) = &self.backup_note;
+                ui.label(RichText::new(text).color(if *good { MUTED } else { AMBER }).size(12.0));
+            });
+        });
+    }
+
     /// Version, updates and diagnostics, in the settings.
     fn updates_card(&mut self, ui: &mut Ui, core: &Core) {
         card(ui, "Updates", |ui| {
@@ -1980,6 +2075,7 @@ impl App {
             });
         });
 
+        self.backup_card(ui, core);
         self.updates_card(ui, core);
     }
 
@@ -2400,6 +2496,22 @@ fn plain(text: &str) -> String {
     text.replace("**", "").replace("__", "").replace('`', "")
 }
 
+/// A Unix time as a date and time in UTC.
+fn date(unix: u64) -> String {
+    // Days to a civil date, after Howard Hinnant's algorithm.
+    let (days, secs) = ((unix / 86_400) as i64, unix % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y}-{m:02}-{d:02} {:02}:{:02} UTC", secs / 3600, secs / 60 % 60)
+}
+
 /// How long ago a Unix time in milliseconds was.
 fn ago(ms: u64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -2459,4 +2571,14 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
 
 pub fn default_options() -> Options {
     Options { config_dir: config::dir(), ..Default::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dates() {
+        assert_eq!(super::date(0), "1970-01-01 00:00 UTC");
+        assert_eq!(super::date(1_796_559_600), "2026-12-06 12:20 UTC");
+        assert_eq!(super::date(951_782_400), "2000-02-29 00:00 UTC");
+    }
 }

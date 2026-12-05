@@ -272,6 +272,12 @@ Touchpad and Mute need SDL's direct access to the controller, which needs the ud
 
 ## Settings
 
+**Back up…** under **Backup** in the settings saves everything in one `.zip` file: the settings, waypoints, routes, mapped
+objects, controller bindings and learned digits. Take it to another computer, or keep it before trying something. **Restore…**
+opens such a file, says when it was made, and after **Restore and restart** replaces all of that and restarts the app (not
+while a move runs). What was there before is kept as a backup in `~/.config/r08-twin/backups`, so a restore can be undone the
+same way. The screen-share permission belongs to the desktop, so it is neither backed up nor replaced.
+
 Settings are in `~/.config/r08-twin/`. Regions
 are pixels of the shared picture, so mark them again if you share something else than before. A stream read through Discord
 has its own regions, which stay valid when Discord changes the quality.
@@ -294,6 +300,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `cloth.rs` | The tarp over the turntable, as a cloth simulation that sleeps while the arm stands still |
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
 | `bindings.rs` | Saved sets of controller bindings, and their files |
+| `backup.rs` | Backups of all settings and learned digits, and restoring them |
 | `routes.rs`, `files.rs` | Routes through waypoints, and the files that carry waypoints, routes, objects and bindings |
 | `update.rs` | Finds, downloads, checks and installs new releases |
 | `diagnostics.rs` | The report that **Copy diagnostics** copies |

@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod app;
+pub mod backup;
 pub mod bindings;
 pub mod bridge;
 pub mod capture;
