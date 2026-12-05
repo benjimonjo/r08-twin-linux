@@ -3,6 +3,8 @@ name = "r08-twin"
 version = "0.1.4"
 edition = "2024"
 description = "Live 3D twin and jog-panel guide for the R08 robot stream"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/benjimonjo/r08-twin-linux"
 
 [features]
 # Build SDL 3 into the program instead of using the system's, as the release packages do: then it runs on distributions
