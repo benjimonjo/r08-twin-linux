@@ -156,6 +156,8 @@ fn automatic_job_needs_permission_and_stops_on_disconnect() {
 #[test]
 fn plugin_and_app_agree_on_button_ids() {
     let ts = include_str!("../equicord-plugin/r08Twin/panel.ts");
+    assert!(ts.contains(&format!("ROBOT_GUILD = \"{}\"", r08_twin::votes::ROBOT_GUILD)), "same server");
+    let ts = include_str!("../equicord-plugin/r08Twin/panel.ts");
     let list = ts.split("BUTTON_IDS: ReadonlySet<string> = new Set([").nth(1).unwrap().split("]);").next().unwrap();
     let plugin: BTreeSet<&str> = list.split('"').skip(1).step_by(2).collect();
     let app: BTreeSet<&str> = r08_twin::panel::BUTTONS.iter().map(|(_, id)| *id).collect();
@@ -286,4 +288,166 @@ fn the_controller_starts_a_move_only_when_it_can() {
     core.stop_job();
     core.pad_go(&target, now());
     assert!(!core.guide.active() && core.guide.banner.1.contains("still moving"));
+}
+
+#[test]
+fn go_votes_first_when_nobody_has_voted() {
+    assert!(!Settings::default().vote_on_go, "off unless turned on");
+    let mut core = Core::new(Settings { vote_on_go: true, ..Default::default() }, 2);
+    core.bridge = Some(Bridge::start(0).unwrap());
+    let table = Region { left: 30, top: 30, width: 200, height: 60 };
+    let stream = DiscordStream {
+        key: "guild:990738288765698169:2:3".into(),
+        size: Some([866, 488]),
+        table: Some(table),
+        ..Default::default()
+    };
+    core.use_discord(&stream);
+    let mut ws = discord(core.bridge.as_ref().unwrap().port);
+    say(&mut ws, json!({"type": "status", "main": true, "can_press": true, "role": "yes", "text": "Step: 1 in / 2"}));
+    until(&mut core, |c| c.press_blocker().is_none());
+    let next = |ws: &mut Ws, kind: &str| loop {
+        let m = hear(ws);
+        if m["type"] == kind {
+            break m;
+        }
+    };
+    let region = [17, 368, 187, 64];
+    assert_eq!(next(&mut ws, "watch")["regions"], json!([[30, 30, 200, 60], region]));
+
+    // The Votes box: dark, a white heading, an orange line per voter.
+    let votes = |ws: &mut Ws, voters: bool| {
+        let [x, y, w, h] = region;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for row in 0..h {
+            for col in 0..w {
+                let rgb = match (x + col, y + row) {
+                    (85..140, 374..388) if col % 6 < 3 => [255, 255, 255],
+                    (28..140, 398..407) if voters && col % 5 < 2 => [240, 150, 40],
+                    _ => [30, 32, 35],
+                };
+                px[((row * w + col) * 4) as usize..][..4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        let head = [866, 488, 1, x as u32, y as u32, w as u32, h as u32].into_iter().flat_map(u32::to_le_bytes);
+        ws.send(Message::binary(head.chain(px).collect::<Vec<u8>>())).unwrap();
+    };
+    let target = [Some(62.0), None, None, None, None, None];
+    let now = r08_twin::common::clock;
+
+    votes(&mut ws, false);
+    until(&mut core, |c| c.capture.as_ref().unwrap().frame().is_some());
+    core.go(target, now());
+    assert!(!core.guide.active() && core.guide.banner.0 == "Press Go again" && core.vote_asked(now()));
+    core.go(target, now());
+    assert_eq!(next(&mut ws, "vote")["stream"], json!(stream.key));
+    assert_eq!(core.guide.banner.0, "Voting…");
+    core.go(target, now());
+    assert!(core.log.back().unwrap().text.contains("Already voting"));
+    say(&mut ws, json!({"type": "vote_result", "error": null}));
+    until(&mut core, |c| c.guide.banner.0 == "Voted");
+    assert!(!core.guide.active(), "gives the bot a moment to count the vote");
+    until(&mut core, |c| c.guide.active());
+    assert_eq!(core.guide.mode(), Mode::Auto);
+    core.stop_job();
+
+    // A refused vote starts nothing.
+    votes(&mut ws, false);
+    until(&mut core, |c| c.capture.as_ref().unwrap().frame().is_some());
+    core.go(target, now());
+    core.go(target, now());
+    next(&mut ws, "vote");
+    say(&mut ws, json!({"type": "vote_result", "error": "too soon after the last vote"}));
+    until(&mut core, |c| c.guide.banner.0 == "Not started");
+    assert!(core.guide.banner.1.contains("too soon") && !core.guide.active());
+
+    // Abort forgets a vote that is on its way, and its move.
+    core.go(target, now());
+    core.go(target, now());
+    next(&mut ws, "vote");
+    core.abort();
+    say(&mut ws, json!({"type": "vote_result", "error": null}));
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(2500) {
+        until(&mut core, |_| true);
+        assert!(!core.guide.active());
+    }
+
+    // Somebody has voted: Go starts at once.
+    votes(&mut ws, true);
+    std::thread::sleep(Duration::from_millis(100));
+    until(&mut core, |_| true);
+    core.go(target, now());
+    assert!(core.guide.active());
+    core.stop_job();
+
+    // Somebody else who can move the robot is in the voice chat: ask first, but there is nothing to vote.
+    let others = |names: Value| {
+        json!({"type": "status", "main": true, "can_press": true, "role": "yes", "text": "Step: 1 in / 2",
+            "streams": [{"key": "guild:990738288765698169:2:3", "controllers": names}]})
+    };
+    say(&mut ws, others(json!(["alice"])));
+    until(&mut core, |c| c.plugin.as_ref().unwrap().streams.len() == 1);
+    votes(&mut ws, true);
+    std::thread::sleep(Duration::from_millis(100));
+    until(&mut core, |_| true);
+    core.go(target, now());
+    assert!(
+        !core.guide.active() && core.guide.banner.1.starts_with("alice in the voice chat has the Stream Controller")
+    );
+    assert!(core.guide.banner.1.ends_with("start anyway."), "{}", core.guide.banner.1);
+    core.go(target, now());
+    assert!(core.guide.active(), "no vote needed");
+    core.stop_job();
+    // And both: one question, then the vote.
+    votes(&mut ws, false);
+    std::thread::sleep(Duration::from_millis(100));
+    until(&mut core, |_| true);
+    core.go(target, now());
+    assert!(core.guide.banner.1.contains("alice") && core.guide.banner.1.contains("Nobody has voted"));
+    core.go(target, now());
+    next(&mut ws, "vote");
+    core.abort();
+    say(&mut ws, others(json!([])));
+    until(&mut core, |c| c.plugin.as_ref().unwrap().streams[0].controllers.is_empty());
+
+    // Turned off: Go starts at once, too.
+    votes(&mut ws, false);
+    std::thread::sleep(Duration::from_millis(100));
+    core.settings.vote_on_go = false;
+    until(&mut core, |_| true);
+    core.go(target, now());
+    assert!(core.guide.active());
+}
+
+/// A port the system says is free now. Never the real 42808.
+fn free_port() -> u16 {
+    let b = Bridge::start(0).unwrap();
+    let p = b.port;
+    drop(b);
+    // Dropping the bridge frees the port at once.
+    std::net::TcpListener::bind(("127.0.0.1", p)).expect("the dropped bridge let its port go");
+    p
+}
+
+#[test]
+fn switching_the_port_switches_the_account() {
+    let (main_port, alt_port) = (free_port(), free_port());
+    let mut core = Core::new(Settings::default(), 2);
+    core.listen(main_port, 0.0);
+    let status =
+        |who: &str| json!({"type": "status", "main": true, "role": "yes", "text": "Step: 1 in", "account": who});
+
+    let mut main = discord(main_port);
+    say(&mut main, status("mymain"));
+    until(&mut core, |c| c.plugin.as_ref().is_some_and(|p| p.account == "mymain"));
+
+    core.listen(alt_port, 0.0);
+    assert!(core.plugin.is_none(), "the main account is let go");
+    assert!(main.read().map_or(true, |m| m.is_close()), "and its connection ends");
+    assert!(TcpStream::connect(("127.0.0.1", main_port)).is_err(), "nobody listens on the old port");
+
+    let mut alt = discord(alt_port);
+    say(&mut alt, status("myalt"));
+    until(&mut core, |c| c.plugin.as_ref().is_some_and(|p| p.account == "myalt"));
 }

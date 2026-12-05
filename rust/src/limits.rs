@@ -1,13 +1,13 @@
 //! Joint limits: how close a pose is to them, and plans that stay away from them.
 //!
-//! The joint angles are worked out from the read-out with the model, so they are estimates. J4 and J6 can be turned more
-//! than once and the read-out does not show how often: those two are only warned about, never a reason to stop.
+//! The joint angles are worked out from the read-out with the model, so they are estimates. J4 and J6 turn without end,
+//! so they have no limits here: no warning and no reason to stop.
 use crate::common::{Pose, Settings, Target, wrap180};
 use crate::kinematics::{self as k, Joints};
-use crate::planner::{Press, Variant, plan_presses, plan_variant, step_value};
+use crate::planner::{Press, Variant, plan_variant, step_value};
 
-/// Joints whose angle is certain enough to stop for.
-const CERTAIN: [usize; 4] = [0, 1, 2, 4];
+/// Joints that have limits. J4 and J6 turn without end.
+const LIMITED: [usize; 4] = [0, 1, 2, 4];
 /// The path of a press is checked at least this often (inches, degrees).
 const STRIDE: (f64, f64) = (2.0, 4.0);
 /// A joint this much closer to its limit than at the start counts as closer (degrees).
@@ -55,7 +55,8 @@ pub fn all(q: &Joints) -> [Near; 6] {
 
 /// The joint that is closest to a limit.
 pub fn nearest(q: &Joints) -> Near {
-    all(q).into_iter().min_by(|a, b| a.margin.total_cmp(&b.margin)).expect("there are six joints")
+    let all = all(q);
+    LIMITED.map(|i| all[i]).into_iter().min_by(|a, b| a.margin.total_cmp(&b.margin)).expect("there are joints")
 }
 
 /// What happens to the joints along a plan.
@@ -109,7 +110,7 @@ fn check(pose: &Pose, start: &Joints, plan: &[Press], s: &Settings) -> Check {
         for part in 1..=parts as usize {
             pose[axis] = from + size * if positive { 1.0 } else { -1.0 } * part as f64 / parts;
             let Some(next) = follow(&pose, &q) else {
-                let n = CERTAIN.map(|i| all(&q)[i]).into_iter().min_by(|a, b| a.margin.total_cmp(&b.margin)).unwrap();
+                let n = nearest(&q);
                 out.stop = Some(if n.margin < STUCK.max(s.limit_margin) {
                     format!("{} would take J{} to its limit of {:.0}°.", press.label(), n.joint + 1, n.limit)
                 } else {
@@ -119,13 +120,13 @@ fn check(pose: &Pose, start: &Joints, plan: &[Press], s: &Settings) -> Check {
             };
             q = next;
             let now = all(&q);
-            for n in now {
+            for n in LIMITED.map(|i| now[i]) {
                 if n.margin < out.nearest.margin {
                     out.nearest = n;
                 }
             }
             let over = |i: &usize| now[*i].margin < s.limit_margin && now[*i].margin < first[*i].margin - CLOSER;
-            if let Some(i) = CERTAIN.into_iter().find(over) {
+            if let Some(i) = LIMITED.into_iter().find(over) {
                 out.stop = Some(format!("{} would bring {}.", press.label(), now[i].text()));
                 return out;
             }
@@ -137,7 +138,19 @@ fn check(pose: &Pose, start: &Joints, plan: &[Press], s: &Settings) -> Check {
 /// Plan the presses to `target`. If the shortest way gets too close to a joint limit, look for another order of the
 /// presses that does not. `near` are the joint angles the robot had a moment ago.
 pub fn plan(pose: &Pose, target: &Target, level: usize, s: &Settings, near: Option<&Joints>) -> Plan {
-    let presses = plan_presses(pose, target, level, s);
+    plan_limited(pose, target, level, s, near, [0; 6])
+}
+
+/// The same, with each axis using steps no larger than `coarsest` (a step level; higher is smaller).
+pub fn plan_limited(
+    pose: &Pose,
+    target: &Target,
+    level: usize,
+    s: &Settings,
+    near: Option<&Joints>,
+    coarsest: [usize; 6],
+) -> Plan {
+    let presses = plan_variant(pose, target, level, s, Variant::USUAL.limited(coarsest));
     if presses.is_empty() {
         return Plan::default();
     }
@@ -148,7 +161,7 @@ pub fn plan(pose: &Pose, target: &Target, level: usize, s: &Settings, near: Opti
     let first = check(pose, &now.q, &presses, s);
     if first.stop.is_some() && s.limit_stop {
         for v in Variant::others() {
-            let other = plan_variant(pose, target, level, s, v);
+            let other = plan_variant(pose, target, level, s, v.limited(coarsest));
             let c = check(pose, &now.q, &other, s);
             if c.stop.is_none() {
                 return Plan { presses: other, check: Some(c) };
@@ -189,6 +202,25 @@ mod tests {
     }
 
     #[test]
+    fn j4_and_j6_turn_without_end() {
+        for turns in [-3.0, 2.0, 5.0] {
+            let q = deg([0.0, 10.0, -10.0, 360.0 * turns + 30.0, 20.0, 360.0 * turns - 40.0]);
+            let n = nearest(&q);
+            assert!(![3, 5].contains(&n.joint) && n.margin > 0.0, "{turns}: {}", n.text());
+            // The solver keeps them where they are instead of holding them to a range.
+            let fk = k::forward(&q);
+            let s = k::solve_from(&k::ToolTarget { position: fk.tip, rotation: fk.flange_rotation() }, &q);
+            assert!(s.reachable(), "{turns}");
+            for i in [3, 5] {
+                assert!((s.q[i] - q[i]).abs() < 1e-3, "{turns} J{}: {} vs {}", i + 1, s.q[i], q[i]);
+            }
+        }
+        // Many whole turns of Za are still planned and checked.
+        let p = plan(&HOME, &to(&[(5, 170.0)]), 0, &Settings::default(), Some(&deg([0.0, 0.0, 0.0, 0.0, 0.0, 1440.0])));
+        assert!(p.blocked(&Settings::default()).is_none());
+    }
+
+    #[test]
     fn ordinary_moves_are_not_in_the_way() {
         let s = Settings::default();
         for t in [
@@ -198,7 +230,7 @@ mod tests {
         ] {
             let p = plan(&HOME, &t, 2, &s, None);
             assert_eq!(p.check.as_ref().unwrap().stop, None, "{t:?}");
-            assert_eq!(p.presses, plan_presses(&HOME, &t, 2, &s), "the shortest plan");
+            assert_eq!(p.presses, crate::planner::plan_presses(&HOME, &t, 2, &s), "the shortest plan");
         }
     }
 

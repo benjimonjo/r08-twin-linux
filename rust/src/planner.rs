@@ -24,7 +24,8 @@ pub fn shows(level: usize, axis: usize) -> bool {
 
 /// Finest step size worth using for an axis. Turns are only shown in whole degrees, so they stop at the first step that
 /// gets within the tolerance: 2° for a tolerance of 1°. Smaller ones cost presses without a visible result.
-fn finest(axis: usize, tol: f64) -> usize {
+/// The smallest step size (as a level) an axis is planned with: turns use none the read-out cannot show.
+pub fn finest(axis: usize, tol: f64) -> usize {
     if axis < 3 {
         return N_LEVELS - 1;
     }
@@ -128,17 +129,27 @@ pub struct Variant {
     order: Option<[usize; 6]>,
     /// May a large step go past the target, if a smaller one back saves presses?
     overshoot: bool,
+    /// The largest step size (as a level) each axis may use. Higher levels are smaller steps.
+    coarsest: [usize; 6],
 }
 
 impl Variant {
-    const USUAL: Self = Self { order: None, overshoot: true };
+    pub const USUAL: Self = Self { order: None, overshoot: true, coarsest: [0; 6] };
+
+    /// The same, with steps no larger than `coarsest` allows.
+    pub fn limited(self, coarsest: [usize; 6]) -> Self {
+        Self { coarsest, ..self }
+    }
 
     /// All ways but the usual one.
     pub fn others() -> impl Iterator<Item = Self> {
         // As usual, X first, turns first, Y before X, turns first in reverse.
         let fixed = [[0, 1, 2, 3, 4, 5], [3, 4, 5, 0, 1, 2], [1, 0, 2, 3, 4, 5], [4, 3, 5, 2, 1, 0]];
         let orders = [None, Some(fixed[0]), Some(fixed[1]), Some(fixed[2]), Some(fixed[3])];
-        [true, false].into_iter().flat_map(move |overshoot| orders.map(|order| Self { order, overshoot })).skip(1)
+        [true, false]
+            .into_iter()
+            .flat_map(move |overshoot| orders.map(|order| Self { order, overshoot, coarsest: [0; 6] }))
+            .skip(1)
     }
 }
 
@@ -184,6 +195,7 @@ pub fn plan_variant(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
         let mut counts = Vec::new();
         for &(ax, d, slack) in &deltas {
             let fine = fine.min(finest(ax, tol(ax)));
+            let coarse = coarse.max(v.coarsest[ax]);
             if coarse > fine {
                 continue 'range;
             }

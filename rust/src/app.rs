@@ -1,6 +1,7 @@
 //! The window.
 use crate::bindings::{self, Bindings};
 use crate::capture::{Capture, CaptureState, Source};
+use crate::chrome;
 use crate::cloth::Cloth;
 use crate::common::*;
 use crate::config::{self, Config, DiscordStream, Waypoint};
@@ -16,7 +17,7 @@ use crate::pad_view::PadView;
 use crate::planner::{describe_plan, fmt_step, plan_presses};
 use crate::reader::{Frame, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
-use crate::{ai, bridge::Bridge, desktop, sim::Sim, x11};
+use crate::{ai, desktop, sim::Sim, x11};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
 use eframe::egui_glow;
 use std::path::PathBuf;
@@ -98,6 +99,10 @@ pub struct App {
     sheet: (Arc<Vec<Vertex>>, u64),
     camera: Camera,
     tab: Tab,
+    /// The settings window is open.
+    settings_open: bool,
+    /// The plugin port being typed in the settings, applied with Enter or "Use".
+    port_text: String,
 
     q_vis: Joints,
     q_speed: f64,
@@ -204,10 +209,7 @@ impl App {
             core.sim = Some(Sim::new(start, cfg.level));
             core.log(Level::Info, "Simulation: nothing is sent to the real robot.");
         } else {
-            match Bridge::start(cfg.settings.bridge_port) {
-                Ok(b) => core.bridge = Some(b),
-                Err(e) => core.log(Level::Bad, format!("The Discord plugin cannot connect: {e:#}")),
-            }
+            core.listen(cfg.settings.bridge_port, 0.0);
             if let Some(path) = &opts.image {
                 core.capture = Some(Capture::still(crate::capture::load_still(path)?));
             } else if let Some(s) = cfg.discord.as_ref().filter(|_| cfg.use_discord) {
@@ -246,6 +248,8 @@ impl App {
             cloth,
             camera: Camera::default(),
             tab: Tab::Move,
+            settings_open: false,
+            port_text: String::new(),
             q_vis: [0.0, 0.0, 0.0, 0.0, -0.6, 0.0],
             q_speed: 0.0,
             trail: vec![],
@@ -752,35 +756,6 @@ impl App {
                 );
             });
 
-            ui.horizontal(|ui| {
-                let s = &mut self.cfg.settings;
-                ui.label("Error timeout").on_hover_text(
-                    "How long the robot may take to start moving after a press, as seen on the stream, before that counts \
-                     as an error",
-                );
-                ui.selectable_value(&mut s.measure_delay, true, "Automatic")
-                    .on_hover_text("From the measured delay of the stream");
-                ui.selectable_value(&mut s.measure_delay, false, "Manual");
-                if s.measure_delay {
-                    let wait = core.latency.wait();
-                    let text = match core.latency.measured() {
-                        Some((d, _)) => format!("{wait:.1} s (stream delay {d:.1} s)"),
-                        None => format!("{wait:.0} s until a move is measured"),
-                    };
-                    ui.label(RichText::new(text).color(MUTED).size(12.0));
-                } else {
-                    ui.add(egui::DragValue::new(&mut s.motion_wait).range(1.0..=60.0).speed(0.1).suffix(" s"));
-                    if let Some((d, _)) = core.latency.measured().filter(|(d, _)| *d >= s.motion_wait) {
-                        ui.colored_label(AMBER, format!("The stream is {d:.1} s late"));
-                    }
-                }
-            });
-
-            ui.checkbox(&mut self.cfg.settings.ignore_step_error, "Ignore step size errors").on_hover_text(
-                "When the panel does not show a new step size within 3.5 s, carry on as if it had changed. \
-                 The next move shows if it did not, and the job plans again.",
-            );
-
             let has_target = target.as_ref().is_ok_and(|t| t.iter().any(Option::is_some));
             let mut plan = vec![];
             let mut checked = None;
@@ -829,9 +804,11 @@ impl App {
                 {
                     core.start_job(*target.as_ref().unwrap(), Mode::Assist);
                 }
-                let auto = ui.add_enabled(ready && blocker.is_none(), egui::Button::new("Press for me"));
+                let again = core.vote_asked(clock());
+                let label = if again { primary("Yes, press for me") } else { egui::Button::new("Press for me") };
+                let auto = ui.add_enabled(ready && blocker.is_none(), label);
                 if auto.on_hover_text("Presses the panel buttons itself and checks every move").clicked() {
-                    core.start_job(*target.as_ref().unwrap(), Mode::Auto);
+                    core.go(*target.as_ref().unwrap(), clock());
                 }
             });
             if let Some(why) = role_blocker {
@@ -1305,9 +1282,82 @@ impl App {
             }
         });
 
-        card(ui, "Settings", |ui| {
+        card(ui, "Reading the stream", |ui| {
             let s = &mut self.cfg.settings;
-            egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Scans per second");
+                ui.add(egui::DragValue::new(&mut s.ocr_fps).range(1.0..=60.0).speed(0.05));
+            });
+            ui.checkbox(&mut s.step_plus_larger, "Step+ makes the step bigger");
+            ui.checkbox(&mut s.self_learn, "Keep learning digits from clear readings");
+            ui.label(
+                RichText::new("How moves are carried out is under the cog at the top right.").color(MUTED).size(12.0),
+            );
+        });
+    }
+
+    /// The window bar, drawn by the app: ABORT, settings, minimise, maximise and close, whatever page is open.
+    fn window_bar(&mut self, ui: &mut Ui, core: &mut Core) {
+        let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(10, 3));
+        egui::Panel::top("window-bar").frame(frame).show(ui, |ui| {
+            chrome::drag_area(ui, ui.max_rect().expand(3.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("R08 Twin").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if chrome::window_buttons(ui, true) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    ui.add_space(8.0);
+                    if chrome::cog(ui, "Settings") {
+                        self.settings_open = !self.settings_open;
+                    }
+                    let abort = egui::Button::new(RichText::new("ABORT").strong().color(Color32::WHITE))
+                        .fill(Color32::from_rgb(0xb3, 0x2b, 0x24))
+                        .min_size(vec2(96.0, 24.0));
+                    if ui.add(abort).on_hover_text("Stops the job and presses Abort on the panel").clicked() {
+                        core.abort();
+                    }
+                });
+            });
+        });
+    }
+
+    /// The settings in a window of their own, with the same kind of bar.
+    fn settings_window(&mut self, ui: &mut Ui, core: &mut Core) {
+        let id = egui::ViewportId::from_hash_of("settings");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("R08 Twin settings")
+            .with_app_id(desktop::APP_ID)
+            .with_icon(desktop::icon())
+            .with_inner_size([470.0, 640.0])
+            .with_min_inner_size([380.0, 300.0])
+            .with_decorations(false);
+        ui.ctx().show_viewport_immediate(id, builder, |ui, _| {
+            chrome::resize_edges(ui.ctx());
+            let mut close = ui.input(|i| i.viewport().close_requested());
+            let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(10, 3));
+            egui::Panel::top("settings-bar").frame(frame).show(ui, |ui| {
+                chrome::drag_area(ui, ui.max_rect().expand(3.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Settings").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close |= chrome::window_buttons(ui, false);
+                    });
+                });
+            });
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(10)).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_tab(ui, core));
+            });
+            if close {
+                self.settings_open = false;
+            }
+        });
+    }
+
+    fn settings_tab(&mut self, ui: &mut Ui, core: &mut Core) {
+        card(ui, "Moves", |ui| {
+            let s = &mut self.cfg.settings;
+            egui::Grid::new("move-settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 let mut num = |label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, unit: &str| {
                     ui.label(label);
                     ui.add(egui::DragValue::new(v).range(range).speed(0.05).suffix(unit));
@@ -1316,12 +1366,42 @@ impl App {
                 num("Position tolerance", &mut s.pos_tol, 0.05..=2.0, " in");
                 num("Angle tolerance", &mut s.ang_tol, 0.5..=10.0, "°");
                 num("Settle time", &mut s.settle, 0.2..=5.0, " s");
-                num("Scans per second", &mut s.ocr_fps, 1.0..=60.0, "");
-                num("Drawn arm speed", &mut s.viz_deg_s, 5.0..=180.0, "°/s");
-                num("Drawn arm smoothing", &mut s.pose_smoothing, 0.05..=1.0, "");
             });
-            ui.checkbox(&mut s.limit_stop, "Keep planned moves away from the joint limits")
-                .on_hover_text("The joint angles come from the model, so they are estimates");
+            ui.horizontal(|ui| {
+                let s = &mut self.cfg.settings;
+                ui.label("Error timeout").on_hover_text(
+                    "How long the robot may take to start moving after a press, as seen on the stream, before that counts \
+                     as an error",
+                );
+                ui.selectable_value(&mut s.measure_delay, true, "Automatic")
+                    .on_hover_text("From the measured delay of the stream");
+                ui.selectable_value(&mut s.measure_delay, false, "Manual");
+                if s.measure_delay {
+                    let wait = core.latency.wait();
+                    let text = match core.latency.measured() {
+                        Some((d, _)) => format!("{wait:.1} s (stream delay {d:.1} s)"),
+                        None => format!("{wait:.0} s until a move is measured"),
+                    };
+                    ui.label(RichText::new(text).color(MUTED).size(12.0));
+                } else {
+                    ui.add(egui::DragValue::new(&mut s.motion_wait).range(1.0..=60.0).speed(0.1).suffix(" s"));
+                    if let Some((d, _)) = core.latency.measured().filter(|(d, _)| *d >= s.motion_wait) {
+                        ui.colored_label(AMBER, format!("The stream is {d:.1} s late"));
+                    }
+                }
+            });
+
+            ui.checkbox(&mut self.cfg.settings.ignore_step_error, "Ignore step size errors").on_hover_text(
+                "When the panel does not show a new step size within 3.5 s, carry on as if it had changed. \
+                 The next move shows if it did not, and the job plans again.",
+            );
+        });
+
+        card(ui, "Joint limits", |ui| {
+            let s = &mut self.cfg.settings;
+            ui.checkbox(&mut s.limit_stop, "Keep planned moves away from the joint limits").on_hover_text(
+                "The joint angles come from the model, so they are estimates. J4 and J6 have no limits.",
+            );
             ui.horizontal(|ui| {
                 ui.label("Warn at");
                 ui.add(egui::DragValue::new(&mut s.limit_warn).range(1.0..=45.0).speed(0.1).suffix("°"));
@@ -1331,14 +1411,76 @@ impl App {
                 }
                 ui.label("from a limit");
             });
-            ui.checkbox(&mut s.step_plus_larger, "Step+ makes the step bigger");
-            ui.checkbox(&mut s.self_learn, "Keep learning digits from clear readings");
+        });
+
+        card(ui, "Discord plugin", |ui| {
+            let port = self.cfg.settings.bridge_port;
+            if self.port_text.is_empty() {
+                self.port_text = port.to_string();
+            }
             ui.horizontal(|ui| {
-                ui.label("AI model");
+                ui.label("Port").on_hover_text(
+                    "Give each Discord account's R08Twin plugin its own port in the plugin settings, e.g. 42808 for \
+                     your main account and 42809 for your alt. Then switch accounts here, without turning the plugin \
+                     off and on.",
+                );
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.port_text).desired_width(70.0));
+                let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let typed = self.port_text.trim().parse::<u16>().ok().filter(|p| *p >= 1024);
+                let changed = typed.is_some_and(|p| p != port);
+                if (ui.add_enabled(changed, egui::Button::new("Use")).clicked() || entered && changed)
+                    && let Some(p) = typed
+                {
+                    self.cfg.settings.bridge_port = p;
+                    self.port_text = p.to_string();
+                } else if typed.is_none() && !edit.has_focus() {
+                    self.port_text = port.to_string();
+                }
+                if typed.is_none() && edit.has_focus() {
+                    ui.label(RichText::new("1024 to 65535").color(MUTED).size(12.0));
+                }
+            });
+            let who = match &core.plugin {
+                _ if core.sim.is_some() => "Simulation: the plugin is not used.".to_owned(),
+                Some(s) if !s.account.is_empty() => format!("Connected: {}", s.account),
+                Some(_) => "Connected.".to_owned(),
+                None => format!("Waiting for a plugin on port {port}."),
+            };
+            ui.label(RichText::new(who).color(MUTED).size(12.0));
+        });
+
+        card(ui, "Before a move starts", |ui| {
+            ui.checkbox(&mut self.cfg.settings.vote_on_go, "Vote for myself when nobody has").on_hover_text(
+                "When the stream's Votes box is empty, “Press for me” and the controller's Go ask for a second press, \
+                 then send /vote for your Discord account in the stream's voice channel and start the move.",
+            );
+            ui.checkbox(
+                &mut self.cfg.settings.warn_controllers,
+                "Ask first when another Stream Controller is in the voice chat",
+            )
+            .on_hover_text("“Press for me” and the controller's Go then need a second press within 10 s.");
+        });
+
+        card(ui, "3D view", |ui| {
+            let s = &mut self.cfg.settings;
+            egui::Grid::new("view-settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Drawn arm speed");
+                ui.add(egui::DragValue::new(&mut s.viz_deg_s).range(5.0..=180.0).speed(0.05).suffix("°/s"));
+                ui.end_row();
+                ui.label("Drawn arm smoothing");
+                ui.add(egui::DragValue::new(&mut s.pose_smoothing).range(0.05..=1.0).speed(0.05));
+                ui.end_row();
+            });
+        });
+
+        card(ui, "Local AI", |ui| {
+            let s = &mut self.cfg.settings;
+            ui.horizontal(|ui| {
+                ui.label("Model");
                 ui.add(egui::TextEdit::singleline(&mut s.ai_model).desired_width(180.0));
             });
             ui.horizontal(|ui| {
-                ui.label("AI address");
+                ui.label("Address");
                 ui.add(egui::TextEdit::singleline(&mut s.ai_url).desired_width(240.0));
             });
         });
@@ -1701,6 +1843,11 @@ impl eframe::App for App {
             }
         }
 
+        chrome::resize_edges(ui.ctx());
+        self.window_bar(ui, &mut core);
+        if self.settings_open {
+            self.settings_window(ui, &mut core);
+        }
         if self.tab == Tab::Controller {
             self.controller_page(ui, &mut core);
         } else {
@@ -1709,6 +1856,7 @@ impl eframe::App for App {
 
         core.whole_picture = self.tab == Tab::Setup || self.ai_waits.is_some() && self.cfg.settings.ai_look;
         core.settings = self.cfg.settings.clone();
+        core.listen(self.cfg.settings.bridge_port, now);
         core.set_pad_config(&self.cfg.pad);
         self.cfg.level = core.guide.panel.level;
         drop(core);
@@ -1779,7 +1927,9 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
             .with_app_id(desktop::APP_ID)
             .with_icon(desktop::icon())
             .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([900.0, 560.0]),
+            .with_min_inner_size([900.0, 560.0])
+            // The app draws its own window bar, with ABORT always in reach.
+            .with_decorations(false),
         renderer: eframe::Renderer::Glow,
         depth_buffer: 24,
         multisampling: 4,

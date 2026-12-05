@@ -96,3 +96,14 @@ test("looks in every window", () => {
     const list = ["chat-messages-5-1", "chat-messages-5-2", "chat-messages-7-3", "chat-messages-x"].map(id => ({ id }));
     assert.deepEqual([...shownChannels({ querySelectorAll: () => list } as any)], ["5", "7"]);
 });
+
+test("finds /vote and builds its request", async () => {
+    const { findVote, streamChannel } = await import("../r08Twin/vote.ts");
+    assert.equal(streamChannel("guild:1:2:3", "1"), "2");
+    assert.equal(streamChannel("guild:9:2:3", "1"), undefined);
+    assert.equal(streamChannel("call:2:3", "1"), undefined);
+    assert.match(String(findVote([])), /no \/vote/);
+    assert.match(String(findVote([{ id: "1", application_id: "2", version: "3", name: "vote", options: [] }])), /no option/);
+    const found: any = findVote([{ id: "1", application_id: "2", version: "3", name: "vote", options: [{ type: 3, name: "target" }] }]);
+    assert.equal(found.option.type, 3);
+});

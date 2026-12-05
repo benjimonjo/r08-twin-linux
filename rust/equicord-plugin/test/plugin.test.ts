@@ -24,9 +24,18 @@ const stubs: Record<string, string> = {
             getViewerIds: () => ["1", "2"],
         };
         export const ChannelStatusStore = { getChannelStatus: () => "Robot time" };
-        export const GuildMemberStore = { getNick: () => null, getMember: () => ({ roles: globalThis.myRoles }) };
+        export const GuildMemberStore = {
+            getNick: () => null, getMember: (_, id) => ({ roles: globalThis.memberRoles[id] ?? globalThis.myRoles }),
+        };
+        export const VoiceStateStore = { getVoiceStatesForChannel: id => globalThis.voice[id] };
         export const GuildRoleStore = { getSortedRoles: () => [{ id: "70", name: "🎮 Stream Controller" }] };
-        export const UserStore = { getUser: id => ({ username: "user" + id }), getCurrentUser: () => ({ id: "3" }) };
+        export const UserStore = { getUser: id => ({ username: "user" + id, bot: id === "13" }), getCurrentUser: () => ({ id: "3", username: "me" }) };
+        export const AuthenticationStore = { getSessionId: () => "session" };
+        export const SnowflakeUtils = { fromTimestamp: () => "nonce" };
+        export const RestAPI = {
+            get: async r => { globalThis.requests.push(["get", r.url]); return { body: globalThis.commandIndex }; },
+            post: async r => { globalThis.requests.push(["post", r.url, r.body]); if (globalThis.refuse) throw { body: { message: globalThis.refuse } }; },
+        };
         export const ChannelRouter = { transitionToChannel: id => globalThis.openChannel(id) };`,
     "@webpack": `export const findStoreLazy = () => ({ getStreamId: (...a) => globalThis.videoId(...a) });
         export const findByCodeLazy = () => id => globalThis.openVideo(id);`,
@@ -34,7 +43,7 @@ const stubs: Record<string, string> = {
 };
 registerHooks({
     resolve(name, context, next) {
-        if (/^\.\/(panel|chat|stream|picture)$/.test(name)) return next(name + ".ts", context);
+        if (/^\.\/(panel|chat|stream|picture|vote|ports)$/.test(name)) return next(name + ".ts", context);
         return name in stubs ? { url: `stub:${name}`, shortCircuit: true } : next(name, context);
     },
     load(url, context, next) {
@@ -90,6 +99,13 @@ Object.assign(g, {
         components: [{ type: 1, components: IDS.map((customId, i) => ({ type: 2, style: 1, customId, label: LABELS[i] })) }],
     }] },
     openChannel: () => (visible = true),
+    requests: [],
+    // In the stream's voice channel: me (3), a viewer (11), another controller (12) and a bot with the role (13).
+    voice: { 2: { 3: {}, 11: {}, 12: {}, 13: {} } },
+    memberRoles: { 11: ["1"], 12: ["70"], 13: ["70"] },
+    commandIndex: { application_commands: [
+        { id: "50", application_id: "60", version: "70", name: "vote", type: 1, options: [{ type: 6, name: "target" }] },
+    ] },
 });
 const sent: any[] = [];
 const opened: any[] = [];
@@ -126,10 +142,10 @@ test("plugin behaviour", async t => {
         assert.deepEqual(sent, [
             { type: "hello", protocol: 1 },
             {
-                type: "status", main: true, safe: false, can_press: false, role: "yes", opens: false, text: "Step: 5 in", note: "", video_note: "",
+                type: "status", main: true, safe: false, can_press: false, role: "yes", opens: false, text: "Step: 5 in", note: "", video_note: "", account: "me",
                 streams: [{
                     key: `guild:${GUILD}:2:3`, name: "user3", channel: "stream", topic: "Robot time", watching: true,
-                    state: "ACTIVE", viewers: 2,
+                    state: "ACTIVE", viewers: 2, controllers: ["user12"],
                 }],
             },
             {
@@ -326,6 +342,32 @@ test("plugin behaviour", async t => {
         await ask({ type: "watch", stream: null });
         await tick();
         assert.equal(open, 0);
+    });
+    await t.test("votes for the logged-in account in the stream's voice channel, only when asked", async () => {
+        const vote = async (stream: string) => {
+            sent.length = 0;
+            deliver([JSON.stringify({ type: "vote", stream })]);
+            for (let i = 0; i < 100 && !sent.some(m => m.type === "vote_result"); i++) await tick();
+            return sent.find(m => m.type === "vote_result").error;
+        };
+        assert.match(await vote("guild:8:2:4"), /not on the robot's server/);
+        assert.deepEqual(g.requests, []);
+        assert.equal(await vote(`guild:${GUILD}:2:3`), null);
+        assert.deepEqual(g.requests.splice(0), [
+            ["get", `/guilds/${GUILD}/application-command-index`],
+            ["post", "/interactions", {
+                type: 2, application_id: "60", guild_id: GUILD, channel_id: "2", session_id: "session", nonce: "nonce",
+                data: {
+                    version: "70", id: "50", name: "vote", type: 1, options: [{ type: 6, name: "target", value: "3" }],
+                    application_command: g.commandIndex.application_commands[0], attachments: [],
+                },
+            }],
+        ]);
+        assert.match(await vote(`guild:${GUILD}:2:3`), /too soon/);
+        assert.deepEqual(g.requests, []);
+        g.store.allowPress = false;
+        assert.match(await vote(`guild:${GUILD}:2:3`), /turned off/);
+        g.store.allowPress = true;
     });
     plugin.stop();
     assert.equal(closed, 1);

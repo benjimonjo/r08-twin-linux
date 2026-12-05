@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 
 const START: [f64; 6] = [60.0, 0.0, -18.0, 180.0, -3.0, 0.0];
 
+type Refuse = dyn Fn(&str, usize, &[f64; 6]) -> bool;
+
 struct Rig {
     sim: Sim,
     guide: Guide,
@@ -28,6 +30,8 @@ struct Rig {
     steps: VecDeque<(f64, Option<usize>)>,
     /// The panel does nothing the first time this button is pressed.
     drop: Option<&'static str>,
+    /// The robot refuses a press when this says so: (button, panel step level, pose on the stream).
+    refuse: Option<Box<Refuse>>,
 }
 
 impl Rig {
@@ -49,6 +53,7 @@ impl Rig {
             step_lag: 0.0,
             steps: VecDeque::new(),
             drop: None,
+            refuse: None,
         };
         rig.sim.tick(rig.now, &mut rig.obs);
         rig
@@ -58,8 +63,11 @@ impl Rig {
         self.handle(a);
     }
     fn press(&mut self, b: &str) {
+        let pose = self.obs.pose.unwrap_or_default();
         if self.drop == Some(b) {
             self.drop = None;
+        } else if self.refuse.as_ref().is_some_and(|f| f(b, self.sim.level, &pose)) {
+            self.sim.refuse();
         } else {
             self.sim.press(b);
         }
@@ -330,7 +338,7 @@ fn small_turns_do_not_get_stuck() {
 }
 
 #[test]
-fn auto_notices_when_a_small_turn_had_no_effect() {
+fn auto_notices_when_a_small_turn_had_no_effect_and_tries_once_more() {
     let mut r = Rig::new();
     r.sim.ignore = 1;
     r.sim.level = 3;
@@ -338,8 +346,10 @@ fn auto_notices_when_a_small_turn_had_no_effect() {
     r.look();
     r.start([None, None, None, None, None, Some(4.0)], Mode::Auto);
     r.run();
-    assert_eq!(r.guide.banner.0, "Needs attention", "{}", r.log);
-    assert_eq!(r.pressed.len(), 1);
+    assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
+    assert!(r.log.contains("Za+ had no effect. Trying it once more."), "{}", r.log);
+    assert!(!r.log.contains("Lifting"), "a lost press is no reason for a detour\n{}", r.log);
+    assert_eq!(r.pressed.len(), 3, "the lost one and two that worked");
 }
 
 #[test]
@@ -533,4 +543,86 @@ fn a_missing_step_text_is_not_taken_for_success() {
     r.run();
     assert!(r.log.contains("no visible effect") || r.guide.banner.0 == "Target reached", "{}", r.log);
     assert!(!r.log.contains("expected"), "jogged at a step size it only assumed\n{}", r.log);
+}
+
+#[test]
+fn a_refused_turn_waits_until_the_other_axes_have_moved() {
+    for mode in [Mode::Auto, Mode::Assist] {
+        let mut r = Rig::new();
+        // Za+ only works once Y has moved.
+        r.refuse = Some(Box::new(|b, _, p| b == "Za+" && p[1] < 10.0));
+        r.start([None, Some(12.0), None, None, None, Some(45.0)], mode);
+        r.run();
+        let case = format!("{mode:?}\n{}", r.log);
+        assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+        assert!(r.log.contains("Za+ was refused. Moving the other axes first"), "{case}");
+        assert!(r.log.contains("Trying Za again"), "{case}");
+        assert!(r.sim.error_to(&[60.0, 12.0, -18.0, 180.0, -3.0, 45.0]) <= 1.0, "{case}");
+    }
+}
+
+#[test]
+fn a_refused_turn_is_tried_in_smaller_steps() {
+    let mut r = Rig::new();
+    // Not in steps of 22.5° or more.
+    r.refuse = Some(Box::new(|b, level, _| b.starts_with("Za") && level <= 2));
+    r.start([None, None, None, None, None, Some(30.0)], Mode::Auto);
+    r.run();
+    assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
+    assert!(r.log.contains("Trying Za in smaller steps"), "{}", r.log);
+    assert!(r.sim.error_to(&[60.0, 0.0, -18.0, 180.0, -3.0, 30.0]) <= 1.0, "{}", r.log);
+}
+
+#[test]
+fn a_turn_that_is_always_refused_stops_the_job() {
+    let mut r = Rig::new();
+    r.refuse = Some(Box::new(|b, _, _| b == "Za+"));
+    r.start([None, Some(8.0), None, None, None, Some(30.0)], Mode::Auto);
+    r.run();
+    assert_eq!(r.guide.banner.0, "Needs attention", "{}", r.log);
+    assert!(r.guide.banner.1.contains("refuses Za+") || r.guide.banner.1.contains("keeps refusing"), "{}", r.log);
+    assert!(r.log.contains("Lifting the tool"), "tried higher up before giving up\n{}", r.log);
+    assert!(r.log.contains("Y+"), "the other axes still moved\n{}", r.log);
+}
+
+#[test]
+fn a_turn_refused_down_low_is_made_higher_up() {
+    for mode in [Mode::Auto, Mode::Assist] {
+        let mut r = Rig::new();
+        // Only refused while the tool is low, in any step size.
+        r.refuse = Some(Box::new(|b, _, p| b == "Za+" && p[2] < -10.0));
+        r.start([None, None, None, None, None, Some(30.0)], mode);
+        r.run();
+        let case = format!("{mode:?}\n{}", r.log);
+        assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+        assert!(r.log.contains("Lifting the tool 12 in"), "{case}");
+        assert!(r.log.contains("coming back down"), "{case}");
+        assert!(r.sim.error_to(&[60.0, 0.0, -18.0, 180.0, -3.0, 30.0]) <= 1.0, "back at the same height\n{case}");
+    }
+}
+
+#[test]
+fn a_refusal_is_seen_at_once_from_the_banner() {
+    for mode in [Mode::Auto, Mode::Assist] {
+        for (delay, banner) in [(0.0, true), (2.0, true), (2.0, false)] {
+            let mut r = if delay == 0.0 { Rig::new() } else { Rig::lagging(delay, banner) };
+            r.refuse = Some(Box::new(|b, _, p| b == "Za+" && p[1] < 10.0));
+            r.start([None, Some(12.0), None, None, None, Some(45.0)], mode);
+            r.run();
+            let case = format!("{mode:?} {delay} {banner}\n{}", r.log);
+            assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+            // From the press of Za+ to the moment it counts as refused.
+            let time = |text: &str| -> f64 {
+                let line = r.log.lines().find(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}: {case}"));
+                line.split(' ').next().unwrap().parse().unwrap()
+            };
+            let took = time("was refused") - time("Started");
+            // Without the banner it can only wait for the error timeout (10 s here), twice: once more, then refused.
+            if banner {
+                assert!(took < 12.0, "{took:.1} s: {case}");
+            } else {
+                assert!(took > 20.0, "{took:.1} s: {case}");
+            }
+        }
+    }
 }

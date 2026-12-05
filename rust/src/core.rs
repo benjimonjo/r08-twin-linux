@@ -13,6 +13,7 @@ use crate::limits::{self, Near};
 use crate::panel::moves_robot;
 use crate::reader::{Observation, Region, TableReader};
 use crate::sim::Sim;
+use crate::votes;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +23,12 @@ const LOG_LINES: usize = 400;
 const PAD_SETTLE: f64 = 0.4;
 /// Stop waiting for the plugin's answer to a press.
 const PRESS_REPLY_TIMEOUT: f64 = 5.0;
+/// The second Go, that confirms a vote, must come within this time.
+const VOTE_CONFIRM: f64 = 10.0;
+/// Give up waiting for the plugin's answer to a vote.
+const VOTE_REPLY_TIMEOUT: f64 = 15.0;
+/// Time for the bot to count the vote before the first press.
+const VOTE_SETTLE: f64 = 2.0;
 
 pub struct LogLine {
     pub t: f64,
@@ -38,6 +45,8 @@ pub struct Core {
     pub latency: Latency,
     pub capture: Option<Capture>,
     pub bridge: Option<Bridge>,
+    /// The port last tried for the plugin, so that a busy one is not tried again every frame.
+    listen_port: Option<u16>,
     pub plugin: Option<Status>,
     pub chat: Chat,
     /// The stream to read through the plugin, and where its pictures go.
@@ -59,6 +68,12 @@ pub struct Core {
     unanswered: Option<f64>,
     events: Vec<Event>,
     last_step_text: Option<usize>,
+    /// When a Go was answered with "press again to vote".
+    vote_ask: Option<f64>,
+    /// A vote was sent then; this move starts once it went through.
+    vote_pending: Option<(Target, f64)>,
+    /// The vote went through; the move starts at this time.
+    vote_start: Option<(Target, f64)>,
 }
 
 pub type SharedCore = Arc<Mutex<Core>>;
@@ -74,6 +89,7 @@ impl Core {
             latency: Latency::default(),
             capture: None,
             bridge: None,
+            listen_port: None,
             plugin: None,
             chat: Chat::default(),
             discord: None,
@@ -89,6 +105,9 @@ impl Core {
             unanswered: None,
             events: Vec::new(),
             last_step_text: None,
+            vote_ask: None,
+            vote_pending: None,
+            vote_start: None,
         }
     }
 
@@ -166,9 +185,89 @@ impl Core {
             regions: parts
                 .filter(|_| !whole)
                 .map(|r| [r.left as i64, r.top as i64, r.width as i64, r.height as i64])
+                .chain(self.votes_region().filter(|_| !whole))
                 .collect(),
         };
         Some((watch, feed.clone()))
+    }
+
+    /// The stream's Votes box, in pixels of the picture, if it is to be read.
+    fn votes_region(&self) -> Option<[i64; 4]> {
+        let (s, _) =
+            self.discord.as_ref().filter(|(s, _)| self.settings.vote_on_go && votes::on_robot_server(&s.key))?;
+        let [w, h] = s.size.or_else(|| {
+            let f = self.capture.as_ref()?.frame()?;
+            Some([f.w as u32, f.h as u32])
+        })?;
+        Some(votes::region(w, h))
+    }
+
+    /// The stream to vote in, if Go should vote first: nobody is in its Votes box.
+    fn vote_needed(&self) -> Option<String> {
+        let (s, _) = self
+            .discord
+            .as_ref()
+            .filter(|(s, _)| self.settings.vote_on_go && self.sim.is_none() && votes::on_robot_server(&s.key))?;
+        let frame = self.capture.as_ref()?.frame()?;
+        (votes::anybody(&frame) == Some(false)).then(|| s.key.clone())
+    }
+
+    /// Others in the voice channel of the stream who could move the robot too.
+    fn other_controllers(&self) -> Vec<String> {
+        let (Some((s, _)), Some(p)) = (&self.discord, &self.plugin) else { return vec![] };
+        if !self.settings.warn_controllers || self.sim.is_some() {
+            return vec![];
+        }
+        p.streams.iter().find(|i| i.key == s.key).map(|i| i.controllers.clone()).unwrap_or_default()
+    }
+
+    /// Waiting for the second Go that confirms a vote.
+    pub fn vote_asked(&self, now: f64) -> bool {
+        self.vote_ask.is_some_and(|t| now - t <= VOTE_CONFIRM)
+    }
+
+    /// "Press for me" and the controller's Go. If nobody has voted, the first one only asks; the second one votes for
+    /// you, and the move starts once the vote went through.
+    pub fn go(&mut self, target: Target, now: f64) {
+        if self.vote_pending.is_some() || self.vote_start.is_some() {
+            return self.log(Level::Warn, "Already voting; the move starts in a moment.");
+        }
+        let (vote, others) = (self.vote_needed(), self.other_controllers());
+        if vote.is_none() && others.is_empty() || self.press_blocker().is_some() {
+            self.vote_ask = None;
+            return self.start_job(target, Mode::Auto);
+        }
+        if !self.vote_asked(now) {
+            self.vote_ask = Some(now);
+            let mut why = String::new();
+            if !others.is_empty() {
+                let verb = if others.len() == 1 { "has" } else { "have" };
+                why += &format!("{} in the voice chat {verb} the Stream Controller role too. ", others.join(", "));
+            }
+            if vote.is_some() {
+                why += "Nobody has voted. Press Go again within 10 s to vote for yourself with /vote and start.";
+            } else {
+                why += "Press Go again within 10 s to start anyway.";
+            }
+            self.guide.banner = ("Press Go again".into(), why.clone());
+            return self.log(Level::Warn, why);
+        }
+        self.vote_ask = None;
+        let Some(stream) = vote else { return self.start_job(target, Mode::Auto) };
+        let sent = self.bridge.as_ref().ok_or("the Discord plugin is not connected").and_then(|b| b.vote(&stream));
+        match sent {
+            Ok(()) => {
+                self.vote_pending = Some((target, now));
+                self.guide.banner = ("Voting…".into(), "sending /vote for you".into());
+                self.log(Level::Info, "Voting for yourself with /vote.");
+            }
+            Err(e) => self.vote_failed(e),
+        }
+    }
+
+    fn vote_failed(&mut self, why: &str) {
+        self.guide.banner = ("Not started".into(), format!("The vote was not sent: {why}"));
+        self.log(Level::Warn, format!("Not started: the vote was not sent: {why}"));
     }
 
     /// Why the user may not move the robot, if the plugin is there to tell. Anything but a clear yes counts as no.
@@ -210,6 +309,7 @@ impl Core {
     }
 
     pub fn stop_job(&mut self) {
+        self.forget_vote();
         let actions = self.guide.cancel("Stopped by you");
         self.run(actions);
     }
@@ -222,9 +322,18 @@ impl Core {
 
     /// Stop the job and press the panel's Abort button.
     pub fn abort(&mut self) {
+        self.forget_vote();
         let actions = self.guide.cancel("Abort");
         self.run(actions);
         self.send("Abort");
+    }
+
+    /// A move that waits for its vote does not start.
+    fn forget_vote(&mut self) {
+        if self.vote_pending.take().is_some() || self.vote_start.take().is_some() {
+            self.guide.banner = ("Stopped".into(), "the move that waited for the vote does not start".into());
+        }
+        self.vote_ask = None;
     }
 
     /// A press the user asked for in this window.
@@ -277,7 +386,7 @@ impl Core {
                 Some(why) => why,
                 None => {
                     self.pad_stop = true;
-                    return self.start_job(*t, Mode::Auto);
+                    return self.go(*t, now);
                 }
             },
         };
@@ -376,6 +485,27 @@ impl Core {
         }
     }
 
+    /// Listen for the plugin on another port, e.g. to switch between Discord accounts whose plugins use different
+    /// ports. The plugin on the old port is let go.
+    pub fn listen(&mut self, port: u16, now: f64) {
+        if self.sim.is_some() || self.listen_port == Some(port) {
+            return;
+        }
+        let first = self.listen_port.replace(port).is_none();
+        if self.bridge.take().is_some() && self.plugin.is_some() {
+            self.bridge_event(BridgeEvent::Disconnected, now);
+        }
+        match Bridge::start(port) {
+            Ok(b) => {
+                self.bridge = Some(b);
+                if !first {
+                    self.log(Level::Info, format!("Waiting for the Discord plugin on port {port}."));
+                }
+            }
+            Err(e) => self.log(Level::Bad, format!("The Discord plugin cannot connect: {e:#}")),
+        }
+    }
+
     fn bridge_event(&mut self, e: BridgeEvent, now: f64) {
         match e {
             BridgeEvent::Connected => {
@@ -412,6 +542,18 @@ impl Core {
                     self.run(a);
                 }
             }
+            BridgeEvent::VoteResult(error) => {
+                if let Some((target, _)) = self.vote_pending.take() {
+                    match error {
+                        None => {
+                            self.log(Level::Good, "Voted for yourself.");
+                            self.guide.banner = ("Voted".into(), "the move starts in a moment".into());
+                            self.vote_start = Some((target, now + VOTE_SETTLE));
+                        }
+                        Some(e) => self.vote_failed(&e),
+                    }
+                }
+            }
             BridgeEvent::Chat(list) => list.into_iter().for_each(|m| self.chat.add(m)),
             BridgeEvent::ChatDeleted(id) => self.chat.remove(&id),
             BridgeEvent::Clicked(b) => {
@@ -441,6 +583,14 @@ impl Core {
     pub fn tick(&mut self, now: f64) {
         for e in self.bridge.as_ref().map(Bridge::poll).unwrap_or_default() {
             self.bridge_event(e, now);
+        }
+        if self.vote_pending.is_some_and(|(_, t)| now - t > VOTE_REPLY_TIMEOUT) {
+            self.vote_pending = None;
+            self.vote_failed("the Discord plugin did not answer. If this stays, update the plugin");
+        }
+        if let Some((target, _)) = self.vote_start.filter(|(_, t)| now >= *t) {
+            self.vote_start = None;
+            self.start_job(target, Mode::Auto);
         }
         if let Some(b) = &self.bridge {
             b.watch(self.watch());

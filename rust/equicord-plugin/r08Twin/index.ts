@@ -1,9 +1,10 @@
 /*
  * R08 Twin: connects the robot's Discord button panels to the R08 Twin desktop app.
  *
- * It talks only to 127.0.0.1. It never reads or sends your token and makes no Discord requests of its own; a press is
- * a click on the real button, and only buttons listed in panel.ts can be pressed. The stream's picture and the chat are
- * what Discord already has on this computer.
+ * It talks only to 127.0.0.1. It never reads or sends your token. A press is a click on the real button, and only
+ * buttons listed in panel.ts can be pressed. The one Discord request of its own is `/vote` for yourself (vote.ts), sent
+ * like a command you type, and only after you confirmed it in the app. The stream's picture and the chat are what
+ * Discord already has on this computer.
  */
 import "./style.css";
 
@@ -11,8 +12,8 @@ import { isPluginEnabled } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import {
-    ApplicationStreamingStore, ChannelRouter, ChannelStatusStore, ChannelStore, FluxDispatcher, GuildMemberStore, GuildRoleStore,
-    GuildStore, MessageStore, PopoutWindowStore, SelectedChannelStore, UserStore
+    ApplicationStreamingStore, AuthenticationStore, ChannelRouter, ChannelStatusStore, ChannelStore, FluxDispatcher, GuildMemberStore, GuildRoleStore,
+    GuildStore, MessageStore, PopoutWindowStore, RestAPI, SelectedChannelStore, SnowflakeUtils, UserStore, VoiceStateStore
 } from "@webpack/common";
 
 import { ChatLog, type Names } from "./chat";
@@ -21,6 +22,8 @@ import {
     ROBOT_GUILD, shownChannels, showsLabel
 } from "./panel";
 import * as stream from "./stream";
+import { portFor } from "./ports";
+import { findVote, streamChannel, VOTE_COOLDOWN_MS, voteRequest } from "./vote";
 
 const Native = VencordNative.pluginHelpers.R08Twin as PluginNative<typeof import("./native")>;
 
@@ -51,6 +54,11 @@ const settings = definePluginSettings({
         description: "Port of the R08 Twin app on this computer",
         default: 42808,
     },
+    accountPorts: {
+        type: OptionType.STRING,
+        description: "Other ports for some accounts, e.g. \"myalt: 42809\". The app's Settings then switch between your accounts by port.",
+        default: "",
+    },
     channelId: {
         type: OptionType.STRING,
         description: "Channel with the robot control panels. Filled in by itself when the panel is posted, updated or opened.",
@@ -75,6 +83,7 @@ let connected = false;
 let statusTimer: ReturnType<typeof setInterval> | undefined;
 let highlighted: string | undefined;
 let lastPress = 0;
+let lastVote = 0;
 /** Counts Aborts, so that a press that is still waiting for its button can tell. */
 let aborts = 0;
 let chat = new ChatLog();
@@ -84,11 +93,19 @@ const messages = (channelId = settings.store.channelId): any[] =>
 const sendPicture = (data: Uint8Array) => Native.picture(data as Uint8Array<ArrayBuffer>);
 
 /** May this account use the robot? */
-const roleCheck = () => hasRole(
+const roleCheck = (userId = UserStore.getCurrentUser()?.id) => hasRole(
     settings.store.controllerRole,
     GuildRoleStore.getSortedRoles(ROBOT_GUILD) ?? [],
-    GuildMemberStore.getMember(ROBOT_GUILD, UserStore.getCurrentUser()?.id)?.roles
+    GuildMemberStore.getMember(ROBOT_GUILD, userId)?.roles
 );
+
+/** Other people in a voice channel who have the role that moves the robot. Bots do not count. */
+function otherControllers(channelId: string): string[] {
+    const me = UserStore.getCurrentUser()?.id;
+    return Object.keys(VoiceStateStore.getVoiceStatesForChannel(channelId) ?? {})
+        .filter(id => id !== me && !UserStore.getUser(id)?.bot && roleCheck(id) === "yes")
+        .map(id => names.user(id) ?? id);
+}
 
 /** Discord's main page and its popped out windows. */
 const pages = (): Document[] => [
@@ -143,6 +160,7 @@ function streamList() {
             watching: !!stream.videoId(key),
             state: ApplicationStreamingStore.getActiveStreamForStreamKey(key)?.["state"] ?? "",
             viewers: ApplicationStreamingStore.getViewerIds(key)?.length ?? 0,
+            controllers: otherControllers(s.channelId),
         };
     });
 }
@@ -185,6 +203,7 @@ function sendStatus() {
         note: typeof found === "string" ? found : "",
         streams: streamList(),
         video_note: stream.problem,
+        account: UserStore.getCurrentUser()?.username ?? "",
     });
     drawHighlight(); // Discord redraws the panel whenever the bot edits it.
 }
@@ -259,6 +278,29 @@ async function press(customId: string): Promise<string | undefined> {
     button.click();
 }
 
+/** `/vote target:@you` in the voice channel of `streamKey`. */
+async function vote(streamKey: string): Promise<string | undefined> {
+    if (!settings.store.allowPress) return "pressing is turned off in the R08 Twin plugin settings";
+    const channel = streamChannel(streamKey, ROBOT_GUILD);
+    if (!channel) return "the stream is not on the robot's server";
+    const me = UserStore.getCurrentUser();
+    if (!me) return "not logged in";
+    if (Date.now() - lastVote < VOTE_COOLDOWN_MS) return "too soon after the last vote";
+    lastVote = Date.now();
+    try {
+        const index = await RestAPI.get({ url: `/guilds/${ROBOT_GUILD}/application-command-index` });
+        const found = findVote(index?.body?.application_commands);
+        if (typeof found === "string") return found;
+        const body = voteRequest(found.command, found.option, me, {
+            guild: ROBOT_GUILD, channel, session: AuthenticationStore.getSessionId(),
+            nonce: SnowflakeUtils.fromTimestamp(Date.now()),
+        });
+        await RestAPI.post({ url: "/interactions", body });
+    } catch (e: any) {
+        return `Discord refused the vote: ${e?.body?.message ?? e?.message ?? e?.status ?? "unknown error"}`;
+    }
+}
+
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 async function onMessage(text: string) {
@@ -271,6 +313,9 @@ async function onMessage(text: string) {
     if (data.type === "press") {
         const error = await press(String(data.custom_id));
         send({ type: "press_result", id: data.id, error: error ?? null });
+    } else if (data.type === "vote") {
+        const error = await vote(String(data.stream ?? ""));
+        send({ type: "vote_result", error: error ?? null });
     } else if (data.type === "highlight") {
         highlighted = BUTTON_IDS.has(data.custom_id) ? data.custom_id : undefined;
         drawHighlight();
@@ -296,7 +341,7 @@ async function stayConnected(me: object) {
         // The app lets a window that shows the panel take over from one that does not.
         lookForPanel();
         const panel = typeof locate(PANEL_PROBES.main) !== "string";
-        if (GuildStore.getGuild(ROBOT_GUILD) && (await Native.open(settings.store.port, panel)) && running === me) {
+        if (GuildStore.getGuild(ROBOT_GUILD) && (await Native.open(portFor(UserStore.getCurrentUser()?.username, settings.store.accountPorts, settings.store.port), panel)) && running === me) {
             connected = true;
             send({ type: "hello", protocol: PROTOCOL });
             chat = new ChatLog();

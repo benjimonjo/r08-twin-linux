@@ -39,6 +39,8 @@ pub struct StreamInfo {
     /// Discord's word for how the connection is doing, e.g. `ACTIVE` or `PAUSED`.
     pub state: String,
     pub viewers: u32,
+    /// Other people in its voice channel who have the Stream Controller role.
+    pub controllers: Vec<String>,
 }
 
 /// What the app wants to see of a stream.
@@ -71,6 +73,8 @@ pub struct Status {
     pub streams: Vec<StreamInfo>,
     /// Why there is no picture of the wanted stream, if there is none.
     pub video_note: String,
+    /// The Discord account the plugin runs in.
+    pub account: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,7 +85,12 @@ pub enum BridgeEvent {
     Clicked(String),
     Chat(Vec<chat::Message>),
     ChatDeleted(String),
-    PressResult { button: String, error: Option<String> },
+    PressResult {
+        button: String,
+        error: Option<String>,
+    },
+    /// The answer to [`Bridge::vote`]: `None` if it was sent.
+    VoteResult(Option<String>),
 }
 
 #[derive(Default)]
@@ -94,12 +103,15 @@ struct Link {
     next_id: u64,
     pending: HashMap<u64, String>,
     watch: Option<(Watch, Feed)>,
+    /// The bridge was dropped: stop listening and let the connection go.
+    stopped: bool,
 }
 
 pub struct Bridge {
     link: Arc<Mutex<Link>>,
     events: Receiver<BridgeEvent>,
     pub port: u16,
+    listener: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Bridge {
@@ -111,8 +123,11 @@ impl Bridge {
         let link = Arc::new(Mutex::new(Link::default()));
         let (tx, events) = channel();
         let shared = link.clone();
-        std::thread::Builder::new().name("bridge".into()).spawn(move || {
+        let listener = std::thread::Builder::new().name("bridge".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
+                if shared.lock().unwrap().stopped {
+                    break;
+                }
                 let (shared, tx) = (shared.clone(), tx.clone());
                 std::thread::spawn(move || {
                     if let Some((ws, panel)) = handshake(stream) {
@@ -121,7 +136,7 @@ impl Bridge {
                 });
             }
         })?;
-        Ok(Self { link, events, port })
+        Ok(Self { link, events, port, listener: Some(listener) })
     }
 
     pub fn poll(&self) -> Vec<BridgeEvent> {
@@ -140,6 +155,13 @@ impl Bridge {
             .map_err(|_| "the Discord plugin is not connected")
     }
 
+    /// Ask the plugin to send `/vote` for the logged-in account in the voice channel of this stream.
+    pub fn vote(&self, stream: &str) -> Result<(), &'static str> {
+        let link = self.link.lock().unwrap();
+        let tx = link.to_plugin.as_ref().ok_or("the Discord plugin is not connected")?;
+        tx.send(json!({"type": "vote", "stream": stream})).map_err(|_| "the Discord plugin is not connected")
+    }
+
     /// Read a stream's picture, or none. Cheap to call again with the same wishes.
     pub fn watch(&self, watch: Option<(Watch, Feed)>) {
         let mut link = self.link.lock().unwrap();
@@ -154,6 +176,24 @@ impl Bridge {
     pub fn highlight(&self, button: Option<&str>) {
         if let Some(tx) = &self.link.lock().unwrap().to_plugin {
             let _ = tx.send(json!({"type": "highlight", "custom_id": button.and_then(panel::id_of)}));
+        }
+    }
+}
+
+/// Stop listening, so that the port is free again, and let the plugin go.
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        {
+            let mut l = self.link.lock().unwrap();
+            l.stopped = true;
+            l.current += 1;
+            l.to_plugin = None;
+        }
+        // Wakes the listener, which then sees that it is stopped and closes the port.
+        if TcpStream::connect(("127.0.0.1", self.port)).is_ok()
+            && let Some(t) = self.listener.take()
+        {
+            let _ = t.join();
         }
     }
 }
@@ -281,6 +321,7 @@ fn parse(v: &Value, link: &mut Link) -> Option<BridgeEvent> {
                 can_press: flag("can_press"),
                 text: v["text"].as_str().unwrap_or("").to_owned(),
                 note: v["note"].as_str().unwrap_or("").to_owned(),
+                account: v["account"].as_str().unwrap_or("").to_owned(),
                 streams: Vec::deserialize(&v["streams"]).unwrap_or_default(),
                 video_note: v["video_note"].as_str().unwrap_or("").to_owned(),
             }))
@@ -288,6 +329,7 @@ fn parse(v: &Value, link: &mut Link) -> Option<BridgeEvent> {
         "clicked" => Some(BridgeEvent::Clicked(panel::name_of(v["custom_id"].as_str()?)?.to_owned())),
         "chat" => Some(BridgeEvent::Chat(Vec::deserialize(&v["messages"]).ok()?)),
         "chat_deleted" => Some(BridgeEvent::ChatDeleted(v["id"].as_str()?.to_owned())),
+        "vote_result" => Some(BridgeEvent::VoteResult(v["error"].as_str().map(str::to_owned))),
         "press_result" => {
             let button = link.pending.remove(&v["id"].as_u64()?)?;
             Some(BridgeEvent::PressResult { button, error: v["error"].as_str().map(str::to_owned) })

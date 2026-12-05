@@ -5,11 +5,15 @@ Connects the robot's Discord button panels to the R08 Twin app on the same compu
 - outlines the button you should press next,
 - tells the app which panel buttons you pressed and what the panel text says,
 - lets the app read the picture of a stream you are watching, without screen sharing,
-- shows the app the streams on the robot's server and the chat around them,
-- presses buttons for the app, if you allow it in the plugin's settings (off by default; Abort always works).
+- shows the app the streams on the robot's server, who else in their voice channels has the Stream Controller role,
+  and the chat around them,
+- presses buttons for the app, if you allow it in the plugin's settings (off by default; Abort always works),
+- sends `/vote` for you when the app asks, with the same setting.
 
-It talks only to `127.0.0.1`. It does not use your token or send requests to Discord itself: a press is a click on the
-real button, and only the buttons listed in `r08Twin/panel.ts` can be pressed.
+It talks only to `127.0.0.1` and does not use your token. A press is a click on the real button, and only the buttons
+listed in `r08Twin/panel.ts` can be pressed. The one request it sends to Discord itself is `/vote target:@you`, for the
+account that is logged in, in the voice channel of the stream on the robot's server, at most every 10 s. It is sent the
+way Discord sends a command you type (`r08Twin/vote.ts`), and the app asks for it only after you pressed Go twice.
 
 Presses do not use the mouse. The pointer stays where it is, and Discord can be behind other windows. The controls have to
 be open in Discord, though, with the panel loaded: in the main chat, or next to it with Equicord's SidebarChat plugin
@@ -27,10 +31,17 @@ Discord does not pass that on, open the channel once. Only the robot's own serve
 > Client mods are against Discord's terms of service, and so is automating a user account. Having the app press buttons
 > may count as that. "Guide me", where you do the clicking, is the more careful choice.
 
+## Several accounts
+
+The app listens on one port at a time, 42808 unless you change it under **Discord plugin** in its settings. Give each
+account's plugin its own **port** and switch accounts in the app, without turning the plugin off and on. Accounts in the
+same Discord share these settings, so give such accounts their own port in **accountPorts**: `name: port` pairs with the
+Discord user name, separated by commas, e.g. `myalt: 42809`. Every other account uses **port**.
+
 ## Stream and chat
 
-The picture is the video that Discord has already decoded. The app gets only the parts it reads (the number table and the
-banner), and the whole picture while its Setup tab is open. You have to be watching the stream, but its window may be
+The picture is the video that Discord has already decoded. The app gets only the parts it reads (the number table, the
+banner and the Votes box), and the whole picture while its Setup tab is open. You have to be watching the stream, but its window may be
 covered. Discord may lower the quality of a small tile, so pop the stream out or enlarge it if numbers become unreadable.
 
 Chat comes from the robot's channel and the voice channels with streams on the same server, never from other channels or
@@ -55,7 +66,7 @@ With several Discord windows or tabs open, the app talks to one that shows the p
 
 ## Messages
 
-JSON over a WebSocket; the app is the server (port 42808) and only accepts connections with Discord's origin. The
+JSON over a WebSocket; the app is the server (port 42808, or the one set in its settings) and only accepts connections with Discord's origin. The
 connection is made by `native.ts` in Discord's main process, because Chromium blocks pages from connecting to programs on
 the same computer. A window that shows the jog panel connects to `/?panel=1` and takes over from one that does not.
 
@@ -68,6 +79,8 @@ the same computer. A window that shows the jog panel connects to `/?panel=1` and
 | plugin | binary: parts of the picture, see `picture.ts` |
 | plugin | `{"type":"clicked","custom_id":string}` |
 | plugin | `{"type":"press_result","id":number,"error":string or null}` |
+| plugin | `{"type":"vote_result","error":string or null}` |
 | app | `{"type":"press","id":number,"custom_id":string}` |
 | app | `{"type":"highlight","custom_id":string or null}` |
+| app | `{"type":"vote","stream":string}`: `/vote` for yourself in that stream's voice channel |
 | app | `{"type":"watch","stream":string or null,"fps":number,"size":[w,h] or null,"regions":[[x,y,w,h]]}`; no regions: everything |

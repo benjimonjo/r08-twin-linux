@@ -86,25 +86,52 @@ plans again from where the robot is, so you may jog it by hand while paused. **C
 bound to "Pause / resume". When something goes wrong the job does not end but pauses with the reason in red, so that you can
 check the robot and then Resume, Cancel or ABORT.
 
+If the stream's **Votes** box (bottom left) is empty, **Press for me** and the controller's **Go** do not start at once: the
+Progress card asks you to press again within 10 s. The second press sends `/vote` for your own Discord account in the
+stream's voice channel, and the move starts 2 s after Discord took the vote. If somebody has voted, or the box cannot be
+seen, the move starts at once. It is off unless you tick **Vote for myself when nobody has** in the settings. Voting needs the
+plugin's **allowPress** setting and works only for streams on the robot's server.
+
+The same second press is asked for when somebody else in the stream's voice channel has the Stream Controller role (bots
+do not count); the message names them. Then the second press only starts the move, unless nobody has voted either. Turn
+this off with **Ask first when another Stream Controller is in the voice chat**.
+
+The robot refuses some turns depending on where the arm is. Its banner then shows MOVING for about a second and IDLE again,
+and the numbers stay the same; the app takes that as a refusal at once, without waiting for the error timeout. Without the
+banner, or if a press simply had no effect, the app waits once more in case the move was only late, and then tries the same
+press once more, as it may have got lost. If the turn is still refused, the app moves
+the other axes first and tries the turn from there, then in smaller steps, and as a last try lifts the tool 12 in, turns up
+there and comes back down to the same height. The joint limits are checked for that too. Only when all of that is refused,
+or turns are refused five times in one job, does the job stop. In **Guide me** you are first asked to press the button
+again, in case the click was missed. Refused moves of X, Y or Z still stop the job.
+
+The window has the app's own title bar instead of the desktop's: **ABORT** is always at the top right, next to the cog for
+the settings and the buttons to minimise, maximise and close. Drag the bar to move the window, double-click it to maximise,
+and drag an edge to resize. The settings open in a window of their own.
+
+To switch between Discord accounts, e.g. your main and an alt, give each account's R08Twin plugin its own port (42808 and
+42809, say) and type the port of the one you want under **Discord plugin** in the settings, then press Enter or **Use**. The app
+lets the other plugin go and waits on the new port; the settings show which account is connected. If both accounts run in
+the same Discord, they share the plugin's settings: put the alt in **accountPorts** instead, e.g. `myalt: 42809`.
+
 The step size is read from the panel's text before every press, so a change made by somebody else is followed. A step press
 counts once the text shows it. If the panel is slow and that takes more than 3.5 s, the job stops with an error, unless
-**Ignore step size errors** is ticked on the Move tab: then it goes on as if the press worked, and if it did not, the next move
+**Ignore step size errors** is ticked in the settings: then it goes on as if the press worked, and if it did not, the next move
 has the wrong size and the job plans again from it. That move may be bigger than planned, so only tick it while the panel is
 slow.
 
 The app measures how late the stream is: the time from a press to the first sign of movement, for every press on a robot at
 rest. From the slowest of the last six it works out how long to wait before it decides that a press had no effect. Until the first
-measurement it waits 10 s. **Error timeout** on the Move tab shows both; choose **Manual** there to set the time yourself, from 1 to
+measurement it waits 10 s. **Error timeout** in the settings shows both; choose **Manual** there to set the time yourself, from 1 to
 60 s. It also applies to a press that is already being waited for. Measuring needs the
 plugin, because the app has to know when a button was pressed.
 
 The app works out the joint angles along every planned press and compares them with the robot's limits. If the usual order of the
 presses brings a joint within 5° of a limit, it looks for another order; if there is none, or the arm does not reach that far, the
 move does not start and the Move tab says which press is the problem. Moves away from a limit are always allowed. Within 15° you get
-a warning, also while somebody else moves the robot. Both distances are in Setup. This covers **Guide me**, **Press for me** and the
+a warning, also while somebody else moves the robot. Both distances are in the settings. This covers **Guide me**, **Press for me** and the
 controller's **Go**, but not single presses on the panel or with the controller. The angles are estimates from the model, and the
-real robot may have tighter limits or stop for other reasons. J4 and J6 can be turned more than once, which the numbers do not
-show, so for them there is only a warning.
+real robot may have tighter limits or stop for other reasons. J4 and J6 turn without end, so they have no limits here.
 
 Moving the robot needs the **Stream Controller** role on its Discord server. The plugin checks this all the time; without the
 role, "Guide me", "Press for me", the panel buttons and the controller are blocked, and a running job stops. Without the plugin
@@ -128,12 +155,12 @@ control panel's text, and chat from the robot's channel and the streams' channel
 
 **Ask local AI for a pose** on the Move tab uses [Ollama](https://ollama.com), which is optional. If it is not running, the app
 starts it when you press **Suggest**, and stops it again when you close the app. An Ollama that was already running is left
-alone. The model and address are in Setup; get a model with `ollama pull qwen2.5:7b-instruct`.
+alone. The model and address are in the settings; get a model with `ollama pull qwen2.5:7b-instruct`.
 
 The AI gets your question, the current pose and everything on the Map tab, so "5 inches above Plate 1" works. With **Show it the
 camera** it also gets one picture of the robot stream. That needs a model that can see, such as `ollama pull qwen3.5:4b`. If the
-model in Setup cannot, the smallest installed one that can answers instead, and the Log tab says so. The picture goes to the AI
-address in Setup, which is your own computer unless you change it.
+model in the settings cannot, the smallest installed one that can answers instead, and the Log tab says so. The picture goes to the AI
+address in the settings, which is your own computer unless you change it.
 
 It only fills in the target fields. The app does the sums, and lifts a target that is below the top of a mapped object. The model
 can still be wrong, above all about things that are only in the picture, as the camera is not calibrated. Check the numbers and the

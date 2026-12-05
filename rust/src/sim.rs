@@ -14,11 +14,13 @@ pub struct Sim {
     pub ignore: u32,
     /// Report readings at all (test hook for a lost read-out).
     pub visible: bool,
+    /// Shows MOVING until then without moving, as the real robot does for a move it refuses.
+    flicker_until: f64,
 }
 
 impl Sim {
     pub fn new(pose: Pose, level: usize) -> Self {
-        Self { pose, goal: pose, level, t: 0.0, shows_step: true, ignore: 0, visible: true }
+        Self { pose, goal: pose, level, t: 0.0, shows_step: true, ignore: 0, visible: true, flicker_until: 0.0 }
     }
 
     pub fn press(&mut self, button: &str) {
@@ -39,6 +41,11 @@ impl Sim {
         }
     }
 
+    /// Refuse a move, as the robot does: MOVING for about a second, then IDLE, and nothing moved.
+    pub fn refuse(&mut self) {
+        self.flicker_until = self.t + 1.0;
+    }
+
     pub fn tick(&mut self, now: f64, obs: &mut Observation) {
         let dt = (now - self.t).clamp(0.0, 0.2);
         self.t = now;
@@ -49,6 +56,7 @@ impl Sim {
             moving |= left.abs() > 1e-9;
             self.pose[i] += left.clamp(-speed * dt, speed * dt);
         }
+        moving |= now < self.flicker_until;
         obs.has_banner = true;
         obs.busy = Some(moving);
         if moving {

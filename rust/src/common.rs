@@ -53,6 +53,10 @@ pub struct Settings {
     pub limit_warn: f64,
     pub pos_tol: f64,
     pub ang_tol: f64,
+    /// When nobody is in the stream's Votes box, "Press for me" and Go first vote for you, after a second press.
+    pub vote_on_go: bool,
+    /// The same second press when somebody else with the Stream Controller role is in the stream's voice channel.
+    pub warn_controllers: bool,
     /// A step press that does not show on the panel text in time is taken as done. The next move shows if it was not.
     pub ignore_step_error: bool,
     /// Does the panel's Step+ make the step bigger?
@@ -85,6 +89,8 @@ impl Default for Settings {
             pos_tol: 0.15,
             ang_tol: 1.0,
             ignore_step_error: false,
+            vote_on_go: false,
+            warn_controllers: true,
             step_plus_larger: true,
             ocr_fps: 15.0,
             viz_deg_s: 25.0,

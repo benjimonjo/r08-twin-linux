@@ -130,8 +130,9 @@ fn rotation_error(cur: &Matrix3<f64>, target: &Matrix3<f64>) -> V3 {
     V3::new(r[(2, 1)] - r[(1, 2)], r[(0, 2)] - r[(2, 0)], r[(1, 0)] - r[(0, 1)]) * (angle / (2.0 * angle.sin()))
 }
 
+/// J4 and J6 turn without end, so only the others are held to their limits.
 fn clamp_joints(mut q: Joints) -> Joints {
-    for i in 0..6 {
+    for i in (0..6).filter(|i| !UNWRAP_JOINTS.contains(i)) {
         q[i] = q[i].clamp(ROBOT.limits.min_deg[i].to_radians(), ROBOT.limits.max_deg[i].to_radians());
     }
     q

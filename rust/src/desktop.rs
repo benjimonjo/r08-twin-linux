@@ -10,9 +10,12 @@ pub const APP_ID: &str = "r08-twin-rust";
 const SVG: &[u8] = include_bytes!("../assets/logo/r08-twin.svg");
 const PNG: &[u8] = include_bytes!("../assets/logo/r08-twin.png");
 
-pub fn icon() -> eframe::egui::IconData {
-    let img = image::load_from_memory(PNG).expect("the bundled icon is valid").to_rgba8();
-    eframe::egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+pub fn icon() -> std::sync::Arc<eframe::egui::IconData> {
+    static ICON: std::sync::LazyLock<std::sync::Arc<eframe::egui::IconData>> = std::sync::LazyLock::new(|| {
+        let img = image::load_from_memory(PNG).expect("the bundled icon is valid").to_rgba8();
+        std::sync::Arc::new(eframe::egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() })
+    });
+    ICON.clone()
 }
 
 fn data_dir() -> PathBuf {

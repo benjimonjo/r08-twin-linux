@@ -9,7 +9,7 @@ use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis};
 use crate::kinematics::Joints;
 use crate::latency::{UNMEASURED, visible};
 use crate::limits;
-use crate::planner::{Press, describe_plan, fmt_step, read_res, shows, step_value};
+use crate::planner::{Press, describe_plan, finest, fmt_step, read_res, shows, step_value};
 use crate::reader::Observation;
 
 const MAX_RETRIES: u32 = 2;
@@ -28,6 +28,13 @@ const FINAL_MIN_WAIT: f64 = 0.6;
 const PRESS_REPLY_TIMEOUT: f64 = 5.0;
 /// Auto mode waits this long for a lost read-out to come back. It presses nothing meanwhile.
 const LOST_MAX: f64 = 30.0;
+/// Turns the robot may refuse in one job before it stops.
+const MAX_REFUSALS: u32 = 5;
+/// The robot refuses turns depending on where it is. As a last try, the turn is done this much higher (inches).
+const DETOUR_LIFT: f64 = 12.0;
+/// A refused move shows MOVING for about a second and then IDLE again, with the same numbers. This long after that IDLE,
+/// a move that went through would show in the numbers.
+const REFUSED_IDLE: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -99,6 +106,21 @@ pub struct Guide {
     unseen_until: f64,
     /// Was the other button that the user pressed one that moves the robot?
     wrong_moves: bool,
+    /// Why the job plans again once the robot stands still.
+    wrong_why: &'static str,
+    /// An axis left out for now because the robot refused to turn it.
+    postponed: Option<usize>,
+    /// Axes that were left out once already in this job.
+    was_postponed: [bool; 6],
+    /// Axes whose refused turn was simply tried again once, in case the press got lost.
+    tried_again: [bool; 6],
+    /// The largest step size (as a level) each axis may still use. A refused turn makes it smaller.
+    coarsest: [usize; 6],
+    refusals: u32,
+    /// Where to go first, higher up, to do a refused turn there. Then on to the target.
+    detour: Option<Target>,
+    /// A detour was made in this job.
+    detoured: bool,
     /// Short text for the UI: (title, detail).
     pub banner: (String, String),
     target: Target,
@@ -141,6 +163,14 @@ impl Guide {
             wait: UNMEASURED,
             unseen_until: f64::NEG_INFINITY,
             wrong_moves: false,
+            wrong_why: "",
+            postponed: None,
+            was_postponed: [false; 6],
+            tried_again: [false; 6],
+            coarsest: [0; 6],
+            refusals: 0,
+            detour: None,
+            detoured: false,
             banner: ("Idle".into(), String::new()),
             target: [None; 6],
             plan: Vec::new(),
@@ -239,6 +269,8 @@ impl Guide {
             (self.target, self.mode, self.t_start) = (target, mode, now);
             (self.index, self.rounds, self.presses, self.retries) = (0, 0, 0, 0);
             (self.lost, self.blind, self.paused, self.resumed) = (None, 0.0, false, false);
+            (self.postponed, self.was_postponed, self.coarsest, self.refusals) = (None, [false; 6], [0; 6], 0);
+            (self.detour, self.detoured, self.tried_again) = (None, false, [false; 6]);
             // The first click can come before the next look at the numbers.
             (self.before, self.seq_before) = (pose, obs.seq);
             let text = format!("Started: {} presses   {}", self.plan.len(), describe_plan(&self.plan));
@@ -326,6 +358,7 @@ impl Guide {
                         self.blind = 0.0;
                     }
                     self.state = State::Wrong;
+                    self.wrong_why = "different button pressed";
                     self.out.push(Action::ClearHighlight);
                     self.banner = ("Checking…".into(), format!("you pressed {b}"));
                 } else if let Some(level) = level {
@@ -418,7 +451,7 @@ impl Guide {
                 let dt = now - self.t_press - self.blind;
                 let seen = !self.wrong_moves || obs.last_moving > self.t_press || obs.t_change > self.t_press;
                 if dt >= 1.2 && (seen || dt >= self.wait) && self.settled(now, obs, s) {
-                    self.replan(now, pose, s, "different button pressed", false);
+                    self.replan(now, pose, s, self.wrong_why, false);
                 }
             }
             State::Final => self.poll_final(now, obs, pose, s),
@@ -456,8 +489,14 @@ impl Guide {
             return;
         }
         if obs.seq == self.seq_before {
-            if dt > self.wait && obs.busy != Some(true) {
-                self.no_effect();
+            let flicked = obs.has_banner
+                && obs.last_moving >= self.t_press
+                && obs.busy == Some(false)
+                && now - obs.last_moving >= REFUSED_IDLE
+                // The numbers were read since, so they would show a move.
+                && obs.t_read >= obs.last_moving + REFUSED_IDLE;
+            if flicked || dt > self.wait && obs.busy != Some(true) {
+                self.refused(now, pose, s, flicked);
             }
             return;
         }
@@ -471,7 +510,7 @@ impl Guide {
             return self.advance(now);
         }
         if moved.abs() <= res * 1.2 {
-            return self.no_effect();
+            return self.refused(now, pose, s, false);
         }
         self.log(Level::Warn, format!("{name} moved {moved:+.1}{}, expected {expect:+.1}", UNITS[axis]));
         if moved * expect < 0.0 && self.mode == Mode::Auto {
@@ -528,6 +567,54 @@ impl Guide {
         obs.step.filter(|_| self.step_unconfirmed.is_none()).map(|(l, _)| l)
     }
 
+    /// A jog had no effect. A turn the robot refuses is left for later, then tried in smaller steps.
+    /// `seen`: the banner showed the robot take the press and stop again, so no late move can follow.
+    fn refused(&mut self, now: f64, pose: &Pose, s: &Settings, seen: bool) {
+        let Press::Jog { axis, level, .. } = self.plan[self.index] else { return self.no_effect() };
+        // A user may simply have missed the button; let them try once more. Not if the robot was seen to refuse it.
+        if axis < 3 || self.mode == Mode::Assist && self.retries == 0 && !seen {
+            return self.no_effect();
+        }
+        let name = self.plan[self.index].button();
+        self.refusals += 1;
+        if self.refusals > MAX_REFUSALS {
+            return self.fail(&format!("The robot keeps refusing turns, {name} last. Check it before going on."));
+        }
+        let tol = |a: usize| if a < 3 { s.pos_tol } else { s.ang_tol };
+        let others =
+            (0..6).any(|a| a != axis && self.target[a].is_some_and(|t| axis_delta(a, pose[a], t).abs() > tol(a)));
+        let how = if !self.tried_again[axis] && !seen {
+            // The press may only have got lost. After the wait below, it is safe to press again.
+            self.tried_again[axis] = true;
+            format!("{name} had no effect. Trying it once more.")
+        } else if others && !self.was_postponed[axis] {
+            (self.postponed, self.was_postponed[axis]) = (Some(axis), true);
+            format!("{name} was refused. Moving the other axes first, then trying {} again.", AXES[axis])
+        } else if level < finest(axis, s.ang_tol) && self.detour.is_none() {
+            self.postponed = None;
+            self.coarsest[axis] = level + 1;
+            format!("{name} was refused. Trying {} in smaller steps.", AXES[axis])
+        } else if !self.detoured {
+            // It depends on where the arm is: turn higher up, then come back down to the same height.
+            self.target[2] = self.target[2].or(Some(pose[2]));
+            let mut via = [None; 6];
+            (via[2], via[axis]) = (Some(pose[2] + DETOUR_LIFT), self.target[axis]);
+            (self.detour, self.detoured, self.postponed, self.coarsest[axis]) = (Some(via), true, None, 0);
+            format!(
+                "{name} was refused. Lifting the tool {DETOUR_LIFT} in to turn {} up there, then coming back down.",
+                AXES[axis]
+            )
+        } else {
+            return self.fail(&format!("The robot refuses {name} here, also in smaller steps and higher up."));
+        };
+        self.log(Level::Warn, how);
+        // Plan again once the robot stands still; a move that was only late shows up meanwhile.
+        (self.state, self.wrong_moves, self.wrong_why) = (State::Wrong, !seen, "refused turn");
+        (self.wait, self.t_press, self.blind, self.retries) = (self.motion_wait, now, 0.0, 0);
+        self.out.push(Action::ClearHighlight);
+        self.banner = ("Finding another way…".into(), format!("{name} was refused"));
+    }
+
     fn no_effect(&mut self) {
         let name = self.plan[self.index].button();
         self.retries += 1;
@@ -554,14 +641,23 @@ impl Guide {
         if dt < FINAL_MIN_WAIT || (!self.settled(now, obs, s) && dt < SETTLE_MAX) {
             return;
         }
+        if let Some(a) = self.postponed.take() {
+            self.log(Level::Info, format!("Trying {} again.", AXES[a]));
+            return self.replan(now, pose, s, "the refused turn", false);
+        }
+        let goal = self.detour.unwrap_or(self.target);
         let worst = (0..6)
-            .filter_map(|a| Some((a, axis_delta(a, pose[a], self.target[a]?))))
+            .filter_map(|a| Some((a, axis_delta(a, pose[a], goal[a]?))))
             .filter(|(a, e)| e.abs() > if *a < 3 { s.pos_tol } else { s.ang_tol })
             .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
         match worst {
             Some((a, e)) => {
                 let why = format!("{} is {e:+.1}{} off", AXES[a], UNITS[a]);
                 self.replan(now, pose, s, &why, true);
+            }
+            None if self.detour.take().is_some() => {
+                self.log(Level::Info, "Turned higher up; coming back down.");
+                self.replan(now, pose, s, "back from the detour", false);
             }
             None => {
                 let at: Vec<String> = (0..6)
@@ -587,7 +683,11 @@ impl Guide {
         if self.rounds > MAX_ROUNDS {
             return self.fail("Could not reach the target within tolerance. It may be out of reach.");
         }
-        let plan = limits::plan(pose, &self.target, self.panel.level, s, self.joints.as_ref());
+        let mut target = self.detour.unwrap_or(self.target);
+        if let Some(a) = self.postponed {
+            target[a] = None;
+        }
+        let plan = limits::plan_limited(pose, &target, self.panel.level, s, self.joints.as_ref(), self.coarsest);
         if let Some(why) = plan.blocked(s) {
             return self.fail(&format!("Stopped to stay within the joint limits: {why}"));
         }
