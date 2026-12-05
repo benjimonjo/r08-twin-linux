@@ -3,7 +3,7 @@ Name:           r08-twin
 Version:        %{pkg_version}
 Release:        %{pkg_release}
 Summary:        Live 3D twin and jog-panel guide for the R08 robot stream
-License:        LicenseRef-Unspecified
+License:        GPL-3.0-or-later AND MIT
 URL:            https://github.com/benjimonjo/r08-twin-linux
 ExclusiveArch:  x86_64
 # The libraries (libpipewire, glibc) are found in the program. Fedora and openSUSE both name fonts like this.
@@ -26,4 +26,5 @@ cp -a %{stage}/. %{buildroot}/
 /usr/share/icons/hicolor/scalable/apps/r08-twin-rust.svg
 /usr/share/icons/hicolor/256x256/apps/r08-twin-rust.png
 /usr/share/doc/r08-twin
+/usr/share/licenses/r08-twin
 /usr/share/r08-twin

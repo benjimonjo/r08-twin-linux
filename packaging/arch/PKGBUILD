@@ -7,7 +7,7 @@ pkgrel=1
 pkgdesc="Live 3D twin and jog-panel guide for the R08 robot stream"
 arch=('x86_64')
 url="https://github.com/benjimonjo/r08-twin-linux"
-license=('LicenseRef-Unspecified')
+license=('GPL-3.0-or-later' 'MIT')
 depends=('glibc' 'gcc-libs' 'libpipewire' 'ttf-dejavu')
 # The digit reader starts from DejaVu Sans (or Liberation Sans); any other font would not do.
 optdepends=('xdg-desktop-portal: sharing a window on Wayland')
@@ -24,6 +24,7 @@ package() {
     install -Dm644 share/icons/hicolor/256x256/apps/r08-twin-rust.png \
         "$pkgdir/usr/share/icons/hicolor/256x256/apps/r08-twin-rust.png"
     install -Dm644 README.md "$pkgdir/usr/share/doc/r08-twin/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/r08-twin/LICENSE"
     install -Dm644 LICENSE-controller-pictures "$pkgdir/usr/share/licenses/r08-twin/LICENSE-controller-pictures"
     install -Dm644 LICENSE-DejaVu-font "$pkgdir/usr/share/licenses/r08-twin/LICENSE-DejaVu-font"
     install -Dm755 equicord-plugin/install.sh "$pkgdir/usr/share/r08-twin/equicord-plugin/install.sh"

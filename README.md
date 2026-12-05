@@ -381,3 +381,10 @@ The decals and covers on the model are the meshes in `assets/robot`, traced and 
 covers change, edit `assets/robot/make.py` and run `python3 assets/robot/make.py` (needs
 numpy, scipy and opencv-python), then build again. The tarp is simulated in `src/cloth.rs`, where its size and stiffness are; after
 changing them, run `cargo test --release drop_the_sheet -- --ignored` to drape it anew.
+
+## License
+
+R08 Twin is free software under the [GNU General Public License, version 3 or later](LICENSE): you may use, change and
+share it, and versions you share must stay under the same license. The controller pictures in `assets/controllers` are
+under the [MIT license](assets/controllers/LICENSE) of their author. The robot model in `robot_files` and
+`Fanuc-R-2000iA-200F.robot` comes from its own source and keeps its own terms.
