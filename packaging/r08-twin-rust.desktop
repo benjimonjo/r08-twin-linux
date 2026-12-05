@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=R08 Twin
+Comment=Live 3D twin and jog-panel guide for the R08 robot stream
+Exec=r08-twin
+Icon=r08-twin-rust
+Terminal=false
+Categories=Utility;
+StartupWMClass=r08-twin-rust

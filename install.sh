@@ -37,14 +37,15 @@ has_font() {
 install_packages() {
     say "Installing the libraries and the font that the app needs."
     if command -v pacman >/dev/null 2>&1; then
-        as_root pacman -S --needed --noconfirm libpipewire sdl3 ttf-dejavu
+        as_root pacman -S --needed --noconfirm libpipewire ttf-dejavu
     elif command -v dnf >/dev/null 2>&1; then
-        as_root dnf install -y pipewire-libs SDL3 dejavu-sans-fonts
+        as_root dnf install -y pipewire-libs dejavu-sans-fonts
     elif command -v apt-get >/dev/null 2>&1; then
         as_root apt-get update
-        as_root apt-get install -y libpipewire-0.3-0t64 libsdl3-0 fonts-dejavu-core
+        if apt-cache show libpipewire-0.3-0t64 >/dev/null 2>&1; then pipewire=libpipewire-0.3-0t64; else pipewire=libpipewire-0.3-0; fi
+        as_root apt-get install -y "$pipewire" fonts-dejavu-core
     elif command -v zypper >/dev/null 2>&1; then
-        as_root zypper --non-interactive install libpipewire-0_3-0 libSDL3-0 dejavu-fonts
+        as_root zypper --non-interactive install libpipewire-0_3-0 dejavu-fonts
     else
         return 1
     fi </dev/null
@@ -123,7 +124,7 @@ main() {
         missing=$(missing_libraries "$tmp/app/r08-twin")
         if [ -n "$missing" ]; then
             say "$missing" >&2
-            die "nothing was installed, as these are missing. The app needs PipeWire, SDL 3 and a distribution at least as new as Debian 13 or Ubuntu 26.04."
+            die "nothing was installed, as these are missing. The app needs PipeWire and a distribution at least as new as Debian 12 or Ubuntu 22.04."
         fi
         has_font || say "Note: without the DejaVu Sans or Liberation Sans font, the app may misread numbers at first."
     fi

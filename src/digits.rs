@@ -192,16 +192,22 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 /// Digits drawn from whatever common sans fonts are installed. Only used until real samples are learned.
 fn render_seeds() -> Vec<Template> {
-    const FONTS: [&str; 6] = [
+    const FONTS: [&str; 7] = [
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/DejaVuSans.ttf",
         "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
     ];
-    let mut fonts: Vec<FontVec> =
-        FONTS.iter().filter_map(|p| FontVec::try_from_vec(std::fs::read(p).ok()?).ok()).collect();
+    let load = |p: &str| FontVec::try_from_vec(std::fs::read(p).ok()?).ok();
+    let mut fonts: Vec<FontVec> = FONTS.iter().filter_map(|p| load(p)).collect();
+    if fonts.is_empty() {
+        // An AppImage brings its own copy of DejaVu Sans, for systems that have neither font.
+        let bundled = std::env::var_os("APPDIR").map(|d| format!("{}{}", d.to_string_lossy(), FONTS[1]));
+        fonts.extend(bundled.and_then(|p| load(&p)));
+    }
     if fonts.is_empty() {
         // The GUI toolkit always ships Hack, a relative of DejaVu Sans Mono.
         let defs = eframe::egui::FontDefinitions::default();

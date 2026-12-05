@@ -1,0 +1,32 @@
+# Packages the released program for Arch, CachyOS and Manjaro. CI builds it from the tarball next to this file:
+#   R08_LABEL=v0.1.4 makepkg
+# It can also go to the AUR as r08-twin-bin, with the tarball's release address as its source.
+pkgname=r08-twin
+_label=${R08_LABEL:-v0.1.3}
+pkgver=${R08_PKGVER:-${_label#v}}
+pkgrel=1
+pkgdesc="Live 3D twin and jog-panel guide for the R08 robot stream"
+arch=('x86_64')
+url="https://github.com/benjimonjo/r08-twin-linux"
+license=('LicenseRef-Unspecified')
+depends=('glibc' 'gcc-libs' 'libpipewire' 'ttf-font')
+optdepends=('ttf-dejavu: the digit reader starts from DejaVu Sans or Liberation Sans'
+            'xdg-desktop-portal: sharing a window on Wayland')
+options=('!strip' '!debug')
+source=("r08-twin-$_label-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "r08-twin-$_label-x86_64"
+    install -Dm755 r08-twin "$pkgdir/usr/bin/r08-twin"
+    install -Dm644 share/applications/r08-twin-rust.desktop "$pkgdir/usr/share/applications/r08-twin-rust.desktop"
+    install -Dm644 share/icons/hicolor/scalable/apps/r08-twin-rust.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/r08-twin-rust.svg"
+    install -Dm644 share/icons/hicolor/256x256/apps/r08-twin-rust.png \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/r08-twin-rust.png"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/r08-twin/README.md"
+    install -Dm644 LICENSE-controller-pictures "$pkgdir/usr/share/licenses/r08-twin/LICENSE-controller-pictures"
+    install -Dm755 equicord-plugin/install.sh "$pkgdir/usr/share/r08-twin/equicord-plugin/install.sh"
+    install -Dm644 equicord-plugin/README.md "$pkgdir/usr/share/r08-twin/equicord-plugin/README.md"
+    install -Dm644 -t "$pkgdir/usr/share/r08-twin/equicord-plugin/r08Twin" equicord-plugin/r08Twin/*
+}

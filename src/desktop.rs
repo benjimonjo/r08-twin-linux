@@ -62,7 +62,17 @@ fn install_to(data: &Path, program: &Path) -> Result<Vec<PathBuf>> {
 
 /// Add this program to the desktop's menu, for this user only. Returns the files it wrote.
 pub fn install() -> Result<Vec<PathBuf>> {
-    install_to(&data_dir(), &std::env::current_exe()?)
+    install_to(&data_dir(), &program()?)
+}
+
+/// The file to start. In an AppImage that is the AppImage itself: the running program is inside a mount that goes
+/// away when it ends.
+fn program() -> Result<PathBuf> {
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
+    Ok(match appimage {
+        Some(p) => p,
+        None => std::env::current_exe()?,
+    })
 }
 
 #[cfg(test)]

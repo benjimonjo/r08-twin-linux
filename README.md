@@ -7,16 +7,34 @@ target pose, and checks every move against the read-out. A small Equicord plugin
 
 ## Install
 
+It runs on x86-64 Linux from Debian 12 and Ubuntu 22.04 on, and on Fedora, openSUSE, Arch and the like. Each
+[release](https://github.com/benjimonjo/r08-twin-linux/releases/latest) has a package for your distribution:
+
+| Distribution | Download | Install with |
+|---|---|---|
+| Debian, Ubuntu, Mint, Pop!_OS | `r08-twin_VERSION_amd64.deb` | `sudo apt install ./r08-twin_*.deb` |
+| Fedora | `r08-twin-VERSION.x86_64.rpm` | `sudo dnf install ./r08-twin-*.rpm` |
+| openSUSE | the same `.rpm` | `sudo zypper install --allow-unsigned-rpm ./r08-twin-*.rpm` |
+| Arch, CachyOS, Manjaro | `r08-twin-VERSION-x86_64.pkg.tar.zst` | `sudo pacman -U ./r08-twin-*.pkg.tar.zst` |
+| Anything else | `R08_Twin-VERSION-x86_64.AppImage` | `chmod +x R08_Twin-*.AppImage`, then start it |
+
+A package installs `r08-twin` for everybody, with its menu entry, and brings PipeWire and a font with it. To update, install
+the next release's package the same way. The packages are not signed and come from no distribution's repository.
+
+The AppImage needs PipeWire, which every current desktop has, and FUSE to start by double-click; without FUSE, start it with
+`--appimage-extract-and-run`. `./R08_Twin-*.AppImage --install` adds it to the menu; do that again after moving the file.
+
+Or install it for yourself only, without root, into `~/.local/share/r08-twin-rust` with the command `r08-twin-rust`:
+
 ```bash
 curl -fsSL https://github.com/benjimonjo/r08-twin-linux/releases/latest/download/install.sh | sh
 ```
 
-This downloads the latest release, checks it, and puts it into `~/.local/share/r08-twin-rust`, with a menu entry and the command
-`r08-twin-rust` in `~/.local/bin`. If PipeWire, SDL 3 or the font is missing, it installs the packages, which asks for your
-password. It needs x86-64 and Debian 13, Ubuntu 26.04, Fedora, openSUSE Tumbleweed, Arch or something equally new.
+If PipeWire or the font is missing, it installs them, which asks for your password. Run it again to update. To remove it but
+keep the settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.1` installs that version.
 
-Run it again to update. To remove the app but keep its settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.1` installs that
-version. The Discord plugin is built separately, see `equicord-plugin/README.md`.
+The Discord plugin is built separately, see `equicord-plugin/README.md`. The packages put a copy of it into
+`/usr/share/r08-twin/equicord-plugin`.
 
 ## Try it without installing
 
@@ -38,21 +56,17 @@ distribution's is too old) and:
 | Debian 13, recent Ubuntu | `sudo apt install build-essential clang pkg-config libpipewire-0.3-dev libsdl3-dev` |
 | openSUSE | `sudo zypper install gcc clang pkgconf pipewire-devel SDL3-devel` |
 
-Debian 12 and Ubuntu 24.04 have no SDL 3 package. To *run* the finished program, only the PipeWire and SDL 3 libraries are
-needed, and the DejaVu Sans or Liberation Sans font, which the digit reader starts from; GStreamer is not.
+Without an SDL 3 package (Debian 12, Ubuntu 24.04 and older), build SDL 3 into the program instead, which needs `cmake`
+and `libudev-dev` in place of the SDL 3 package: `cargo build --release --features static-sdl`. The release packages are built
+that way. To *run* the program, only the PipeWire library is needed then, and the DejaVu Sans or Liberation Sans font, which
+the digit reader starts from; GStreamer is not.
 
 ### Finished builds
 
-GitHub builds and tests the app on every push (`.github/workflows/build.yml`) and keeps the package on the run's page under
-**Actions**. It holds the program for x86-64 and the Discord plugin. `sh install.sh --file PACKAGE.tar.gz` installs one. To
-run it without installing, these are needed:
-
-| Distribution | Packages |
-|---|---|
-| Arch, CachyOS, Manjaro | `sudo pacman -S --needed libpipewire sdl3 ttf-dejavu` |
-| Fedora | `sudo dnf install pipewire-libs SDL3 dejavu-sans-fonts` |
-| Debian 13, Ubuntu 26.04 | `sudo apt install libpipewire-0.3-0t64 libsdl3-0 fonts-dejavu-core` |
-| openSUSE | `sudo zypper install libpipewire-0_3-0 libSDL3-0 dejavu-fonts` |
+GitHub builds the program on Ubuntu 22.04, so that it runs on every newer distribution, and makes all the packages above
+from it (`packaging/package.sh`, and `packaging/arch/PKGBUILD` for Arch). Each package is then installed and started on a
+fresh Debian 12 and 13, Ubuntu 22.04 and 26.04, Fedora, openSUSE Tumbleweed and Arch (`.github/workflows/build.yml`). The
+packages of every push are on the run's page under **Actions**; `sh install.sh --file PACKAGE.tar.gz` installs the tarball.
 
 To publish a release, set the version in `Cargo.toml`, build once so that `Cargo.lock` follows, commit, and push a tag with the
 same version, such as `v0.1.0`.

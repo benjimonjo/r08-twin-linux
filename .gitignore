@@ -4,3 +4,4 @@ __pycache__/
 ocr_debug/
 r08_config.json
 r08_digits.npz
+dist/

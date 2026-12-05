@@ -4,6 +4,11 @@ version = "0.1.3"
 edition = "2024"
 description = "Live 3D twin and jog-panel guide for the R08 robot stream"
 
+[features]
+# Build SDL 3 into the program instead of using the system's, as the release packages do: then it runs on distributions
+# without an SDL 3 package. Needs cmake and a C compiler.
+static-sdl = ["sdl3/build-from-source-static"]
+
 [dependencies]
 ab_glyph = "0.2.32"
 anyhow = "1.0.105"
