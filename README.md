@@ -18,8 +18,9 @@ It runs on x86-64 Linux from Debian 13 and Ubuntu 24.04 on, and on Fedora, openS
 | Arch, CachyOS, Manjaro | `r08-twin-VERSION-x86_64.pkg.tar.zst` | `sudo pacman -U ./r08-twin-*.pkg.tar.zst` |
 | Anything else | `R08_Twin-VERSION-x86_64.AppImage` | `chmod +x R08_Twin-*.AppImage`, then start it |
 
-A package installs `r08-twin` for everybody, with its menu entry, and brings PipeWire and a font with it. To update, install
-the next release's package the same way. The packages are not signed and come from no distribution's repository.
+A package installs `r08-twin` for everybody, with its menu entry, and brings PipeWire and a font with it. The app tells you
+when a new release is out and can install it itself (see [Updates](#updates)); you can also install the next release's package
+the same way. The packages are not signed and come from no distribution's repository.
 
 The AppImage needs PipeWire, which every current desktop has, and FUSE to start by double-click; without FUSE, start it with
 `--appimage-extract-and-run`. `./R08_Twin-*.AppImage --install` adds it to the menu; do that again after moving the file.
@@ -30,7 +31,8 @@ Or install it for yourself only, without root, into `~/.local/share/r08-twin-rus
 curl -fsSL https://github.com/benjimonjo/r08-twin-linux/releases/latest/download/install.sh | sh
 ```
 
-If PipeWire or the font is missing, it installs them, which asks for your password. Run it again to update. To remove it but
+If PipeWire or the font is missing, it installs them, which asks for your password. The app updates itself, or run the command
+again to update. To remove it but
 keep the settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.1` installs that version.
 
 The Discord plugin is built separately, see `equicord-plugin/README.md`. The packages put a copy of it into
@@ -70,6 +72,11 @@ packages of every push are on the run's page under **Actions**; `sh install.sh -
 
 To publish a release, set the version in `Cargo.toml`, build once so that `Cargo.lock` follows, commit, and push a tag with the
 same version, such as `v0.1.0`.
+
+The same run builds the AUR package `r08-twin-bin` from `packaging/aur/PKGBUILD` and checks it with `makepkg`. A release
+also publishes it to the AUR once the repository has an `AUR_SSH_KEY` secret: the private SSH key of an AUR account (add
+its public key to the account at aur.archlinux.org). Without the secret, nothing goes to the AUR. Then Arch users can
+install it with `paru -S r08-twin-bin` or `yay -S r08-twin-bin`, and update it with the rest of the system.
 
 The picture comes from one of these:
 
@@ -166,6 +173,54 @@ through Discord, so do not treat it as a safety device.
 
 Without the plugin, "Guide me" still works: confirm each press with **I pressed it** and set the panel step size by hand.
 
+A number in the pose panel turns amber when the reader is not sure of it: nothing could be read, or the readings keep changing
+without settling for more than 1.5 s. Hover over it to see what the stream reads. If one stays amber, teach the digits in
+**Setup**. A reading that jumps further than the robot could have moved is ignored until it has been seen three times in a row;
+a line under the numbers says when that happens.
+
+## Waypoints and routes
+
+**Save current pose** under **Waypoints** keeps the robot's pose under a name; **Load** fills it in as the target.
+
+A route goes through waypoints in order. Type a name under **Route** and press **Make**, then add stops with the **+** next
+to each waypoint; **▲** moves a stop earlier and **×** removes it. Every leg is checked against the joint limits as Go
+would check it, the first one from where the robot is now: a green dot is clear, amber comes close to a limit or could not be
+checked, and red is too close, which keeps the route from starting. Hover over a dot for the reason.
+
+**Start route** fills in the first stop as the target. You start each move yourself with **Guide me** or **Press for me**, and
+it is checked again then. When a move reaches its target, the next stop is filled in; a move that stops or is cancelled stays
+at its stop, to try again or **Skip this stop**. **End the route** stops following it. A route names its waypoints, so a
+waypoint that is deleted has to be removed from the route too.
+
+**Export…** saves all waypoints, routes and mapped objects in one file; **Import…**, or dropping such a file on the window
+while the Move tab is open, adds what is new in one. Nothing is replaced: something whose name is taken gets a number, and
+routes follow it.
+
+## Updates
+
+The app asks GitHub for the latest release when it starts and every 6 hours. When there is a newer one, the window bar says
+so; the **Updates** card at the bottom of the settings has the **Update** button, a link to what is new, and **Check now**. It
+updates the way it was installed:
+
+| Installed as | Update |
+|---|---|
+| AppImage | the new AppImage replaces the file |
+| `install.sh`, for one user | the new version replaces `~/.local/share/r08-twin-rust` |
+| `.deb`, `.rpm` or the release's Arch package | the new package is installed with apt, dnf, zypper or pacman, which asks for your password |
+| `r08-twin-bin` from the AUR | update it with your AUR helper, e.g. `paru -Syu` |
+| built from source | pull and build again |
+
+Every download is checked against the release's `SHA256SUMS` first; a damaged one changes nothing. The new version runs from
+the next start, or press **Restart now** (not while a move runs). **Update automatically** downloads and installs new
+releases without asking, but never restarts the app; a package still waits for your password. It is off until you turn it
+on. Untick **Look for new versions** to keep the app from contacting GitHub at all.
+
+## When something does not work
+
+**Copy diagnostics**, on the Log tab and in the settings' **Updates** card, copies a report to paste into a message: the
+version and how it was installed, the system, the plugin's connection, role and vote, the picture and the reading, the
+controller and the latest log lines. It names your Discord account but has no tokens or settings files.
+
 ## Stream tab
 
 Shows what the plugin knows about the streams on the robot's server (who, where, channel status, viewers, picture size), the
@@ -245,6 +300,9 @@ has its own regions, which stay valid when Discord changes the quality.
 | `cloth.rs` | The tarp over the turntable, as a cloth simulation that sleeps while the arm stands still |
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
 | `bindings.rs` | Saved sets of controller bindings, and their files |
+| `routes.rs`, `files.rs` | Routes through waypoints, and the files that carry waypoints, routes, objects and bindings |
+| `update.rs` | Finds, downloads, checks and installs new releases |
+| `diagnostics.rs` | The report that **Copy diagnostics** copies |
 | `gamepad.rs`, `pad_view.rs` | Game controller, and the page with its picture |
 | `desktop.rs` | The app's icon and menu entry |
 | `sim.rs` | Pretend robot for `--sim` and tests |

@@ -1,0 +1,35 @@
+# Maintainer: benjimonjo <benjimonjo at users dot noreply dot github dot com>
+#
+# The AUR package: the released program, as built by GitHub Actions. CI fills in pkgver and the checksum for each
+# release, writes .SRCINFO, and pushes both to the AUR when the repository has an AUR_SSH_KEY secret.
+pkgname=r08-twin-bin
+pkgver=0.1.4
+pkgrel=1
+pkgdesc="Live 3D twin and jog-panel guide for the R08 robot stream"
+arch=('x86_64')
+url="https://github.com/benjimonjo/r08-twin-linux"
+license=('GPL-3.0-or-later' 'MIT')
+depends=('glibc' 'gcc-libs' 'libpipewire' 'ttf-dejavu')
+optdepends=('xdg-desktop-portal: sharing a window on Wayland')
+provides=('r08-twin')
+conflicts=('r08-twin')
+options=('!strip' '!debug')
+_tag=v$pkgver
+source=("r08-twin-$_tag-x86_64.tar.gz::$url/releases/download/$_tag/r08-twin-$_tag-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "r08-twin-$_tag-x86_64"
+    install -Dm755 r08-twin "$pkgdir/usr/bin/r08-twin"
+    install -Dm644 share/applications/r08-twin-rust.desktop "$pkgdir/usr/share/applications/r08-twin-rust.desktop"
+    install -Dm644 share/icons/hicolor/scalable/apps/r08-twin-rust.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/r08-twin-rust.svg"
+    install -Dm644 share/icons/hicolor/256x256/apps/r08-twin-rust.png \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/r08-twin-rust.png"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/r08-twin/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/r08-twin-bin/LICENSE"
+    install -Dm644 LICENSE-controller-pictures "$pkgdir/usr/share/licenses/r08-twin-bin/LICENSE-controller-pictures"
+    install -Dm755 equicord-plugin/install.sh "$pkgdir/usr/share/r08-twin/equicord-plugin/install.sh"
+    install -Dm644 equicord-plugin/README.md "$pkgdir/usr/share/r08-twin/equicord-plugin/README.md"
+    install -Dm644 -t "$pkgdir/usr/share/r08-twin/equicord-plugin/r08Twin" equicord-plugin/r08Twin/*
+}
