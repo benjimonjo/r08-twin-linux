@@ -4,6 +4,7 @@ use crate::common::{Pose, Settings};
 use crate::gamepad::PadConfig;
 use crate::objects::Object;
 use crate::reader::Region;
+use crate::routes::Route;
 use crate::x11;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,8 @@ pub struct Config {
     pub level: usize,
     pub objects: Vec<Object>,
     pub waypoints: Vec<Waypoint>,
+    /// Routes through the waypoints.
+    pub routes: Vec<Route>,
     /// Lets the desktop reopen the same screen share without asking.
     pub capture_token: Option<String>,
     /// What was last captured in an X11 session.
@@ -62,6 +65,7 @@ impl Default for Config {
             level: 2,
             objects: vec![],
             waypoints: vec![],
+            routes: vec![],
             capture_token: None,
             x11_target: None,
             discord: None,
@@ -133,6 +137,7 @@ impl Config {
             level: v["level"].as_u64().unwrap_or(2).min(5) as usize,
             objects: list("objects").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
             waypoints: list("waypoints").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
+            routes: vec![],
             capture_token: None,
             x11_target: None,
             discord: None,

@@ -7,6 +7,7 @@ use crate::common::*;
 use crate::config::{self, Config, DiscordStream, Waypoint};
 use crate::core::{self, Core, SharedCore};
 use crate::digits::DigitBank;
+use crate::files;
 use crate::gamepad::{self, Layer, PadConfig, PadMode};
 use crate::guide::{Level, Mode};
 use crate::kinematics::{self as k, IkSolution, Joints};
@@ -17,6 +18,7 @@ use crate::pad_view::PadView;
 use crate::planner::{describe_plan, fmt_step, plan_presses};
 use crate::reader::{Frame, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
+use crate::routes::{self, Leg, Route, Setup};
 use crate::{ai, desktop, sim::Sim, x11};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
 use eframe::egui_glow;
@@ -52,6 +54,17 @@ pub struct Options {
 /// What a plan depends on.
 type PlanFor = (Pose, Target, usize, Settings);
 type PadSets = (Bindings, Vec<Bindings>);
+/// What the check of a route's legs depends on.
+type LegsFor = (Option<Pose>, Vec<Pose>, usize, Settings);
+
+/// A route being carried out.
+struct RouteRun {
+    name: String,
+    /// The stop that is the target now.
+    at: usize,
+    /// A move has started since this stop became the target.
+    job_seen: bool,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -122,6 +135,16 @@ pub struct App {
     ai_waits: Option<Instant>,
     ai_reply: Option<Receiver<anyhow::Result<ai::Suggestion>>>,
     waypoint_name: String,
+    /// The route shown under the waypoints, and the name typed for a new one.
+    route_sel: Option<usize>,
+    route_name: String,
+    route_run: Option<RouteRun>,
+    /// The joint-limit check of the shown route's legs, and the one being worked out.
+    route_legs: Option<(LegsFor, Vec<Option<Leg>>)>,
+    route_job: Option<Receiver<(LegsFor, Vec<Option<Leg>>)>>,
+    setup_file: Option<Receiver<anyhow::Result<files::Done<Setup>>>>,
+    /// What happened to the last export or import, and whether it went well.
+    setup_note: (String, bool),
     selected: Option<usize>,
     draft: Option<Draft>,
     map_error: String,
@@ -263,6 +286,13 @@ impl App {
             ai_waits: None,
             ai_reply: None,
             waypoint_name: String::new(),
+            route_sel: None,
+            route_name: String::new(),
+            route_run: None,
+            route_legs: None,
+            route_job: None,
+            setup_file: None,
+            setup_note: Default::default(),
             selected: None,
             draft: None,
             map_error: String::new(),
@@ -934,6 +964,7 @@ impl App {
         });
 
         card(ui, "Waypoints", |ui| {
+            let route = self.route_sel.filter(|&i| i < self.cfg.routes.len());
             let mut delete = None;
             for i in 0..self.cfg.waypoints.len() {
                 ui.horizontal(|ui| {
@@ -944,6 +975,12 @@ impl App {
                     if ui.small_button("×").on_hover_text("Delete").clicked() {
                         delete = Some(i);
                     }
+                    if let Some(r) = route {
+                        let tip = format!("Add to the route “{}”", self.cfg.routes[r].name);
+                        if ui.small_button("+").on_hover_text(tip).clicked() {
+                            self.cfg.routes[r].stops.push(w.name.clone());
+                        }
+                    }
                     let at: Vec<String> = (0..6).map(|i| fmt_axis(i, w.pose[i])).collect();
                     ui.label(&w.name).on_hover_text(at.join("  "));
                 });
@@ -953,12 +990,19 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.waypoint_name).hint_text("Name").desired_width(160.0));
-                let ok = pose.is_some() && !self.waypoint_name.trim().is_empty();
-                if ui.add_enabled(ok, egui::Button::new("Save current pose")).clicked() {
-                    let name = std::mem::take(&mut self.waypoint_name).trim().to_owned();
+                let name = self.waypoint_name.trim().to_owned();
+                let taken = self.cfg.waypoints.iter().any(|w| w.name == name);
+                let ok = pose.is_some() && !name.is_empty() && !taken;
+                let save = ui.add_enabled(ok, egui::Button::new("Save current pose"));
+                if save.on_disabled_hover_text("Needs a readable pose and a new name").clicked() {
+                    self.waypoint_name.clear();
                     self.cfg.waypoints.push(Waypoint { name, pose: pose.unwrap() });
                 }
             });
+            ui.separator();
+            self.routes(ui, core, running);
+            ui.separator();
+            self.setup_files(ui);
         });
 
         card(ui, "Ask local AI for a pose", |ui| {
@@ -1014,6 +1058,275 @@ impl App {
                 Err(e) => core.log(Level::Bad, format!("AI: {e:#}")),
             }
         }
+    }
+
+    /// Choose, make and run routes through the waypoints.
+    fn routes(&mut self, ui: &mut Ui, core: &mut Core, running: bool) {
+        let mut sel = self.route_sel.filter(|&i| i < self.cfg.routes.len());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Route");
+            let shown = sel.map_or("None", |i| self.cfg.routes[i].name.as_str()).to_owned();
+            egui::ComboBox::from_id_salt("route").width(130.0).selected_text(shown).show_ui(ui, |ui| {
+                ui.selectable_value(&mut sel, None, "None");
+                for (i, r) in self.cfg.routes.iter().enumerate() {
+                    ui.selectable_value(&mut sel, Some(i), &r.name);
+                }
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.route_name).hint_text("New route").desired_width(110.0));
+            let name = self.route_name.trim().to_owned();
+            let free = !name.is_empty() && !self.cfg.routes.iter().any(|r| r.name == name);
+            if ui.add_enabled(free, egui::Button::new("Make")).clicked() {
+                self.cfg.routes.push(Route { name, stops: vec![] });
+                self.route_name.clear();
+                sel = Some(self.cfg.routes.len() - 1);
+            }
+            if let Some(i) = sel
+                && ui.add_enabled(self.route_run.is_none(), egui::Button::new("Delete route")).clicked()
+            {
+                self.cfg.routes.remove(i);
+                sel = None;
+            }
+        });
+        self.route_sel = sel;
+        let Some(ri) = sel else {
+            if self.cfg.routes.is_empty() {
+                ui.label(
+                    RichText::new("A route goes through waypoints in order, one move at a time.")
+                        .color(MUTED)
+                        .size(12.0),
+                );
+            }
+            return;
+        };
+        let route = self.cfg.routes[ri].clone();
+        let run_at = self.route_run.as_ref().filter(|r| r.name == route.name).map(|r| r.at);
+        let stops = match route.resolve(&self.cfg.waypoints) {
+            Ok(ws) => Some(ws.iter().map(|w| w.pose).collect::<Vec<Pose>>()),
+            Err(missing) => {
+                ui.colored_label(RED, format!("It goes to “{missing}”, which was deleted. Remove that stop."));
+                None
+            }
+        };
+        let from = run_at.unwrap_or(0);
+        let legs = stops.as_ref().and_then(|p| self.checked_legs(ui, core, &p[from.min(p.len())..]));
+        if route.stops.is_empty() {
+            ui.label(RichText::new("Add waypoints with the + next to them.").color(MUTED).size(12.0));
+        }
+        let (mut remove, mut up) = (None, None);
+        for (j, name) in route.stops.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(run_at.is_none(), |ui| {
+                    if ui.small_button("×").on_hover_text("Remove this stop").clicked() {
+                        remove = Some(j);
+                    }
+                    if ui.add_enabled(j > 0, egui::Button::new("▲").small()).on_hover_text("Earlier").clicked() {
+                        up = Some(j);
+                    }
+                });
+                let leg = j.checked_sub(from).and_then(|k| legs.as_ref()?.get(k).cloned());
+                let (color, tip) = match (run_at, &leg) {
+                    (Some(at), _) if j < at => (GREEN, "done".to_owned()),
+                    (_, Some(Some(l))) => (
+                        match l {
+                            Leg::Blocked(_) => RED,
+                            Leg::Close(_) | Leg::Unchecked => AMBER,
+                            Leg::There | Leg::Clear => GREEN,
+                        },
+                        l.text(),
+                    ),
+                    (_, Some(None)) => (MUTED, "checked once the robot's pose is read".to_owned()),
+                    _ => (MUTED, "checking the joint limits…".to_owned()),
+                };
+                let (r, resp) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, color);
+                resp.on_hover_text(&tip);
+                let text = format!("{}. {name}", j + 1);
+                if run_at == Some(j) {
+                    ui.label(RichText::new(text).strong().color(YELLOW)).on_hover_text(tip);
+                } else {
+                    ui.label(text).on_hover_text(tip);
+                }
+            });
+        }
+        if let Some(j) = remove {
+            self.cfg.routes[ri].stops.remove(j);
+        }
+        if let Some(j) = up {
+            self.cfg.routes[ri].stops.swap(j - 1, j);
+        }
+        let blocked = legs.as_ref().and_then(|l| l.iter().flatten().find(|l| l.blocks()).cloned());
+        if let Some(l) = &blocked {
+            ui.colored_label(RED, format!("A stop is {}.", l.text()));
+        }
+        match &self.route_run {
+            Some(run) if run.name == route.name => {
+                let n = route.stops.len();
+                ui.colored_label(
+                    YELLOW,
+                    format!(
+                        "Stop {} of {n}, “{}”, is the target. Start the move above.",
+                        run.at + 1,
+                        route.stops.get(run.at).map_or("", String::as_str)
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!running, egui::Button::new("Skip this stop")).clicked() {
+                        self.route_step(core, 1);
+                    }
+                    if ui.button("End the route").clicked() {
+                        self.route_run = None;
+                    }
+                });
+            }
+            Some(run) => {
+                ui.label(RichText::new(format!("The route “{}” is running.", run.name)).color(MUTED).size(12.0));
+            }
+            None => {
+                let ok = !running && stops.as_ref().is_some_and(|s| !s.is_empty()) && blocked.is_none();
+                let start = ui.add_enabled(ok, primary("Start route")).on_hover_text(
+                    "Fills in the first stop as the target. Each move is started by you and checked as usual; when it \
+                     reaches its target, the next stop is filled in.",
+                );
+                if start.clicked() {
+                    self.route_run = Some(RouteRun { name: route.name.clone(), at: 0, job_seen: false });
+                    self.route_step(core, 0);
+                }
+            }
+        }
+    }
+
+    /// The joint-limit check of each leg, worked out in the background like [`Self::checked_plan`].
+    fn checked_legs(&mut self, ui: &Ui, core: &Core, stops: &[Pose]) -> Option<Vec<Option<Leg>>> {
+        let wanted = (core.obs.pose, stops.to_vec(), core.guide.panel.level, core.settings.clone());
+        if let Some(done) = self.route_job.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.route_job = None;
+            self.route_legs = Some(done);
+        }
+        if let Some((_, legs)) = self.route_legs.as_ref().filter(|(of, _)| *of == wanted) {
+            return Some(legs.clone());
+        }
+        if self.route_job.is_none() {
+            let (tx, rx) = channel();
+            let (ctx, wanted) = (ui.ctx().clone(), wanted.clone());
+            std::thread::spawn(move || {
+                let legs = routes::check_legs(wanted.0, &wanted.1, wanted.2, &wanted.3);
+                _ = tx.send((wanted, legs));
+                ctx.request_repaint();
+            });
+            self.route_job = Some(rx);
+        }
+        // An older answer is better than none while the robot moves.
+        self.route_legs.as_ref().filter(|(of, _)| of.1 == wanted.1).map(|(_, l)| l.clone())
+    }
+
+    /// Go `by` stops further on the running route, and fill in that stop as the target.
+    fn route_step(&mut self, core: &mut Core, by: usize) {
+        let Some(run) = &mut self.route_run else { return };
+        run.at += by;
+        run.job_seen = false;
+        let (name, at) = (run.name.clone(), run.at);
+        let route = self.cfg.routes.iter().find(|r| r.name == name);
+        let stops = route.map(|r| r.resolve(&self.cfg.waypoints).map(|ws| ws.into_iter().cloned().collect::<Vec<_>>()));
+        match stops {
+            Some(Ok(ws)) if at < ws.len() => {
+                let w = ws[at].clone();
+                self.relative = false;
+                self.set_fields(&w.pose.map(Some));
+                core.log(
+                    Level::Info,
+                    format!("Route “{name}”: stop {} of {}, “{}”, is the target.", at + 1, ws.len(), w.name),
+                );
+            }
+            Some(Ok(_)) => {
+                core.log(Level::Good, format!("Route “{name}” finished."));
+                self.route_run = None;
+            }
+            Some(Err(missing)) => {
+                core.log(Level::Warn, format!("Route “{name}” ended: “{missing}” was deleted."));
+                self.route_run = None;
+            }
+            None => self.route_run = None,
+        }
+    }
+
+    /// After a move of the running route reached its target, the next stop. A move that ended otherwise stays at its
+    /// stop, to be tried again or skipped.
+    fn route_tick(&mut self, core: &mut Core) {
+        let Some(run) = &mut self.route_run else { return };
+        if core.guide.active() {
+            run.job_seen = true;
+        } else if std::mem::take(&mut run.job_seen) && core.guide.banner.0 == "Target reached" {
+            self.route_step(core, 1);
+        }
+    }
+
+    /// Export and import waypoints, routes and objects.
+    fn setup_files(&mut self, ui: &mut Ui) {
+        let got = self.setup_file.as_ref().and_then(|r| r.try_recv().ok());
+        if got.is_some() {
+            self.setup_file = None;
+        }
+        let opened = match got {
+            Some(Ok(files::Done::Opened(s))) => Some(Ok(*s)),
+            Some(Ok(files::Done::Saved(path))) => {
+                self.setup_note = (format!("Exported to {}", path.display()), true);
+                None
+            }
+            Some(Ok(files::Done::Cancelled)) | None => None,
+            Some(Err(e)) => Some(Err(e)),
+        };
+        let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        for got in opened.into_iter().chain(dropped.map(|p| routes::read(&p))) {
+            match got {
+                Ok(theirs) => {
+                    let mut mine = Setup {
+                        waypoints: std::mem::take(&mut self.cfg.waypoints),
+                        routes: std::mem::take(&mut self.cfg.routes),
+                        objects: std::mem::take(&mut self.cfg.objects),
+                    };
+                    let [w, r, o] = mine.merge(theirs);
+                    (self.cfg.waypoints, self.cfg.routes, self.cfg.objects) =
+                        (mine.waypoints, mine.routes, mine.objects);
+                    let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+                    self.setup_note = if w + r + o == 0 {
+                        ("Nothing new in that file.".into(), true)
+                    } else {
+                        let what = [n(w, "waypoint", "waypoints"), n(r, "route", "routes"), n(o, "object", "objects")];
+                        (format!("Imported {}, {} and {}.", what[0], what[1], what[2]), true)
+                    };
+                }
+                Err(e) => self.setup_note = (format!("That did not work: {e:#}."), false),
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            let idle = self.setup_file.is_none();
+            let mine = Setup {
+                waypoints: self.cfg.waypoints.clone(),
+                routes: self.cfg.routes.clone(),
+                objects: self.cfg.objects.clone(),
+            };
+            let ctx = ui.ctx().clone();
+            let mut start = |job: Box<dyn FnOnce() -> anyhow::Result<files::Done<Setup>> + Send>| {
+                let (tx, rx) = channel();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    _ = tx.send(job());
+                    ctx.request_repaint();
+                });
+                self.setup_file = Some(rx);
+            };
+            let export = ui.add_enabled(idle && !mine.is_empty(), egui::Button::new("Export…"));
+            if export.on_hover_text("Save the waypoints, routes and mapped objects as a file").clicked() {
+                let dir = self.dir.clone().unwrap_or_else(config::dir).join("exports");
+                start(Box::new(move || routes::export(&mine, &dir)));
+            }
+            let import = ui.add_enabled(idle, egui::Button::new("Import…"));
+            if import.on_hover_text("Add waypoints, routes and objects from a file. Nothing is replaced").clicked() {
+                start(Box::new(routes::import));
+            }
+            let (text, good) = &self.setup_note;
+            ui.label(RichText::new(text).color(if *good { MUTED } else { AMBER }).size(12.0));
+        });
     }
 
     /// Send the question once the picture for it is there. Without one after a while, it goes without.
@@ -1848,6 +2161,7 @@ impl eframe::App for App {
             self.fields = Default::default();
             self.pad_target = [None; 6];
         }
+        self.route_tick(&mut core);
         let target = self.target(pose);
         self.update_ghost(pose, &target);
         match core.pad.go.take() {

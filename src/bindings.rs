@@ -1,14 +1,10 @@
 //! Named sets of controller bindings, and files with one set for other people or computers.
+use crate::files;
 use crate::gamepad::{Does, Drives, Input, PadConfig, Stick};
-use anyhow::{Context, Result, bail, ensure};
-use ashpd::desktop::ResponseError;
-use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io::{Read, Write};
-use std::os::unix::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Name of the built-in set.
 pub const DEFAULT: &str = "Default";
@@ -113,101 +109,25 @@ pub fn add(sets: &mut Vec<Bindings>, mut b: Bindings) -> String {
 
 // ------------------------------------------------------------------ files
 
-pub enum Done {
-    Saved(PathBuf),
-    Opened(Box<Bindings>),
-    Cancelled,
-}
+pub type Done = files::Done<Bindings>;
 
-fn file_name(name: &str) -> String {
-    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || " -_()".contains(c) { c } else { '_' }).collect();
-    format!("{}.json", if safe.is_empty() { "bindings" } else { &safe })
-}
-
-/// The local file behind a `file://` address.
-fn local_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let raw = &rest.as_bytes()[rest.find('/')?..];
-    let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0);
-    while i < raw.len() {
-        if raw[i] == b'%' {
-            let hex = std::str::from_utf8(raw.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(raw[i]);
-            i += 1;
-        }
-    }
-    Some(OsString::from_vec(out).into())
-}
-
-/// The chosen file; `None` if the user cancelled.
-fn chosen(answer: ashpd::Result<SelectedFiles>) -> Result<Option<PathBuf>> {
-    match answer {
-        Ok(files) => {
-            let uri = files.uris().first().context("no file was chosen")?;
-            Ok(Some(local_path(uri.as_str()).context("only files on this computer can be used")?))
-        }
-        Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(None),
-        Err(e) => Err(e).context("the desktop's file dialog did not work"),
-    }
-}
-
-fn filter() -> FileFilter {
-    FileFilter::new("Controller bindings").glob("*.json")
-}
+const KIND: files::Kind = files::Kind { what: "Controller bindings", fallback_name: "bindings" };
 
 /// Ask where to save the set. Without a file dialog it goes into `fallback`. Blocks until the user has answered.
 pub fn export(b: &Bindings, fallback: &Path) -> Result<Done> {
-    let name = file_name(&b.name);
-    let answer = pollster::block_on(async {
-        let ask = SelectedFiles::save_file().title("Export controller bindings").current_name(name.as_str());
-        ask.filter(filter()).send().await?.response()
-    });
-    let path = match chosen(answer) {
-        Ok(Some(path)) => path,
-        Ok(None) => return Ok(Done::Cancelled),
-        Err(_) => return export_to(b, fallback),
-    };
-    std::fs::write(&path, b.to_json()).with_context(|| format!("could not write {}", path.display()))?;
-    Ok(Done::Saved(path))
-}
-
-/// Write a new file into this folder.
-fn export_to(b: &Bindings, dir: &Path) -> Result<Done> {
-    std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
-    for n in 1..1000 {
-        let name = if n == 1 { b.name.clone() } else { format!("{} ({n})", b.name) };
-        let path = dir.join(file_name(&name));
-        match std::fs::File::create_new(&path) {
-            Ok(mut f) => {
-                f.write_all(b.to_json().as_bytes())?;
-                return Ok(Done::Saved(path));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).with_context(|| format!("could not write {}", path.display())),
-        }
-    }
-    bail!("there are too many files in {}", dir.display())
+    files::save(&KIND, &b.name, &b.to_json(), fallback)
 }
 
 /// Ask for a file and read it. Blocks until the user has answered.
 pub fn import() -> Result<Done> {
-    let answer = pollster::block_on(async {
-        let ask = SelectedFiles::open_file().title("Import controller bindings").multiple(false);
-        ask.filter(filter()).send().await?.response()
-    });
-    match chosen(answer).context("drop the file onto this window instead")? {
+    match files::open(&KIND)? {
         Some(path) => read(&path).map(|b| Done::Opened(b.into())),
         None => Ok(Done::Cancelled),
     }
 }
 
 pub fn read(path: &Path) -> Result<Bindings> {
-    let mut text = String::new();
-    let file = std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
-    file.take(MAX_FILE).read_to_string(&mut text).context("this is not a bindings file")?;
+    let text = files::read_small(path, MAX_FILE, "a bindings file")?;
     let mut b = Bindings::from_json(&text)?;
     if b.name.is_empty() {
         b.name = clean_name(&path.file_stem().unwrap_or_default().to_string_lossy());
@@ -273,17 +193,11 @@ mod tests {
     }
 
     #[test]
-    fn files_and_addresses() {
-        assert_eq!(local_path("file:///home/a/My%20pad%C3%A9.json"), Some("/home/a/My padé.json".into()));
-        assert_eq!(local_path("file://host/x"), Some("/x".into()));
-        assert!(local_path("https://example.com/x").is_none() && local_path("file:///x%2").is_none());
-        assert_eq!(file_name("../a/b"), "___a_b.json");
+    fn a_set_survives_its_file() {
         let dir = std::env::temp_dir().join(format!("r08-bindings-{}", std::process::id()));
         let b = Bindings::of(&mine(), "Pad");
-        for name in ["Pad.json", "Pad (2).json"] {
-            assert!(matches!(export_to(&b, &dir).unwrap(), Done::Saved(p) if p == dir.join(name)));
-        }
-        assert_eq!(read(&dir.join("Pad.json")).unwrap(), b);
+        let path = files::save_in(&b.name, "bindings", &b.to_json(), &dir).unwrap();
+        assert_eq!(read(&path).unwrap(), b);
         std::fs::write(dir.join("big.json"), vec![b' '; 100_000]).unwrap();
         assert!(read(&dir.join("big.json")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
