@@ -199,24 +199,34 @@ routes follow it.
 
 ## Items for the spike
 
-The robot carries things on its spike: wedged into them, or through the hole drilled through a log's centre. To teach an
-item, jog the spike into it as far as it goes to carry it, then on the **Map** tab under **Items for the spike** type a name
-and how deep the spike is in, and press **Save with the spike in it**. That pose holds both the point and the direction, so
-it works whichever way the hole points. Items show in the 3D view: the thick line is the spike inside the item, the thin
-one the way it comes in, and the circle where it enters.
+The robot carries things on its spike: wedged into them, or through the hole drilled through a log's centre. Logs may lie
+on their sides or at odd angles, so an item is taught where it lies, on the **Map** tab under **Items for the spike**. Type a
+name and how far the spike goes in to carry it, then either:
 
-**Pick up** fills in the moves one at a time, on the Move tab:
+- **Hole:** put the spike's tip at the centre of the hole on one side and press **Touch one end**, then on the other side and
+  press **Touch the other end**, then **Save**. Only the tip's position counts, so the spike may be at any angle while you do
+  this. A through-hole can then be entered from either end.
+- **With the spike in it:** jog the spike into the item and press **Save** next to "Or with the spike in it". That pose
+  keeps the angle you found.
+
+Items show in the 3D view as a thick line along the hole (or the spike in the item), with a circle where the spike can enter.
+
+**Pick up** first works out how to come in. It tries both ends of a hole and turns of the spike about itself every 15°, and
+takes the one that the arm reaches with its joints furthest from their limits, without the wrist turning over during the
+push; an angle taught with the spike is kept unless it comes within the warning distance of a limit. Then it fills in the
+moves one at a time, on the Move tab:
 
 1. above the item, by **Come from and lift** (6 in),
 2. in line with the hole, **Start the push** (3 in) short of it,
-3. the spike in, along its own line,
+3. the spike in, along the hole,
 4. lifted by the same 6 in, with the item on the spike.
 
-You start each of these with **Guide me** or **Press for me**, and each is checked against the joint limits as usual. If
-the spike points straight along X, Y or Z, the push is one move; if it is tilted, the push goes in 0.4 in steps along the
-spike, and after the first one the rest follow by themselves, the same way. A move that does not reach its target stays
-at its step, to try again or **Skip this step**; **End** stops following the pick-up. Nothing checks for collisions with
-other things yet, and an item that has moved since it was taught has to be taught again.
+The angle changes on the way to the first move, high above the item; after that it stays. You start each of these moves
+with **Guide me** or **Press for me**, and each is checked against the joint limits as usual. If the hole runs straight along
+X, Y or Z, the push is one move; if it is tilted, the push goes in 0.4 in steps along it, and after the first one the rest
+follow by themselves, the same way. A move that does not reach its target stays at its step, to try again or **Skip this
+step**; **End** stops following the pick-up. If neither end can be reached at any turn of the spike, the Log says so. Nothing
+checks for collisions with other things yet, and an item that has moved has to be taught again.
 
 ## Updates
 

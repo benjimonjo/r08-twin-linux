@@ -11,7 +11,7 @@ use crate::digits::DigitBank;
 use crate::files;
 use crate::gamepad::{self, Layer, PadConfig, PadMode};
 use crate::guide::{Level, Mode};
-use crate::items::{self, Item};
+use crate::items::{self, Item, Taught};
 use crate::kinematics::{self as k, IkSolution, Joints};
 use crate::limits;
 use crate::model::{self, Camera, Vertex};
@@ -58,6 +58,7 @@ pub struct Options {
 /// What a plan depends on.
 type PlanFor = (Pose, Target, usize, Settings);
 type PadSets = (Bindings, Vec<Bindings>);
+type V3 = nalgebra::Vector3<f64>;
 /// What the check of a route's legs depends on.
 type LegsFor = (Option<Pose>, Vec<Pose>, usize, Settings);
 
@@ -145,6 +146,10 @@ pub struct App {
     item_name: String,
     item_depth: f64,
     item_sel: Option<usize>,
+    /// The ends of a hole touched so far, for a new item.
+    hole_ends: [Option<[f64; 3]>; 2],
+    /// The pick-up being worked out: the item, and the way to do it if there is one.
+    pick_job: Option<Receiver<(String, Option<items::Pick>)>>,
     draft: Option<Draft>,
     map_error: String,
 
@@ -305,6 +310,8 @@ impl App {
             item_name: String::new(),
             item_depth: 3.0,
             item_sel: None,
+            hole_ends: [None; 2],
+            pick_job: None,
             draft: None,
             map_error: String::new(),
             pick: Pick::Table,
@@ -708,14 +715,21 @@ impl App {
         for (i, it) in self.cfg.items.iter().enumerate() {
             let lit = self.item_sel == Some(i) || picking.as_deref() == Some(it.name.as_str());
             let color = if lit { YELLOW } else { Color32::from_rgb(0xf0, 0x9a, 0x38) };
-            let base = |p: &Pose| k::world_to_base([p[0], p[1], p[2]]);
-            let (start, entry, tip) = (base(&it.start(&self.cfg.pick)), base(&it.entry()), base(&it.pose));
-            if let (Some(a), Some(b), Some(c)) = (at(&start), at(&entry), at(&tip)) {
-                // The way the spike comes in, then the part of it inside the item.
-                p.line_segment([a, b], Stroke::new(1.0, color.gamma_multiply(0.7)));
-                p.line_segment([b, c], Stroke::new(3.0, color));
-                p.circle_stroke(b, 5.0, Stroke::new(1.5, color));
-                p.text(b + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &it.name, small.clone(), color);
+            let (a, b) = it.line();
+            let base = |v: nalgebra::Vector3<f64>| k::world_to_base([v.x, v.y, v.z]);
+            if let (Some(a), Some(b)) = (at(&base(a)), at(&base(b))) {
+                // The hole, or the part of the spike in the item, with a circle where the spike may enter.
+                p.line_segment([a, b], Stroke::new(3.0, color));
+                p.circle_stroke(a, 5.0, Stroke::new(1.5, color));
+                if matches!(it.taught, Taught::Hole { .. }) {
+                    p.circle_stroke(b, 5.0, Stroke::new(1.5, color));
+                }
+                p.text(a + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &it.name, small.clone(), color);
+            }
+        }
+        for end in self.hole_ends.iter().flatten() {
+            if let Some(c) = at(&k::world_to_base(*end)) {
+                p.circle_filled(c, 4.0, YELLOW);
             }
         }
         let picked: Vec<[f64; 3]> = match (&self.draft, self.selected) {
@@ -1503,32 +1517,69 @@ impl App {
     /// Items taught with the spike, and picking them up.
     fn items_card(&mut self, ui: &mut Ui, core: &mut Core) {
         let running = core.guide.active();
+        if let Some((name, pick)) = self.pick_job.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.pick_job = None;
+            match pick {
+                Some(p) => {
+                    if p.nearest.margin < core.settings.limit_warn {
+                        core.log(Level::Warn, format!("Picking up “{name}” brings {}.", p.nearest.text()));
+                    }
+                    self.start_run(core, name, true, p.steps);
+                    self.tab = Tab::Move;
+                }
+                None => core.log(
+                    Level::Bad,
+                    format!(
+                        "“{name}” cannot be picked up: the arm reaches it from neither side, at no turn of the spike."
+                    ),
+                ),
+            }
+        }
         card(ui, "Items for the spike", |ui| {
             if self.cfg.items.is_empty() {
                 ui.label(
                     RichText::new(
-                        "Push the spike into an item as far as it goes to carry it, then save it here. Picking it up \
-                         later comes in along the same line.",
+                        "Teach an item by touching the centre of its hole on each side with the spike's tip, or by \
+                         pushing the spike into it. Picking it up comes in along the hole.",
                     )
                     .color(MUTED)
                     .size(12.0),
                 );
             }
             let (mut delete, mut pick) = (None, None);
+            let free = !running && self.run.is_none() && self.pick_job.is_none();
             for (i, it) in self.cfg.items.iter().enumerate() {
                 ui.horizontal(|ui| {
                     if ui.small_button("×").on_hover_text("Delete").clicked() {
                         delete = Some(i);
                     }
-                    let free = !running && self.run.is_none();
                     if ui.add_enabled(free, egui::Button::new("Pick up")).clicked() {
                         pick = Some(i);
                     }
-                    let at: Vec<String> = (0..6).map(|a| format!("{} {}", AXES[a], fmt_axis(a, it.pose[a]))).collect();
-                    let tip = format!("Spike in: {}\n{:.1} in deep", at.join("  "), it.depth);
+                    let xyz =
+                        |p: &[f64]| (0..3).map(|a| format!("{} {}", AXES[a], fmt_axis(a, p[a]))).collect::<Vec<_>>();
+                    let tip = match &it.taught {
+                        Taught::Spike { pose } => {
+                            let at: Vec<String> =
+                                (0..6).map(|a| format!("{} {}", AXES[a], fmt_axis(a, pose[a]))).collect();
+                            format!("Spike in: {}\n{:.1} in deep", at.join("  "), it.depth)
+                        }
+                        Taught::Hole { ends: [a, b] } => format!(
+                            "Hole from {}\nto {}\nThe spike goes {:.1} in deep",
+                            xyz(a).join("  "),
+                            xyz(b).join("  "),
+                            it.depth
+                        ),
+                    };
                     if ui.selectable_label(self.item_sel == Some(i), &it.name).on_hover_text(tip).clicked() {
                         self.item_sel = if self.item_sel == Some(i) { None } else { Some(i) };
                     }
+                });
+            }
+            if self.pick_job.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Working out the best way in…");
                 });
             }
             if let Some(i) = delete {
@@ -1536,25 +1587,58 @@ impl App {
                 self.item_sel = None;
             }
             if let Some(i) = pick {
-                self.pick_up(core, i);
+                self.pick_up(core, ui.ctx(), i);
             }
+
+            ui.separator();
             let pose = core.obs.pose;
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.item_name).hint_text("Name, e.g. log 1").desired_width(120.0),
                 );
-                ui.label("in");
+                ui.label("spike goes");
                 ui.add(egui::DragValue::new(&mut self.item_depth).range(0.0..=14.0).speed(0.05).suffix(" in"))
-                    .on_hover_text("How far the spike is in the item now");
-                let name = self.item_name.trim().to_owned();
-                let ok = pose.is_some() && !name.is_empty() && !self.cfg.items.iter().any(|i| i.name == name);
-                let save = ui.add_enabled(ok, egui::Button::new("Save with the spike in it"));
-                if save.on_disabled_hover_text("Needs a readable pose and a new name").clicked() {
-                    self.cfg.items.push(Item { name, pose: pose.unwrap(), depth: self.item_depth });
-                    self.item_name.clear();
-                    self.item_sel = Some(self.cfg.items.len() - 1);
+                    .on_hover_text("How far the spike goes into the item to carry it");
+                ui.label("in");
+            });
+            let name = self.item_name.trim().to_owned();
+            let named = !name.is_empty() && !self.cfg.items.iter().any(|i| i.name == name);
+            let mut new = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Hole:");
+                for (e, label) in [(0, "Touch one end"), (1, "Touch the other end")] {
+                    let text = if self.hole_ends[e].is_some() { format!("{label} ✓") } else { label.to_owned() };
+                    let b = ui.add_enabled(pose.is_some(), egui::Button::new(text));
+                    if b.on_hover_text("Put the spike's tip at the centre of the hole on this side, then press")
+                        .clicked()
+                    {
+                        let p = pose.unwrap();
+                        self.hole_ends[e] = Some([p[0], p[1], p[2]]);
+                    }
+                }
+                let ends = self.hole_ends;
+                let apart = matches!(ends, [Some(a), Some(b)] if (V3::from(a) - V3::from(b)).norm() > 0.5);
+                if ui.add_enabled(named && apart, egui::Button::new("Save")).clicked()
+                    && let [Some(a), Some(b)] = ends
+                {
+                    new = Some(Taught::Hole { ends: [a, b] });
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Or with the spike in it:");
+                if ui.add_enabled(named && pose.is_some(), egui::Button::new("Save")).clicked() {
+                    new = Some(Taught::Spike { pose: pose.unwrap() });
+                }
+            });
+            if let Some(taught) = new {
+                self.cfg.items.push(Item { name, taught, depth: self.item_depth });
+                self.item_name.clear();
+                self.hole_ends = [None; 2];
+                self.item_sel = Some(self.cfg.items.len() - 1);
+            }
+            if !named && (self.hole_ends.iter().any(Option::is_some)) {
+                ui.label(RichText::new("Type a new name to save it.").color(MUTED).size(12.0));
+            }
             ui.collapsing("How items are picked up", |ui| {
                 let p = &mut self.cfg.pick;
                 ui.horizontal(|ui| {
@@ -1569,9 +1653,11 @@ impl App {
                 });
                 ui.label(
                     RichText::new(
-                        "Pick up goes above the item, then in line with its hole, pushes the spike in along its own \
-                         line, and lifts. You start each of these moves; a tilted push goes in small steps that \
-                         follow by themselves. Nothing checks for collisions with other things yet.",
+                        "Pick up tries both ends of a hole and turns of the spike about itself, and takes the way in \
+                         that keeps the joints furthest from their limits. It goes above the item, in line with the \
+                         hole, pushes the spike in along it, and lifts. You start each of these moves; a tilted push \
+                         goes in small steps that follow by themselves. Nothing checks for collisions with other \
+                         things yet.",
                     )
                     .color(MUTED)
                     .size(12.0),
@@ -1580,17 +1666,19 @@ impl App {
         });
     }
 
-    /// Start the guided pick-up of item `i`, if the model can reach every step of it.
-    fn pick_up(&mut self, core: &mut Core, i: usize) {
+    /// Work out the guided pick-up of item `i` in the background; it starts when the way in is found.
+    fn pick_up(&mut self, core: &Core, ctx: &egui::Context, i: usize) {
         let it = self.cfg.items[i].clone();
-        let steps = items::pick_steps(&it, &self.cfg.pick);
-        if let Some(bad) = steps.iter().find(|s| !k::solve_ik(&k::pose_to_target(&s.pose), None).reachable()) {
-            core.log(Level::Bad, format!("“{}” cannot be picked up: the arm cannot reach {}.", it.name, bad.label));
-            return;
-        }
+        let (s, from, keep) = (self.cfg.pick, core.live.as_ref().map(|l| l.q), core.settings.limit_warn);
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let pick = items::plan(&it, &s, from.as_ref(), keep);
+            _ = tx.send((it.name, pick));
+            ctx.request_repaint();
+        });
         self.item_sel = Some(i);
-        self.start_run(core, it.name, true, steps);
-        self.tab = Tab::Move;
+        self.pick_job = Some(rx);
     }
 
     /// What a running pick-up is waiting for, with ways out. A route shows this under the waypoints.
