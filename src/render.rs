@@ -14,7 +14,13 @@ pub struct Scene {
     /// The sheet over the turntable, in its frame, and a number that changes with it.
     pub sheet: (Arc<Vec<Vertex>>, u64),
     pub axes: bool,
+    /// Over a camera's picture: no floor, and the robot, objects and tarp see-through in one colour.
+    pub see_through: bool,
 }
+
+/// How opaque the twin is over a camera's picture, and its one colour there, so that it stands out from the yellow robot.
+const SEE_THROUGH: f32 = 0.45;
+const TWIN: [f32; 3] = [0.25, 0.85, 1.0];
 
 const VERTEX: &str = "#version 330
 uniform mat4 mvp; uniform mat4 model;
@@ -36,8 +42,8 @@ void main(){
   float lam = clamp(dot(n, light), 0.0, 1.0);
   float spec = pow(clamp(dot(n, normalize(light + te)), 0.0, 1.0), 26.0) * 0.22;
   float shade = 0.24 + 0.74*lam + 0.16*(0.5 + 0.5*n.z);
-  // tint.a = 1: own colour, opaque. Less: tint colour at that opacity.
-  vec3 base = tint.a < 1.0 ? tint.rgb : v_col;
+  // tint.a = 1: own colour, opaque. Less: tint colour at that opacity, or own colour if tint.r is below 0.
+  vec3 base = tint.a < 1.0 && tint.r >= 0.0 ? tint.rgb : v_col;
   f_col = vec4(base*shade + vec3(spec), 1.0) * tint.a;
 }";
 
@@ -134,16 +140,21 @@ impl Renderer {
             v3("light", scene.view.light());
             gl.uniform_4_f32(at("tint").as_ref(), 0.0, 0.0, 0.0, 1.0);
 
-            gl.uniform_1_f32(at("lit").as_ref(), 0.0);
-            set_model(&Matrix4::identity());
-            draw(&self.floor, glow::LINES);
+            if !scene.see_through {
+                gl.uniform_1_f32(at("lit").as_ref(), 0.0);
+                set_model(&Matrix4::identity());
+                draw(&self.floor, glow::LINES);
+            }
 
             gl.uniform_1_f32(at("lit").as_ref(), 1.0);
-            if !scene.objects.is_empty() {
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.objects.vbo));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&scene.objects), glow::STREAM_DRAW);
-                self.objects.len = scene.objects.len() as i32;
-                draw(&self.objects, glow::TRIANGLES);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.objects.vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&scene.objects), glow::STREAM_DRAW);
+            self.objects.len = scene.objects.len() as i32;
+            let (sheet, version) = &scene.sheet;
+            if self.sheet_version != Some(*version) {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.sheet.vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(sheet), glow::STREAM_DRAW);
+                (self.sheet.len, self.sheet_version) = (sheet.len() as i32, Some(*version));
             }
             let draw_robot = |q: &Joints| {
                 for (link, frame) in self.links.iter().zip(&model::part_frames(&forward(q))) {
@@ -151,16 +162,32 @@ impl Renderer {
                     draw(link, glow::TRIANGLES);
                 }
             };
-            draw_robot(&scene.joints);
-            let (sheet, version) = &scene.sheet;
-            if self.sheet_version != Some(*version) {
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.sheet.vbo));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(sheet), glow::STREAM_DRAW);
-                (self.sheet.len, self.sheet_version) = (sheet.len() as i32, Some(*version));
-            }
             let fk = forward(&scene.joints);
-            set_model(&fk.frames[1]);
-            draw(&self.sheet, glow::TRIANGLES);
+            let solid = || {
+                if self.objects.len > 0 {
+                    set_model(&Matrix4::identity());
+                    draw(&self.objects, glow::TRIANGLES);
+                }
+                draw_robot(&scene.joints);
+                set_model(&fk.frames[1]);
+                draw(&self.sheet, glow::TRIANGLES);
+            };
+            if scene.see_through {
+                // Depth first, so only the nearest surface shows over the picture, then see-through in one colour.
+                gl.color_mask(false, false, false, false);
+                solid();
+                gl.color_mask(true, true, true, true);
+                gl.depth_func(glow::LEQUAL);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.uniform_4_f32(at("tint").as_ref(), TWIN[0], TWIN[1], TWIN[2], SEE_THROUGH);
+                solid();
+                gl.disable(glow::BLEND);
+                gl.depth_func(glow::LESS);
+                gl.uniform_4_f32(at("tint").as_ref(), 0.0, 0.0, 0.0, 1.0);
+            } else {
+                solid();
+            }
             if let Some((q, c)) = &scene.ghost {
                 gl.uniform_4_f32(at("tint").as_ref(), c[0], c[1], c[2], 0.45);
                 // Slightly behind the real arm, so parts that have not moved keep their own colour.

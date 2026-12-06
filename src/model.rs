@@ -320,7 +320,15 @@ impl Camera {
         let (se, ce) = self.elev.to_radians().sin_cos();
         let forward = -V3::new(ce * ca, ce * sa, se);
         let right = forward.cross(&V3::z()).normalize();
-        View { eye: self.target - forward * self.dist, forward, right, up: right.cross(&forward), w, h }
+        View {
+            eye: self.target - forward * self.dist,
+            forward,
+            right,
+            up: right.cross(&forward),
+            fov: FOV_DEG.to_radians(),
+            w,
+            h,
+        }
     }
 }
 
@@ -331,16 +339,23 @@ pub struct View {
     forward: V3,
     right: V3,
     up: V3,
+    /// How much it sees from top to bottom (radians).
+    fov: f64,
     w: f64,
     h: f64,
 }
 
 impl View {
+    /// From a real camera: where it is, which way its picture's right, up and middle point, and how much it sees.
+    pub fn looking(eye: V3, right: V3, up: V3, forward: V3, fov: f64, w: f64, h: f64) -> Self {
+        Self { eye, forward, right, up, fov, w, h }
+    }
+
     /// Pixel position, or `None` behind the camera.
     pub fn project(&self, p: &V3) -> Option<[f32; 2]> {
         let c = p - self.eye;
         let depth = c.dot(&self.forward);
-        let f = self.h / 2.0 / (FOV_DEG.to_radians() / 2.0).tan() / depth;
+        let f = self.h / 2.0 / (self.fov / 2.0).tan() / depth;
         (depth > 0.12)
             .then(|| [(self.w / 2.0 + c.dot(&self.right) * f) as f32, (self.h / 2.0 - c.dot(&self.up) * f) as f32])
     }
@@ -358,7 +373,7 @@ impl View {
             -f.x, -f.y, -f.z, f.dot(&e),
             0.0, 0.0, 0.0, 1.0,
         );
-        Matrix4::new_perspective(self.w / self.h, FOV_DEG.to_radians(), 0.1, 80.0) * view
+        Matrix4::new_perspective(self.w / self.h, self.fov, 0.1, 80.0) * view
     }
 }
 

@@ -241,8 +241,37 @@ camera is worked out; from 8 on, its lens bending is too. Each point says how ma
 camera puts the tip, and the picture shows that as a red line. Remove a point that is far off, or click again at the same
 pose to move it. Do the same for the other camera.
 
+Clicks can also go on the round cover in the middle of the shoulder (J2), elbow (J3) or wrist (J5): pick which above the
+points before clicking. Such a click only says that the joint's axis passes there, so it counts for half a tip; at least
+4 tips are always needed. Once the camera is worked out, the axis of the joint picked is drawn as a blue line, and a red
+line shows where the camera puts each joint point's axis.
+
+Once a camera is worked out, it gets better by itself. Whenever the arm stands still for 2 seconds in its view, with the
+whole picture coming (on the Setup tab, with On camera, or for the AI), the app keeps where the yellow arm is in the
+picture, at up to 40 poses at least 8° apart. Every 3 new ones, it moves the camera so the model's arm lands on the
+yellow, along with the clicks. Under the camera, the card says how much of the arm lands on yellow, and the Log says what
+changed. The pictures are kept only while the app runs; the better camera is saved.
+
+To give it a picture yourself, stand the arm still and press **Take arm picture** under the camera. It is kept even near a
+pose it already has (pressed again at the same pose, it replaces that picture), and from 3 pictures the camera is made
+better straight away. The Log says why when no picture could be taken.
+
+**Move and take pictures** does the moving too. Pick where the poses come from: **Around the arm now** (up to 12 poses
+within about 14 in of where the arm is, never lower, some with the wrist tipped, all clear of the joint limits) or one
+of your routes. The app switches to the Move tab with the first pose as the target; start that move as usual, and the
+rest follow by themselves. At each stop it waits for the arm to stand still, takes a picture, then goes on; a stop where
+no picture comes within 12 s is passed. At the end the camera is made better. Only the joint limits are checked, not
+things in the cell, so where something is close to the arm, use a route of your own. **Stop the tour** (Setup tab) or
+**End** (Move tab) stops it; after a move is stopped or aborted, the tour waits at that stop until you start it again or
+end it.
+
 The app knows which camera the picture shows by comparing it with each one's view, so the twin is drawn only in the view
 that **Reset camera** brings back. After zooming or turning the camera, press **Reset camera** again.
+
+**On camera**, above the 3D view, shows the stream's picture there instead, with the 3D twin see-through over it as that
+camera sees it: the arm, the target's arm when a target is filled in, mapped objects, items and the axes. Use it to check
+a move on the real picture before starting it. While it is on, the reader gets the whole picture from Discord, which comes
+at most 5 times a second.
 
 ## Updates
 
