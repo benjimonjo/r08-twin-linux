@@ -53,7 +53,7 @@ pub struct Settings {
     pub limit_warn: f64,
     pub pos_tol: f64,
     pub ang_tol: f64,
-    /// When nobody is in the stream's Votes box, "Press for me" and Go first vote for you, after a second press.
+    /// Without the Stream Controller role, "Press for me" and Go first vote for you, after a second press.
     pub vote_on_go: bool,
     /// The same second press when somebody else with the Stream Controller role is in the stream's voice channel.
     pub warn_controllers: bool,

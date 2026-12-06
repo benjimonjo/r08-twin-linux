@@ -190,31 +190,9 @@ impl Core {
             regions: parts
                 .filter(|_| !whole)
                 .map(|r| [r.left as i64, r.top as i64, r.width as i64, r.height as i64])
-                .chain(self.votes_region().filter(|_| !whole))
                 .collect(),
         };
         Some((watch, feed.clone()))
-    }
-
-    /// The stream's Votes box, in pixels of the picture, if it is to be read.
-    fn votes_region(&self) -> Option<[i64; 4]> {
-        let (s, _) =
-            self.discord.as_ref().filter(|(s, _)| self.settings.vote_on_go && votes::on_robot_server(&s.key))?;
-        let [w, h] = s.size.or_else(|| {
-            let f = self.capture.as_ref()?.frame()?;
-            Some([f.w as u32, f.h as u32])
-        })?;
-        Some(votes::region(w, h))
-    }
-
-    /// The stream to vote in, if Go should vote first: nobody is in its Votes box.
-    fn vote_needed(&self) -> Option<String> {
-        let (s, _) = self
-            .discord
-            .as_ref()
-            .filter(|(s, _)| self.settings.vote_on_go && self.sim.is_none() && votes::on_robot_server(&s.key))?;
-        let frame = self.capture.as_ref()?.frame()?;
-        (votes::anybody(&frame) == Some(false)).then(|| s.key.clone())
     }
 
     /// The plugin says that this account does not have the Stream Controller role. It comes from the vote.
@@ -284,8 +262,8 @@ impl Core {
         self.vote_ask.is_some_and(|t| now - t <= VOTE_CONFIRM)
     }
 
-    /// "Press for me" and the controller's Go. If nobody has voted, the first one only asks; the second one votes for
-    /// you, and the move starts once the vote went through.
+    /// "Press for me" and the controller's Go. Without the Stream Controller role, the first one only asks; the second
+    /// one votes for you, and the move starts once you have the role. With the role, it never votes.
     pub fn go(&mut self, target: Target, now: f64) {
         if self.vote_pending.is_some() || self.vote_start.is_some() || self.role_wait.is_some() {
             return self.log(Level::Warn, "Already voting; the move starts in a moment.");
@@ -296,7 +274,8 @@ impl Core {
             return self.log(Level::Warn, why);
         }
         let no_role = self.role_missing();
-        let vote = if no_role { self.vote_stream() } else { self.vote_needed() };
+        // Only an account that the plugin has seen to lack the role votes.
+        let vote = if no_role { self.vote_stream() } else { None };
         let others = self.other_controllers();
         if vote.is_none() && others.is_empty() {
             self.vote_ask = None;
@@ -312,8 +291,6 @@ impl Core {
             if no_role {
                 why += "You do not have the Stream Controller role; it comes from the vote. Press Go again within 10 s \
                         to vote for yourself with /vote. The move starts once you have the role.";
-            } else if vote.is_some() {
-                why += "Nobody has voted. Press Go again within 10 s to vote for yourself with /vote and start.";
             } else {
                 why += "Press Go again within 10 s to start anyway.";
             }

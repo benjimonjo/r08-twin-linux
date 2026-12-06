@@ -2184,13 +2184,13 @@ impl App {
         card(ui, "Before a move starts", |ui| {
             ui.checkbox(
                 &mut self.cfg.settings.vote_on_go,
-                "Vote for myself when nobody has, or when I lack the Stream Controller role",
+                "Vote for myself when I lack the Stream Controller role",
             )
             .on_hover_text(
-                "When the stream's Votes box is empty, or your account does not have the Stream Controller role, \
-                 “Press for me” and the controller's Go ask for a second press, then send /vote for your Discord \
-                 account in the stream's voice channel. The move starts once the vote went through and you have the \
-                 role; without the role after 60 s, it does not start.",
+                "When your account does not have the Stream Controller role, “Press for me” and the controller's Go \
+                 ask for a second press, then send /vote for your Discord account in the stream's voice channel. The \
+                 move starts once you have the role; without it after 60 s, it does not start. With the role, no vote \
+                 is ever sent.",
             );
             ui.checkbox(
                 &mut self.cfg.settings.warn_controllers,

@@ -107,19 +107,17 @@ plans again from where the robot is, so you may jog it by hand while paused. **C
 bound to "Pause / resume". When something goes wrong the job does not end but pauses with the reason in red, so that you can
 check the robot and then Resume, Cancel or ABORT.
 
-If the stream's **Votes** box (bottom left) is empty, **Press for me** and the controller's **Go** do not start at once: the
-Progress card asks you to press again within 10 s. The second press sends `/vote` for your own Discord account in the
-stream's voice channel, and the move starts 2 s after Discord took the vote. If somebody has voted, or the box cannot be
-seen, the move starts at once. It is off unless you tick **Vote for myself when nobody has, or when I lack the Stream
-Controller role** in the settings. Voting needs the plugin's **allowPress** setting and works only for streams on the robot's
-server.
-
-The Stream Controller role comes from that vote. With the setting on, Go without the role asks the same way, votes, and starts
-the move as soon as the plugin sees that you have the role. If the role has not come after 60 s, perhaps because somebody else
-has more votes, the move does not start. It votes in the stream the app reads, or else in a stream on the robot's server.
+The Stream Controller role, which moving the robot needs, comes from the stream's vote. If the plugin sees that your account
+does not have it, **Press for me** and the controller's **Go** do not start at once: the Progress card asks you to press again
+within 10 s. The second press sends `/vote` for your own Discord account in the stream's voice channel, and the move starts as
+soon as the plugin sees that you have the role. If the role has not come after 60 s, perhaps because somebody else has more
+votes, the move does not start. With the role, or when the role cannot be checked, no vote is ever sent. It is off unless you
+tick **Vote for myself when I lack the Stream Controller role** in the settings. Voting needs the plugin's **allowPress**
+setting and works only for streams on the robot's server. It votes in the stream the app reads, or else in a stream on the
+robot's server.
 
 The same second press is asked for when somebody else in the stream's voice channel has the Stream Controller role (bots
-do not count); the message names them. Then the second press only starts the move, unless nobody has voted either. Turn
+do not count); the message names them. Then the second press only starts the move. Turn
 this off with **Ask first when another Stream Controller is in the voice chat**.
 
 The robot refuses some turns depending on where the arm is. Its banner then shows MOVING for about a second and IDLE again,

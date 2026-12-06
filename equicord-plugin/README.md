@@ -8,11 +8,13 @@ Connects the robot's Discord button panels to the R08 Twin app on the same compu
 - shows the app the streams on the robot's server, who else in their voice channels has the Stream Controller role,
   and the chat around them,
 - presses buttons for the app, if you allow it in the plugin's settings (off by default; Abort always works),
-- sends `/vote` for you when the app asks, with the same setting.
+- sends `/vote` for you when the app asks, with the same setting, and only if your account does not have the Stream
+  Controller role.
 
 It talks only to `127.0.0.1` and does not use your token. A press is a click on the real button, and only the buttons
 listed in `r08Twin/panel.ts` can be pressed. The one request it sends to Discord itself is `/vote target:@you`, for the
-account that is logged in, in the voice channel of the stream on the robot's server, at most every 10 s. It is sent the
+account that is logged in, in the voice channel of the stream on the robot's server, at most every 10 s, and only when it
+has checked that the account lacks the Stream Controller role. It is sent the
 way Discord sends a command you type (`r08Twin/vote.ts`), and the app asks for it only after you pressed Go twice.
 
 Presses do not use the mouse. The pointer stays where it is, and Discord can be behind other windows. The controls have to
