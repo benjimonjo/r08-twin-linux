@@ -281,6 +281,10 @@ async function press(customId: string): Promise<string | undefined> {
 /** `/vote target:@you` in the voice channel of `streamKey`. */
 async function vote(streamKey: string): Promise<string | undefined> {
     if (!settings.store.allowPress) return "pressing is turned off in the R08 Twin plugin settings";
+    // Only an account that is seen to lack the role votes; one that has it, or cannot be checked, never does.
+    const role = roleCheck();
+    if (role === "yes") return `your account already has the "${settings.store.controllerRole}" role`;
+    if (role !== "no") return `the "${settings.store.controllerRole}" role could not be checked`;
     const channel = streamChannel(streamKey, ROBOT_GUILD);
     if (!channel) return "the stream is not on the robot's server";
     const me = UserStore.getCurrentUser();

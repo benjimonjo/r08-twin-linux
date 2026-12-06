@@ -350,6 +350,9 @@ test("plugin behaviour", async t => {
             for (let i = 0; i < 100 && !sent.some(m => m.type === "vote_result"); i++) await tick();
             return sent.find(m => m.type === "vote_result").error;
         };
+        assert.match(await vote(`guild:${GUILD}:2:3`), /already has the "Stream Controller" role/);
+        assert.deepEqual(g.requests, [], "an account with the role never votes");
+        g.myRoles = ["1"];
         assert.match(await vote("guild:8:2:4"), /not on the robot's server/);
         assert.deepEqual(g.requests, []);
         assert.equal(await vote(`guild:${GUILD}:2:3`), null);
@@ -368,6 +371,7 @@ test("plugin behaviour", async t => {
         g.store.allowPress = false;
         assert.match(await vote(`guild:${GUILD}:2:3`), /turned off/);
         g.store.allowPress = true;
+        g.myRoles = ["1", "70"];
     });
     plugin.stop();
     assert.equal(closed, 1);
