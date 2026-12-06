@@ -1,6 +1,6 @@
 [package]
 name = "r08-twin"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "Live 3D twin and jog-panel guide for the R08 robot stream"
 license = "GPL-3.0-or-later"
