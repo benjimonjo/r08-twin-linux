@@ -6,7 +6,7 @@ target pose, and checks every move against the read-out. A small Equicord plugin
 > **Warning:** it only works with the **Excessive Overkill robot stream**.
 
 > **Experimental:** this is the `features` branch, the work-in-progress branch. It has features that are not tested yet
-> and may change or not work: routes through waypoints, export and import of waypoints and objects, warnings about numbers
+> and may change or not work: picking up items with the spike, routes through waypoints, export and import of waypoints and objects, warnings about numbers
 > the reader is unsure of, copy diagnostics, backup and restore, and copy and paste. Do not rely on it to move the robot. The
 > tested version is on [`main`](https://github.com/benjimonjo/r08-twin-linux) and in the
 > [releases](https://github.com/benjimonjo/r08-twin-linux/releases); features move there once they have been tested.
@@ -197,6 +197,27 @@ waypoint that is deleted has to be removed from the route too.
 while the Move tab is open, adds what is new in one. Nothing is replaced: something whose name is taken gets a number, and
 routes follow it.
 
+## Items for the spike
+
+The robot carries things on its spike: wedged into them, or through the hole drilled through a log's centre. To teach an
+item, jog the spike into it as far as it goes to carry it, then on the **Map** tab under **Items for the spike** type a name
+and how deep the spike is in, and press **Save with the spike in it**. That pose holds both the point and the direction, so
+it works whichever way the hole points. Items show in the 3D view: the thick line is the spike inside the item, the thin
+one the way it comes in, and the circle where it enters.
+
+**Pick up** fills in the moves one at a time, on the Move tab:
+
+1. above the item, by **Come from and lift** (6 in),
+2. in line with the hole, **Start the push** (3 in) short of it,
+3. the spike in, along its own line,
+4. lifted by the same 6 in, with the item on the spike.
+
+You start each of these with **Guide me** or **Press for me**, and each is checked against the joint limits as usual. If
+the spike points straight along X, Y or Z, the push is one move; if it is tilted, the push goes in 0.4 in steps along the
+spike, and after the first one the rest follow by themselves, the same way. A move that does not reach its target stays
+at its step, to try again or **Skip this step**; **End** stops following the pick-up. Nothing checks for collisions with
+other things yet, and an item that has moved since it was taught has to be taught again.
+
 ## Updates
 
 The app asks GitHub for the latest release when it starts and every 6 hours. When there is a newer one, the window bar says
@@ -306,6 +327,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `cloth.rs` | The tarp over the turntable, as a cloth simulation that sleeps while the arm stands still |
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
 | `bindings.rs` | Saved sets of controller bindings, and their files |
+| `items.rs`, `sequence.rs` | Items taught with the spike and the moves that pick them up; routes and pick-ups run step by step |
 | `backup.rs` | Backups of all settings and learned digits, and restoring them |
 | `routes.rs`, `files.rs` | Routes through waypoints, and the files that carry waypoints, routes, objects and bindings |
 | `update.rs` | Finds, downloads, checks and installs new releases |

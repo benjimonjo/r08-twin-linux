@@ -11,6 +11,7 @@ use crate::digits::DigitBank;
 use crate::files;
 use crate::gamepad::{self, Layer, PadConfig, PadMode};
 use crate::guide::{Level, Mode};
+use crate::items::{self, Item};
 use crate::kinematics::{self as k, IkSolution, Joints};
 use crate::limits;
 use crate::model::{self, Camera, Vertex};
@@ -20,6 +21,7 @@ use crate::planner::{describe_plan, fmt_step, plan_presses};
 use crate::reader::{Frame, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
 use crate::routes::{self, Leg, Route, Setup};
+use crate::sequence::{Next, Run};
 use crate::update::{self, Install, Stage, Updater};
 use crate::{ai, desktop, diagnostics, sim::Sim, x11};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
@@ -58,15 +60,6 @@ type PlanFor = (Pose, Target, usize, Settings);
 type PadSets = (Bindings, Vec<Bindings>);
 /// What the check of a route's legs depends on.
 type LegsFor = (Option<Pose>, Vec<Pose>, usize, Settings);
-
-/// A route being carried out.
-struct RouteRun {
-    name: String,
-    /// The stop that is the target now.
-    at: usize,
-    /// A move has started since this stop became the target.
-    job_seen: bool,
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -140,7 +133,7 @@ pub struct App {
     /// The route shown under the waypoints, and the name typed for a new one.
     route_sel: Option<usize>,
     route_name: String,
-    route_run: Option<RouteRun>,
+    run: Option<Run>,
     /// The joint-limit check of the shown route's legs, and the one being worked out.
     route_legs: Option<(LegsFor, Vec<Option<Leg>>)>,
     route_job: Option<Receiver<(LegsFor, Vec<Option<Leg>>)>>,
@@ -148,6 +141,10 @@ pub struct App {
     /// What happened to the last export or import, and whether it went well.
     setup_note: (String, bool),
     selected: Option<usize>,
+    /// Name and depth typed for a new item, and the item picked in the list.
+    item_name: String,
+    item_depth: f64,
+    item_sel: Option<usize>,
     draft: Option<Draft>,
     map_error: String,
 
@@ -299,12 +296,15 @@ impl App {
             waypoint_name: String::new(),
             route_sel: None,
             route_name: String::new(),
-            route_run: None,
+            run: None,
             route_legs: None,
             route_job: None,
             setup_file: None,
             setup_note: Default::default(),
             selected: None,
+            item_name: String::new(),
+            item_depth: 3.0,
+            item_sel: None,
             draft: None,
             map_error: String::new(),
             pick: Pick::Table,
@@ -704,6 +704,20 @@ impl App {
                 p.text(c, Align2::CENTER_CENTER, o.name(), small.clone(), TEXT);
             }
         }
+        let picking = self.run.as_ref().filter(|r| r.pick).map(|r| r.name.clone());
+        for (i, it) in self.cfg.items.iter().enumerate() {
+            let lit = self.item_sel == Some(i) || picking.as_deref() == Some(it.name.as_str());
+            let color = if lit { YELLOW } else { Color32::from_rgb(0xf0, 0x9a, 0x38) };
+            let base = |p: &Pose| k::world_to_base([p[0], p[1], p[2]]);
+            let (start, entry, tip) = (base(&it.start(&self.cfg.pick)), base(&it.entry()), base(&it.pose));
+            if let (Some(a), Some(b), Some(c)) = (at(&start), at(&entry), at(&tip)) {
+                // The way the spike comes in, then the part of it inside the item.
+                p.line_segment([a, b], Stroke::new(1.0, color.gamma_multiply(0.7)));
+                p.line_segment([b, c], Stroke::new(3.0, color));
+                p.circle_stroke(b, 5.0, Stroke::new(1.5, color));
+                p.text(b + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &it.name, small.clone(), color);
+            }
+        }
         let picked: Vec<[f64; 3]> = match (&self.draft, self.selected) {
             (Some(d), _) => parse_points(&d.text).unwrap_or_default(),
             (None, Some(i)) => self.cfg.objects.get(i).map(|o| o.points().to_vec()).unwrap_or_default(),
@@ -759,6 +773,7 @@ impl App {
         let pose = core.obs.pose;
         let running = core.guide.active();
 
+        self.run_status(ui, core);
         card(ui, "Go to pose", |ui| {
             for row in 0..2 {
                 ui.horizontal(|ui| {
@@ -1097,7 +1112,7 @@ impl App {
                 sel = Some(self.cfg.routes.len() - 1);
             }
             if let Some(i) = sel
-                && ui.add_enabled(self.route_run.is_none(), egui::Button::new("Delete route")).clicked()
+                && ui.add_enabled(self.run.is_none(), egui::Button::new("Delete route")).clicked()
             {
                 self.cfg.routes.remove(i);
                 sel = None;
@@ -1115,7 +1130,7 @@ impl App {
             return;
         };
         let route = self.cfg.routes[ri].clone();
-        let run_at = self.route_run.as_ref().filter(|r| r.name == route.name).map(|r| r.at);
+        let run_at = self.run.as_ref().filter(|r| !r.pick && r.name == route.name).map(|r| r.at);
         let stops = match route.resolve(&self.cfg.waypoints) {
             Ok(ws) => Some(ws.iter().map(|w| w.pose).collect::<Vec<Pose>>()),
             Err(missing) => {
@@ -1174,8 +1189,8 @@ impl App {
         if let Some(l) = &blocked {
             ui.colored_label(RED, format!("A stop is {}.", l.text()));
         }
-        match &self.route_run {
-            Some(run) if run.name == route.name => {
+        match &self.run {
+            Some(run) if !run.pick && run.name == route.name => {
                 let n = route.stops.len();
                 ui.colored_label(
                     YELLOW,
@@ -1187,15 +1202,15 @@ impl App {
                 );
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!running, egui::Button::new("Skip this stop")).clicked() {
-                        self.route_step(core, 1);
+                        self.run_step(core, 1);
                     }
                     if ui.button("End the route").clicked() {
-                        self.route_run = None;
+                        self.run = None;
                     }
                 });
             }
             Some(run) => {
-                ui.label(RichText::new(format!("The route “{}” is running.", run.name)).color(MUTED).size(12.0));
+                ui.label(RichText::new(format!("{} is going on.", run.what())).color(MUTED).size(12.0));
             }
             None => {
                 let ok = !running && stops.as_ref().is_some_and(|s| !s.is_empty()) && blocked.is_none();
@@ -1203,9 +1218,14 @@ impl App {
                     "Fills in the first stop as the target. Each move is started by you and checked as usual; when it \
                      reaches its target, the next stop is filled in.",
                 );
-                if start.clicked() {
-                    self.route_run = Some(RouteRun { name: route.name.clone(), at: 0, job_seen: false });
-                    self.route_step(core, 0);
+                if start.clicked()
+                    && let Ok(ws) = route.resolve(&self.cfg.waypoints)
+                {
+                    let steps = ws
+                        .iter()
+                        .map(|w| items::Step { label: format!("“{}”", w.name), pose: w.pose, follows: false })
+                        .collect();
+                    self.start_run(core, route.name.clone(), false, steps);
                 }
             }
         }
@@ -1235,44 +1255,47 @@ impl App {
         self.route_legs.as_ref().filter(|(of, _)| of.1 == wanted.1).map(|(_, l)| l.clone())
     }
 
-    /// Go `by` stops further on the running route, and fill in that stop as the target.
-    fn route_step(&mut self, core: &mut Core, by: usize) {
-        let Some(run) = &mut self.route_run else { return };
-        run.at += by;
-        run.job_seen = false;
-        let (name, at) = (run.name.clone(), run.at);
-        let route = self.cfg.routes.iter().find(|r| r.name == name);
-        let stops = route.map(|r| r.resolve(&self.cfg.waypoints).map(|ws| ws.into_iter().cloned().collect::<Vec<_>>()));
-        match stops {
-            Some(Ok(ws)) if at < ws.len() => {
-                let w = ws[at].clone();
-                self.relative = false;
-                self.set_fields(&w.pose.map(Some));
-                core.log(
-                    Level::Info,
-                    format!("Route “{name}”: stop {} of {}, “{}”, is the target.", at + 1, ws.len(), w.name),
-                );
-            }
-            Some(Ok(_)) => {
-                core.log(Level::Good, format!("Route “{name}” finished."));
-                self.route_run = None;
-            }
-            Some(Err(missing)) => {
-                core.log(Level::Warn, format!("Route “{name}” ended: “{missing}” was deleted."));
-                self.route_run = None;
-            }
-            None => self.route_run = None,
+    fn start_run(&mut self, core: &mut Core, name: String, pick: bool, steps: Vec<items::Step>) {
+        let mut run = Run::new(name, pick, steps);
+        let next = run.step(0, false);
+        self.run = Some(run);
+        self.follow_run(core, next);
+    }
+
+    /// Go `by` steps further on the running route or pick-up, without starting a move.
+    fn run_step(&mut self, core: &mut Core, by: usize) {
+        if let Some(next) = self.run.as_mut().map(|r| r.step(by, false)) {
+            self.follow_run(core, next);
         }
     }
 
-    /// After a move of the running route reached its target, the next stop. A move that ended otherwise stays at its
-    /// stop, to be tried again or skipped.
-    fn route_tick(&mut self, core: &mut Core) {
-        let Some(run) = &mut self.route_run else { return };
-        if core.guide.active() {
-            run.job_seen = true;
-        } else if std::mem::take(&mut run.job_seen) && core.guide.banner.0 == "Target reached" {
-            self.route_step(core, 1);
+    fn follow_run(&mut self, core: &mut Core, next: Next) {
+        match next {
+            Next::Target(pose, note) => {
+                self.relative = false;
+                self.set_fields(&pose.map(Some));
+                core.log(Level::Info, note);
+            }
+            Next::Start(pose, mode) => {
+                self.relative = false;
+                self.set_fields(&pose.map(Some));
+                match mode {
+                    Mode::Assist => core.start_job(pose.map(Some), Mode::Assist),
+                    Mode::Auto => core.go(pose.map(Some), clock()),
+                }
+            }
+            Next::Done(note) => {
+                core.log(Level::Good, note);
+                self.run = None;
+            }
+        }
+    }
+
+    /// After a move of the running route or pick-up reached its target, the next step.
+    fn run_tick(&mut self, core: &mut Core) {
+        let active = core.guide.active().then(|| core.guide.mode());
+        if let Some(next) = self.run.as_mut().and_then(|r| r.tick(active, &core.guide.banner.0)) {
+            self.follow_run(core, next);
         }
     }
 
@@ -1473,6 +1496,129 @@ impl App {
             if !self.map_error.is_empty() {
                 ui.colored_label(RED, &self.map_error);
             }
+        });
+        self.items_card(ui, core);
+    }
+
+    /// Items taught with the spike, and picking them up.
+    fn items_card(&mut self, ui: &mut Ui, core: &mut Core) {
+        let running = core.guide.active();
+        card(ui, "Items for the spike", |ui| {
+            if self.cfg.items.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Push the spike into an item as far as it goes to carry it, then save it here. Picking it up \
+                         later comes in along the same line.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+            }
+            let (mut delete, mut pick) = (None, None);
+            for (i, it) in self.cfg.items.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                        delete = Some(i);
+                    }
+                    let free = !running && self.run.is_none();
+                    if ui.add_enabled(free, egui::Button::new("Pick up")).clicked() {
+                        pick = Some(i);
+                    }
+                    let at: Vec<String> = (0..6).map(|a| format!("{} {}", AXES[a], fmt_axis(a, it.pose[a]))).collect();
+                    let tip = format!("Spike in: {}\n{:.1} in deep", at.join("  "), it.depth);
+                    if ui.selectable_label(self.item_sel == Some(i), &it.name).on_hover_text(tip).clicked() {
+                        self.item_sel = if self.item_sel == Some(i) { None } else { Some(i) };
+                    }
+                });
+            }
+            if let Some(i) = delete {
+                self.cfg.items.remove(i);
+                self.item_sel = None;
+            }
+            if let Some(i) = pick {
+                self.pick_up(core, i);
+            }
+            let pose = core.obs.pose;
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.item_name).hint_text("Name, e.g. log 1").desired_width(120.0),
+                );
+                ui.label("in");
+                ui.add(egui::DragValue::new(&mut self.item_depth).range(0.0..=14.0).speed(0.05).suffix(" in"))
+                    .on_hover_text("How far the spike is in the item now");
+                let name = self.item_name.trim().to_owned();
+                let ok = pose.is_some() && !name.is_empty() && !self.cfg.items.iter().any(|i| i.name == name);
+                let save = ui.add_enabled(ok, egui::Button::new("Save with the spike in it"));
+                if save.on_disabled_hover_text("Needs a readable pose and a new name").clicked() {
+                    self.cfg.items.push(Item { name, pose: pose.unwrap(), depth: self.item_depth });
+                    self.item_name.clear();
+                    self.item_sel = Some(self.cfg.items.len() - 1);
+                }
+            });
+            ui.collapsing("How items are picked up", |ui| {
+                let p = &mut self.cfg.pick;
+                ui.horizontal(|ui| {
+                    ui.label("Start the push");
+                    ui.add(egui::DragValue::new(&mut p.clearance).range(0.5..=24.0).speed(0.05).suffix(" in"));
+                    ui.label("short of the item");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Come from and lift");
+                    ui.add(egui::DragValue::new(&mut p.lift).range(1.0..=36.0).speed(0.05).suffix(" in"));
+                    ui.label("above");
+                });
+                ui.label(
+                    RichText::new(
+                        "Pick up goes above the item, then in line with its hole, pushes the spike in along its own \
+                         line, and lifts. You start each of these moves; a tilted push goes in small steps that \
+                         follow by themselves. Nothing checks for collisions with other things yet.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+            });
+        });
+    }
+
+    /// Start the guided pick-up of item `i`, if the model can reach every step of it.
+    fn pick_up(&mut self, core: &mut Core, i: usize) {
+        let it = self.cfg.items[i].clone();
+        let steps = items::pick_steps(&it, &self.cfg.pick);
+        if let Some(bad) = steps.iter().find(|s| !k::solve_ik(&k::pose_to_target(&s.pose), None).reachable()) {
+            core.log(Level::Bad, format!("“{}” cannot be picked up: the arm cannot reach {}.", it.name, bad.label));
+            return;
+        }
+        self.item_sel = Some(i);
+        self.start_run(core, it.name, true, steps);
+        self.tab = Tab::Move;
+    }
+
+    /// What a running pick-up is waiting for, with ways out. A route shows this under the waypoints.
+    fn run_status(&mut self, ui: &mut Ui, core: &mut Core) {
+        let Some(run) = self.run.as_ref().filter(|r| r.pick) else { return };
+        let running = core.guide.active();
+        let step = run.steps.get(run.at);
+        let text = match step {
+            Some(st) if running => format!("{}: step {} of {}, {}.", run.what(), run.at + 1, run.steps.len(), st.label),
+            Some(st) => format!(
+                "{}: step {} of {}, {}, is the target. Start it with Guide me or Press for me.",
+                run.what(),
+                run.at + 1,
+                run.steps.len(),
+                st.label
+            ),
+            None => return,
+        };
+        card(ui, "Picking up", |ui| {
+            ui.colored_label(YELLOW, text);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!running, egui::Button::new("Skip this step")).clicked() {
+                    self.run_step(core, 1);
+                }
+                if ui.button("End").on_hover_text("Stops following it. A move already going on goes on").clicked() {
+                    self.run = None;
+                }
+            });
         });
     }
 
@@ -2436,7 +2582,7 @@ impl eframe::App for App {
             self.fields = Default::default();
             self.pad_target = [None; 6];
         }
-        self.route_tick(&mut core);
+        self.run_tick(&mut core);
         let target = self.target(pose);
         self.update_ghost(pose, &target);
         match core.pad.go.take() {

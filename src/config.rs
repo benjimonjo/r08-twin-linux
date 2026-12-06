@@ -2,6 +2,7 @@
 use crate::bindings::Bindings;
 use crate::common::{Pose, Settings};
 use crate::gamepad::PadConfig;
+use crate::items::{Item, PickSettings};
 use crate::objects::Object;
 use crate::reader::Region;
 use crate::routes::Route;
@@ -42,6 +43,9 @@ pub struct Config {
     pub waypoints: Vec<Waypoint>,
     /// Routes through the waypoints.
     pub routes: Vec<Route>,
+    /// Items taught with the spike, and how they are picked up.
+    pub items: Vec<Item>,
+    pub pick: PickSettings,
     /// Lets the desktop reopen the same screen share without asking.
     pub capture_token: Option<String>,
     /// What was last captured in an X11 session.
@@ -66,6 +70,8 @@ impl Default for Config {
             objects: vec![],
             waypoints: vec![],
             routes: vec![],
+            items: vec![],
+            pick: PickSettings::default(),
             capture_token: None,
             x11_target: None,
             discord: None,
@@ -140,6 +146,8 @@ impl Config {
             objects: list("objects").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
             waypoints: list("waypoints").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
             routes: vec![],
+            items: vec![],
+            pick: PickSettings::default(),
             capture_token: None,
             x11_target: None,
             discord: None,
