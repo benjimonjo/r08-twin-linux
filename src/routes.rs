@@ -1,0 +1,332 @@
+//! Routes through saved waypoints, and files that carry waypoints, routes and objects to other people or computers.
+//!
+//! A route only names its waypoints, so that moving a waypoint moves the route with it. Running one goes stop by stop:
+//! each stop is filled in as the target and the user starts every move, which is checked as any other.
+use crate::common::{Pose, Settings};
+use crate::config::Waypoint;
+use crate::files;
+use crate::limits;
+use crate::objects::Object;
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const FORMAT: &str = "r08-twin-setup";
+const MAX_FILE: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Route {
+    pub name: String,
+    /// Names of waypoints, in order.
+    pub stops: Vec<String>,
+}
+
+impl Route {
+    /// The waypoints of the stops, or the name of the first one that no longer exists.
+    pub fn resolve<'a>(&self, waypoints: &'a [Waypoint]) -> Result<Vec<&'a Waypoint>, String> {
+        self.stops.iter().map(|s| waypoints.iter().find(|w| w.name == *s).ok_or_else(|| s.clone())).collect()
+    }
+}
+
+/// What the joint-limit check says about one leg of a route.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Leg {
+    /// The robot is already there.
+    There,
+    Clear,
+    /// Comes this close to a limit (a joint and degrees), but may go.
+    Close(String),
+    /// Would come too close to a limit; with the limits off in the settings it only warns.
+    Blocked(String),
+    /// The model cannot reach where the leg starts, so the joints could not be checked.
+    Unchecked,
+}
+
+impl Leg {
+    pub fn blocks(&self) -> bool {
+        matches!(self, Leg::Blocked(_))
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Leg::There => "already there".into(),
+            Leg::Clear => "clear of the joint limits".into(),
+            Leg::Close(n) => format!("brings {n}"),
+            Leg::Blocked(why) => format!("too close to a joint limit: {why}"),
+            Leg::Unchecked => "the model cannot follow this leg, so its joints were not checked".into(),
+        }
+    }
+}
+
+/// Check every leg, the first one from `start` if the pose is known. Legs are planned at the panel step `level`; the
+/// real move is planned and checked again when it starts.
+pub fn check_legs(start: Option<Pose>, stops: &[Pose], level: usize, s: &Settings) -> Vec<Option<Leg>> {
+    let froms = std::iter::once(start).chain(stops.iter().map(|p| Some(*p)));
+    froms
+        .zip(stops)
+        .map(|(from, to)| {
+            let plan = limits::plan(&from?, &to.map(Some), level, s, None);
+            Some(if plan.presses.is_empty() {
+                Leg::There
+            } else {
+                match &plan.check {
+                    None => Leg::Unchecked,
+                    Some(c) if c.stop.is_some() && s.limit_stop => Leg::Blocked(c.stop.clone().unwrap()),
+                    Some(c) if c.stop.is_some() => Leg::Close(c.nearest.text()),
+                    Some(_) => match plan.warning(s) {
+                        Some(n) => Leg::Close(n.text()),
+                        None => Leg::Clear,
+                    },
+                }
+            })
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ files
+
+/// Waypoints, routes and objects, as they go into a file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Setup {
+    #[serde(default)]
+    pub waypoints: Vec<Waypoint>,
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    #[serde(default)]
+    pub objects: Vec<Object>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    format: String,
+    version: u32,
+    #[serde(flatten)]
+    setup: Setup,
+}
+
+impl Setup {
+    pub fn to_json(&self) -> String {
+        let f = File { format: FORMAT.into(), version: 1, setup: self.clone() };
+        serde_json::to_string_pretty(&f).expect("a setup can always be written")
+    }
+
+    pub fn from_json(text: &str) -> Result<Self> {
+        let f: File = serde_json::from_str(text).map_err(|e| anyhow::anyhow!("this is not a waypoints file: {e}"))?;
+        ensure!(f.format == FORMAT, "this is not a waypoints file");
+        ensure!(f.version == 1, "this file is from a newer version of R08 Twin");
+        let s = f.setup;
+        for w in &s.waypoints {
+            ensure!(!w.name.trim().is_empty(), "a waypoint has no name");
+            ensure!(w.pose.iter().all(|v| v.is_finite()), "waypoint “{}” is not a pose", w.name);
+        }
+        for o in &s.objects {
+            if !o.points().iter().flatten().all(|v| v.is_finite()) || o.size().is_none() {
+                bail!("object “{}” is not a shape", o.name());
+            }
+        }
+        for r in &s.routes {
+            ensure!(!r.name.trim().is_empty(), "a route has no name");
+            if let Err(missing) = r.resolve(&s.waypoints) {
+                bail!("route “{}” goes to “{missing}”, which is not in the file", r.name);
+            }
+        }
+        Ok(s)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.waypoints.is_empty() && self.routes.is_empty() && self.objects.is_empty()
+    }
+
+    /// Add what `other` has and this lacks. Nothing is replaced: something with a name that is taken by something
+    /// else gets a number, and routes follow their waypoints' new names. Returns how many of each were added.
+    pub fn merge(&mut self, other: Setup) -> [usize; 3] {
+        let ([w, o], routes) = self.merge_points(other);
+        let mut r = 0;
+        for route in routes {
+            if self.routes.iter().any(|x| x.stops == route.stops && same_name(&x.name, &route.name)) {
+                continue;
+            }
+            let name = free_name(&route.name, |n| self.routes.iter().any(|x| x.name == n));
+            self.routes.push(Route { name, ..route });
+            r += 1;
+        }
+        [w, r, o]
+    }
+
+    /// Add the waypoints and objects of `other` that this lacks, as [`Setup::merge`] does, and give back its routes
+    /// with their stops named as the waypoints are called here. Returns how many waypoints and objects were added.
+    pub fn merge_points(&mut self, mut other: Setup) -> ([usize; 2], Vec<Route>) {
+        let mut added = [0; 2];
+        let mut called = std::collections::HashMap::new();
+        for w in other.waypoints {
+            // Already here, perhaps under the number it got when the same file was imported before.
+            let known = self.waypoints.iter().find(|x| x.pose == w.pose && same_name(&x.name, &w.name));
+            let name = match known {
+                Some(x) => x.name.clone(),
+                None => free_name(&w.name, |n| self.waypoints.iter().any(|x| x.name == n)),
+            };
+            called.insert(w.name.clone(), name.clone());
+            if known.is_none() {
+                self.waypoints.push(Waypoint { name, ..w });
+                added[0] += 1;
+            }
+        }
+        // All at once, as a new name can be the old name of another of their waypoints.
+        for s in other.routes.iter_mut().flat_map(|r| &mut r.stops) {
+            if let Some(name) = called.get(s) {
+                s.clone_from(name);
+            }
+        }
+        for mut o in other.objects {
+            let mut renamed = o.clone();
+            let known = self.objects.iter().any(|x| {
+                *renamed.name_mut() = x.name().to_owned();
+                *x == renamed && same_name(x.name(), o.name())
+            });
+            if known {
+                continue;
+            }
+            *o.name_mut() = free_name(o.name(), |n| self.objects.iter().any(|x| x.name() == n));
+            self.objects.push(o);
+            added[1] += 1;
+        }
+        (added, other.routes)
+    }
+}
+
+const KIND: files::Kind = files::Kind { what: "Waypoints and objects", fallback_name: "r08-setup", ext: "json" };
+
+/// Ask where to save `setup`. Without a file dialog it goes into `fallback`. Blocks until the user has answered.
+pub fn export(setup: &Setup, fallback: &Path) -> Result<files::Done<Setup>> {
+    files::save(&KIND, "R08 setup", setup.to_json().as_bytes(), fallback)
+}
+
+/// Ask for a file and read it. Blocks until the user has answered.
+pub fn import() -> Result<files::Done<Setup>> {
+    match files::open(&KIND)? {
+        Some(path) => read(&path).map(|s| files::Done::Opened(s.into())),
+        None => Ok(files::Done::Cancelled),
+    }
+}
+
+pub fn read(path: &Path) -> Result<Setup> {
+    Setup::from_json(&files::read_small(path, MAX_FILE, "a waypoints file")?)
+}
+
+/// `have` is `wanted`, or `wanted` with a number that [`free_name`] gave it.
+fn same_name(have: &str, wanted: &str) -> bool {
+    let wanted = wanted.trim();
+    have == wanted
+        || have
+            .strip_prefix(wanted)
+            .and_then(|r| r.strip_prefix(" ("))
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `wanted`, or with the first number after it that is not taken.
+pub fn free_name(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
+    let wanted = wanted.trim();
+    (1..).map(|n| if n == 1 { wanted.to_owned() } else { format!("{wanted} ({n})") }).find(|n| !taken(n)).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wp(name: &str, x: f64) -> Waypoint {
+        Waypoint { name: name.into(), pose: [x, 0.0, -18.0, 180.0, -3.0, 0.0] }
+    }
+
+    fn plate(name: &str) -> Object {
+        Object::Plate {
+            name: name.into(),
+            pts: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 8.0, 0.0]],
+            thickness: 0.5,
+        }
+    }
+
+    #[test]
+    fn a_route_names_its_waypoints() {
+        let ws = [wp("a", 60.0), wp("b", 70.0)];
+        let r = Route { name: "r".into(), stops: vec!["b".into(), "a".into(), "b".into()] };
+        let found: Vec<f64> = r.resolve(&ws).unwrap().iter().map(|w| w.pose[0]).collect();
+        assert_eq!(found, [70.0, 60.0, 70.0]);
+        assert_eq!(Route { stops: vec!["c".into()], ..r }.resolve(&ws), Err("c".into()));
+    }
+
+    #[test]
+    fn legs_are_checked_from_the_robot_and_then_stop_to_stop() {
+        let s = Settings::default();
+        let (a, b) = (wp("a", 60.0).pose, wp("b", 66.0).pose);
+        let legs = check_legs(Some(a), &[a, b, a], 2, &s);
+        assert_eq!(legs[0], Some(Leg::There));
+        assert!(legs[1..].iter().all(|l| matches!(l, Some(Leg::Clear | Leg::Close(_)))), "{legs:?}");
+        assert_eq!(check_legs(None, &[a, b], 2, &s)[0], None, "where the robot is now is not known");
+        // Straight down through the floor of the robot's reach.
+        let deep = [60.0, 0.0, -400.0, 180.0, -3.0, 0.0];
+        let legs = check_legs(Some(a), &[deep], 2, &s);
+        assert!(matches!(&legs[0], Some(Leg::Blocked(_) | Leg::Unchecked)), "{legs:?}");
+    }
+
+    #[test]
+    fn a_file_brings_only_what_is_new_and_replaces_nothing() {
+        let theirs = Setup {
+            waypoints: vec![wp("a", 60.0), wp("b", 99.0)],
+            routes: vec![Route { name: "tour".into(), stops: vec!["a".into(), "b".into()] }],
+            objects: vec![plate("Plate 1")],
+        };
+        let text = theirs.to_json();
+        assert_eq!(Setup::from_json(&text).unwrap(), theirs);
+
+        let mut mine = Setup { waypoints: vec![wp("a", 60.0), wp("b", 70.0)], routes: vec![], objects: vec![] };
+        assert_eq!(mine.merge(theirs.clone()), [1, 1, 1]);
+        assert_eq!(mine.waypoints[2], wp("b (2)", 99.0), "their b is not my b");
+        assert_eq!(mine.routes[0].stops, ["a", "b (2)"], "the route still goes to their b");
+        assert_eq!(mine.merge(theirs), [0, 0, 0], "the same file again adds nothing");
+        let mut other = plate("Plate 1");
+        if let Object::Plate { thickness, .. } = &mut other {
+            *thickness = 2.0;
+        }
+        mine.merge(Setup { objects: vec![other], ..Default::default() });
+        assert_eq!(mine.objects[1].name(), "Plate 1 (2)");
+        // A route can also be taken on its own, to go into a route of mine or under a new name.
+        let mut mine = Setup { waypoints: vec![wp("b", 70.0)], ..Default::default() };
+        let (added, routes) = mine.merge_points(Setup::from_json(&text).unwrap());
+        assert_eq!((added, routes[0].stops.clone()), ([2, 1], vec!["a".to_owned(), "b (2)".to_owned()]));
+        assert!(mine.routes.is_empty(), "the route is left to the caller");
+        // Their "b" becomes "b (2)", which is also the name of another of theirs, which becomes "b (3)".
+        let two = Setup {
+            waypoints: vec![wp("b", 1.0), wp("b (2)", 2.0)],
+            routes: vec![Route { name: "r".into(), stops: vec!["b".into(), "b (2)".into()] }],
+            objects: vec![],
+        };
+        let mut mine = Setup { waypoints: vec![wp("b", 70.0)], ..Default::default() };
+        let (_, routes) = mine.merge_points(two);
+        let poses: Vec<f64> = routes[0].resolve(&mine.waypoints).unwrap().iter().map(|w| w.pose[0]).collect();
+        assert_eq!(poses, [1.0, 2.0]);
+        assert!(same_name("b (12)", "b") && !same_name("b (x)", "b") && !same_name("bb", "b"));
+    }
+
+    #[test]
+    fn bad_files_are_refused() {
+        let good = Setup {
+            waypoints: vec![wp("a", 60.0)],
+            routes: vec![Route { name: "r".into(), stops: vec!["a".into()] }],
+            objects: vec![plate("p")],
+        }
+        .to_json();
+        assert!(Setup::from_json(&good).is_ok());
+        for (from, to) in [
+            (FORMAT, "r08-twin-bindings"),
+            ("\"version\": 1", "\"version\": 2"),
+            ("\"name\": \"a\"", "\"name\": \" \""),
+            ("\"stops\": [\n        \"a\"", "\"stops\": [\n        \"z\""),
+            ("60.0", "1e999"),
+        ] {
+            assert!(good.contains(from), "{from}");
+            assert!(Setup::from_json(&good.replace(from, to)).is_err(), "{from}");
+        }
+        assert!(Setup::from_json("[]").is_err());
+    }
+}

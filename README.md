@@ -172,6 +172,26 @@ through Discord, so do not treat it as a safety device.
 
 Without the plugin, "Guide me" still works: confirm each press with **I pressed it** and set the panel step size by hand.
 
+## Waypoints and routes
+
+**Save current pose** under **Waypoints** keeps the robot's pose under a name; **Load** fills it in as the target.
+
+A route goes through waypoints in order. Type a name under **Route** and press **Make**, then add stops with the **+** next
+to each waypoint; **▲** moves a stop earlier and **×** removes it. Every leg is checked against the joint limits as Go
+would check it, the first one from where the robot is now: a green dot is clear, amber comes close to a limit or could not be
+checked, and red is too close, which keeps the route from starting. Hover over a dot for the reason.
+
+**Start route** fills in the first stop as the target. You start each move yourself with **Guide me** or **Press for me**, and
+it is checked again then. When a move reaches its target, the next stop is filled in; a move that stops or is cancelled stays
+at its stop, to try again or **Skip this stop**. **End the route** stops following it. A route names its waypoints, so a
+waypoint that is deleted has to be removed from the route too.
+
+**Export…** saves all waypoints, routes and mapped objects in one file. **Import…**, or dropping such a file on the window
+while the Move tab is open, reads one. If it has routes, choose which one (when there are several) and where it goes:
+**Add its stops to** the route chosen next to **Route**, after the stops it has, or **Make a new route** under the name
+you type. The file's waypoints and objects that are not here yet are added as well. Nothing is replaced: something whose
+name is taken gets a number, and the route's stops follow it.
+
 ## Updates
 
 The app asks GitHub for the latest release when it starts and every 6 hours. When there is a newer one, the window bar says
@@ -247,6 +267,12 @@ Touchpad and Mute need SDL's direct access to the controller, which needs the ud
 
 ## Settings
 
+**Back up…** under **Backup** in the settings saves everything in one `.zip` file: the settings, waypoints, routes, mapped
+objects, controller bindings and learned digits. Take it to another computer, or keep it before trying something. **Restore…**
+opens such a file, says when it was made, and after **Restore and restart** replaces all of that and restarts the app (not
+while a move runs). What was there before is kept as a backup in `~/.config/r08-twin/backups`, so a restore can be undone the
+same way. The screen-share permission belongs to the desktop, so it is neither backed up nor replaced.
+
 Settings are in `~/.config/r08-twin/`. Regions
 are pixels of the shared picture, so mark them again if you share something else than before. A stream read through Discord
 has its own regions, which stay valid when Discord changes the quality.
@@ -271,6 +297,9 @@ has its own regions, which stay valid when Discord changes the quality.
 | `bindings.rs` | Saved sets of controller bindings, and their files |
 | `gamepad.rs`, `pad_view.rs` | Game controller, and the page with its picture |
 | `desktop.rs` | The app's icon and menu entry |
+| `sequence.rs` | Routes run stop by stop |
+| `backup.rs` | Backups of all settings and learned digits, and restoring them |
+| `routes.rs`, `files.rs` | Routes through waypoints, and the files that carry waypoints, routes, objects and bindings |
 | `update.rs` | Finds, downloads, checks and installs new releases |
 | `sim.rs` | Pretend robot for `--sim` and tests |
 

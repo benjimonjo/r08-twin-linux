@@ -37,6 +37,11 @@ impl Object {
             Object::Plate { name, .. } | Object::Pipe { name, .. } => name,
         }
     }
+    pub fn name_mut(&mut self) -> &mut String {
+        match self {
+            Object::Plate { name, .. } | Object::Pipe { name, .. } => name,
+        }
+    }
     pub fn points(&self) -> &[[f64; 3]] {
         match self {
             Object::Plate { pts, .. } | Object::Pipe { pts, .. } => pts,

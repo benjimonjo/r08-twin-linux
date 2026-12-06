@@ -4,6 +4,7 @@ use crate::common::{Pose, Settings};
 use crate::gamepad::PadConfig;
 use crate::objects::Object;
 use crate::reader::Region;
+use crate::routes::Route;
 use crate::x11;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,8 @@ pub struct Config {
     pub level: usize,
     pub objects: Vec<Object>,
     pub waypoints: Vec<Waypoint>,
+    /// Routes through the waypoints.
+    pub routes: Vec<Route>,
     /// Lets the desktop reopen the same screen share without asking.
     pub capture_token: Option<String>,
     /// What was last captured in an X11 session.
@@ -51,6 +54,9 @@ pub struct Config {
     pub pad: PadConfig,
     /// Bindings saved under a name.
     pub pad_sets: Vec<Bindings>,
+    /// Settings this version does not know, such as those of a newer or experimental one, kept as they are.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Config {
@@ -62,12 +68,14 @@ impl Default for Config {
             level: 2,
             objects: vec![],
             waypoints: vec![],
+            routes: vec![],
             capture_token: None,
             x11_target: None,
             discord: None,
             use_discord: false,
             pad: PadConfig::default(),
             pad_sets: vec![],
+            other: Default::default(),
         }
     }
 }
@@ -86,16 +94,18 @@ impl Config {
     pub fn load(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join("config.json");
         match std::fs::read(&path) {
-            Ok(b) => {
-                let mut c: Self =
-                    serde_json::from_slice(&b).with_context(|| format!("{} is damaged", path.display()))?;
-                c.pad.upgrade();
-                c.level = c.level.min(crate::common::STEP_LEVELS.len() - 1);
-                Ok(Some(c))
-            }
+            Ok(b) => Self::from_json(&b).with_context(|| format!("{} is damaged", path.display())).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
         }
+    }
+
+    /// A config as `save` writes it, brought up to date.
+    pub fn from_json(data: &[u8]) -> Result<Self> {
+        let mut c: Self = serde_json::from_slice(data)?;
+        c.pad.upgrade();
+        c.level = c.level.min(crate::common::STEP_LEVELS.len() - 1);
+        Ok(c)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -133,6 +143,7 @@ impl Config {
             level: v["level"].as_u64().unwrap_or(2).min(5) as usize,
             objects: list("objects").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
             waypoints: list("waypoints").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
+            routes: vec![],
             capture_token: None,
             x11_target: None,
             discord: None,
@@ -140,6 +151,7 @@ impl Config {
             // The old mapping uses raw button numbers, which mean something else on every controller.
             pad: PadConfig::default(),
             pad_sets: vec![],
+            other: Default::default(),
         })
     }
 }
@@ -147,6 +159,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_of_other_versions_are_kept() {
+        let text = br#"{"level": 1, "items": [{"name": "log 1", "depth": 2.0}], "pick": {"lift": 6.0}}"#;
+        let c = Config::from_json(text).unwrap();
+        assert_eq!(c.level, 1);
+        let back: serde_json::Value = serde_json::to_value(&c).unwrap();
+        assert_eq!(back["items"][0]["name"], "log 1");
+        assert_eq!(back["pick"]["lift"], 6.0);
+        assert_eq!(Config::from_json(serde_json::to_string(&c).unwrap().as_bytes()).unwrap(), c);
+    }
 
     #[test]
     fn imports_python_config_and_round_trips() {
