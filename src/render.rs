@@ -137,9 +137,6 @@ impl Renderer {
             gl.uniform_1_f32(at("lit").as_ref(), 0.0);
             set_model(&Matrix4::identity());
             draw(&self.floor, glow::LINES);
-            if scene.axes {
-                draw(&self.axes, glow::LINES);
-            }
 
             gl.uniform_1_f32(at("lit").as_ref(), 1.0);
             if !scene.objects.is_empty() {
@@ -161,7 +158,8 @@ impl Renderer {
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(sheet), glow::STREAM_DRAW);
                 (self.sheet.len, self.sheet_version) = (sheet.len() as i32, Some(*version));
             }
-            set_model(&forward(&scene.joints).frames[1]);
+            let fk = forward(&scene.joints);
+            set_model(&fk.frames[1]);
             draw(&self.sheet, glow::TRIANGLES);
             if let Some((q, c)) = &scene.ghost {
                 gl.uniform_4_f32(at("tint").as_ref(), c[0], c[1], c[2], 0.45);
@@ -177,6 +175,15 @@ impl Renderer {
                 gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
                 draw_robot(q);
                 gl.disable(glow::POLYGON_OFFSET_FILL);
+            }
+            if scene.axes {
+                // At the spike's tip, last and in front of everything, so neither the tool nor the target hides them.
+                gl.disable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                gl.uniform_4_f32(at("tint").as_ref(), 0.0, 0.0, 0.0, 1.0);
+                gl.uniform_1_f32(at("lit").as_ref(), 0.0);
+                set_model(&Matrix4::new_translation(&fk.tip));
+                draw(&self.axes, glow::LINES);
             }
             gl.bind_vertex_array(None);
             gl.depth_func(glow::LESS);
