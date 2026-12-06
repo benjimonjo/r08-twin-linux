@@ -68,6 +68,15 @@ pub fn split_cells(g: &Gray) -> [Gray; 6] {
 
 /// Status banner colour: amber means moving (`true`), green means idle (`false`).
 pub fn classify_banner(img: &Image<[u8; 3]>) -> Option<bool> {
+    match banner_hue(img)? {
+        h if (72.0..=190.0).contains(&h) => Some(false),
+        h if (10.0..72.0).contains(&h) => Some(true),
+        _ => None,
+    }
+}
+
+/// The banner's colour as a hue (degrees), if it is strongly coloured at all.
+pub fn banner_hue(img: &Image<[u8; 3]>) -> Option<f64> {
     let mut hues: Vec<f64> = img
         .data
         .iter()
@@ -92,11 +101,7 @@ pub fn classify_banner(img: &Image<[u8; 3]>) -> Option<bool> {
         return None;
     }
     hues.sort_by(f64::total_cmp);
-    match hues[hues.len() / 2] {
-        h if (72.0..=190.0).contains(&h) => Some(false),
-        h if (10.0..72.0).contains(&h) => Some(true),
-        _ => None,
-    }
+    Some(hues[hues.len() / 2])
 }
 
 #[derive(Default, Clone)]
@@ -235,6 +240,8 @@ pub struct Observation {
     pub t_read: f64,
     /// Status banner: moving, idle, or unknown.
     pub busy: Option<bool>,
+    /// The banner is strongly coloured, but neither as idle nor as moving: some other state of the robot.
+    pub banner_other: bool,
     pub has_banner: bool,
     pub last_moving: f64,
     /// Step size shown on the panel and when it was seen.
@@ -285,7 +292,9 @@ impl TableReader {
             *self = Self { regions: Some(*table), ..Default::default() };
         }
         obs.has_banner = banner.is_some();
+        let hue = banner.and_then(|b| frame.crop(b)).and_then(|img| banner_hue(&img));
         obs.busy = banner.and_then(|b| frame.crop(b)).and_then(|img| classify_banner(&img));
+        obs.banner_other = hue.is_some() && obs.busy.is_none();
         if obs.busy == Some(true) {
             obs.last_moving = now;
         }
@@ -337,6 +346,9 @@ mod tests {
         assert_eq!(classify_banner(&solid([240, 160, 32])), Some(true));
         assert_eq!(classify_banner(&solid([60, 190, 100])), Some(false));
         assert_eq!(classify_banner(&solid([40, 42, 45])), None);
+        // Red is neither: some other state of the robot.
+        let red = solid([210, 40, 40]);
+        assert!(banner_hue(&red).is_some() && classify_banner(&red).is_none());
     }
 
     #[test]

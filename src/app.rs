@@ -121,6 +121,8 @@ struct Draft {
 }
 
 pub struct App {
+    /// The window's title as last set, to set it only when it changes.
+    title: String,
     core: SharedCore,
     bank: Arc<Mutex<DigitBank>>,
     cfg: Config,
@@ -303,6 +305,7 @@ impl App {
             cloth,
             camera: Camera::default(),
             tab: Tab::Move,
+            title: String::new(),
             settings_open: false,
             port_text: String::new(),
             q_vis: [0.0, 0.0, 0.0, 0.0, -0.6, 0.0],
@@ -1785,12 +1788,116 @@ impl App {
     }
 
     /// The window bar, drawn by the app: ABORT, settings, minimise, maximise and close, whatever page is open.
+    /// The robot's own state, as its panel shows it: a word in capitals, its colour, and more on hover. Without the
+    /// banner marked, moving is told from the numbers changing.
+    fn robot_state(&self, core: &Core) -> (&'static str, Color32, &'static str) {
+        let now = clock();
+        let obs = &core.obs;
+        if core.sim.is_none() && !obs.fresh(now) {
+            return if obs.pose.is_some() {
+                ("READ-OUT LOST", RED, "The numbers shown are old")
+            } else if core.capture.as_ref().is_none_or(|c| c.state() == CaptureState::Off) {
+                ("NOT READ", MUTED, "Share the stream on the Setup tab")
+            } else {
+                ("NOT READ", MUTED, "Mark the table on the Setup tab")
+            };
+        }
+        match obs.busy {
+            Some(false) => ("IDLE", GREEN, "The panel shows IDLE"),
+            Some(true) => ("MOVING", YELLOW, "The panel shows MOVING"),
+            None if obs.banner_other => ("OTHER STATE", RED, "The panel's banner is neither IDLE nor MOVING"),
+            None if now - obs.t_change < 1.5 => ("MOVING", YELLOW, "Its numbers are changing"),
+            None => ("IDLE", GREEN, "Its numbers are steady (mark the banner on the Setup tab to read it)"),
+        }
+    }
+
+    /// Everything the robot and the app are doing, most pressing first: each a colour, a few words, and more.
+    fn states(&self, core: &Core) -> Vec<(Color32, String, String)> {
+        let (title, detail) = &core.guide.banner;
+        let (word, robot_color, robot_detail) = self.robot_state(core);
+        let sim = if core.sim.is_some() { "Simulated robot " } else { "Robot " };
+        let robot = |words: &str| (robot_color, format!("{sim}{words}"), robot_detail.to_owned());
+        let run = self.run.as_ref().map(|r| format!("{}: stop {} of {}", r.what(), r.at + 1, r.steps.len()));
+        let mut out = Vec::new();
+        if title == "Needs attention" {
+            out.push((RED, "Needs attention".into(), detail.clone()));
+        }
+        if word == "OTHER STATE" {
+            out.push(robot("in another state"));
+        }
+        if core.guide.active() {
+            let what = run.clone().unwrap_or_else(|| "Move".into());
+            if core.guide.paused() {
+                out.push((AMBER, format!("Paused · {what}"), "Press Resume or Space to go on".into()));
+            } else {
+                let (i, n) = core.guide.progress();
+                let how = match core.guide.mode() {
+                    Mode::Auto => "pressing for you",
+                    Mode::Assist => "guiding you",
+                };
+                out.push((YELLOW, format!("{what} · {how} · press {} of {n}", (i + 1).min(n)), detail.clone()));
+            }
+        }
+        if matches!(title.as_str(), "Voting…" | "Press Go again") {
+            out.push((AMBER, title.clone(), detail.clone()));
+        }
+        match word {
+            "MOVING" if !core.guide.active() => out.push(robot("moving")),
+            "IDLE" => {
+                if let Some(text) = run.filter(|_| !core.guide.active()) {
+                    out.push((GREEN, format!("{text} · start the move"), String::new()));
+                }
+                out.push(robot("idle"));
+            }
+            "READ-OUT LOST" => out.push(robot("read-out lost")),
+            "NOT READ" => out.push((robot_color, "Robot not read yet".into(), robot_detail.into())),
+            _ => {}
+        }
+        out
+    }
+
+    /// The most pressing state for the bar, with all of them on hover.
+    fn status(&self, core: &Core) -> (Color32, String, String) {
+        let all = self.states(core);
+        let Some((color, text, _)) = all.first().cloned() else {
+            return (MUTED, "Robot not read yet".into(), String::new());
+        };
+        let hover = all
+            .iter()
+            .map(|(_, t, d)| if d.is_empty() { t.clone() } else { format!("{t}: {d}") })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (color, text, hover)
+    }
+
     fn window_bar(&mut self, ui: &mut Ui, core: &mut Core) {
-        let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(10, 3));
+        let (color, text, detail) = self.status(core);
+        let title = format!("R08 Twin · {text}");
+        if title != self.title {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        // The whole bar in the state's colour, dark enough that its text stays readable; or plain, as set.
+        let share = if self.cfg.settings.color_bar { 0.38 } else { 0.0 };
+        let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * share) as u8;
+        let fill = Color32::from_rgb(mix(PANEL.r(), color.r()), mix(PANEL.g(), color.g()), mix(PANEL.b(), color.b()));
+        let frame = egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(10, 3));
         egui::Panel::top("window-bar").frame(frame).show(ui, |ui| {
             let bar = ui.max_rect().expand(3.0);
             let buttons = ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new("R08 Twin").strong()).selectable(false));
+                ui.add_space(6.0);
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.5, color);
+                ui.painter().circle_stroke(dot.center(), 4.5, Stroke::new(1.0, Color32::from_black_alpha(90)));
+                // Room is left for the buttons on the right; a long state is cut short, and whole on hover.
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - 360.0).max(80.0));
+                    let hover = if detail.is_empty() { text.clone() } else { detail.clone() };
+                    let words = if self.cfg.settings.color_bar { Color32::WHITE } else { color };
+                    ui.add(egui::Label::new(RichText::new(&text).color(words)).selectable(false).truncate())
+                        .on_hover_text(hover);
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if chrome::window_buttons(ui, true) {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2197,6 +2304,14 @@ impl App {
                 "Ask first when another Stream Controller is in the voice chat",
             )
             .on_hover_text("“Press for me” and the controller's Go then need a second press within 10 s.");
+        });
+
+        card(ui, "Window", |ui| {
+            ui.checkbox(&mut self.cfg.settings.color_bar, "Colour the window bar by what is going on").on_hover_text(
+                "The robot's own colour: green when its panel shows IDLE, yellow while MOVING, red for any other \
+                 state or when the read-out is lost. Amber when the app waits for you, red when a move needs \
+                 attention. Off, only the dot and the words in the bar show it.",
+            );
         });
 
         card(ui, "3D view", |ui| {

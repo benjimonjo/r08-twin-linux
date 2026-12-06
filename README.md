@@ -133,6 +133,14 @@ The window has the app's own title bar instead of the desktop's: **ABORT** is al
 the settings and the buttons to minimise, maximise and close. Drag the bar to move the window, double-click it to maximise,
 and drag an edge to resize. The settings open in a window of their own.
 
+Next to the name, the bar says what the robot and the app are doing, and the whole bar takes its colour. It shows the
+most pressing of these: a move that needs attention (red); the robot's panel in some other state than IDLE or MOVING
+(red); a paused move (amber); a move going on, with the route and which press of how many (yellow); a vote or a second
+press of Go (amber); the robot moving without a move of the app's (yellow); a route waiting for its next move (green);
+the robot idle (green); the read-out lost (red); nothing read yet (grey). Hover to see all that apply, in that order.
+Without the banner marked, moving is told from the numbers changing. The desktop's window title says the same, so it
+shows in the taskbar. **Colour the window bar** in the settings turns the colour off, leaving the dot and the words.
+
 To switch between Discord accounts, e.g. your main and an alt, give each account's R08Twin plugin its own port (42808 and
 42809, say) and type the port of the one you want under **Discord plugin** in the settings, then press Enter or **Use**. The app
 lets the other plugin go and waits on the new port; the settings show which account is connected. If both accounts run in
