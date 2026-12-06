@@ -123,23 +123,6 @@ struct Draft {
     inner: f64,
 }
 
-/// Measuring a camera's lens: the presses, each followed by a picture once the view has settled.
-const LENS_PRESSES: [&str; 5] = ["Cam Left", "Cam Right", "Cam Up", "Cam Down", "Reset Camera"];
-
-/// A lens being measured on the stream.
-struct LensJob {
-    cam: String,
-    /// Pictures so far: before any press, then after each.
-    pictures: Vec<crate::lens::Grey>,
-    /// When the last press went (or the job started), the view then, whether it has changed since, and the view and
-    /// since when it has stayed the same.
-    pressed: Instant,
-    before: Vec<u8>,
-    changed: bool,
-    steady: (Vec<u8>, Instant),
-    answer: Option<Receiver<Vec<Option<crate::lens::Measured>>>>,
-}
-
 /// The name of the picture tour's run.
 const TOUR: &str = "Camera pictures";
 
@@ -232,11 +215,8 @@ pub struct App {
     tour_cam: String,
     tour_wait: Option<(Next, Instant)>,
     tour_kept: bool,
-    lens_job: Option<LensJob>,
     /// The window's title as last set, to set it only when it changes.
     title: String,
-    /// What the last measurement of each camera's lens came to, by camera name.
-    lens_note: std::collections::HashMap<String, String>,
     /// A camera being made better from them: its name, its clicks then, and the answer.
     arm_job: Option<(String, Vec<camera::Point>, usize, Receiver<camera::ArmTry>)>,
     texture: Option<egui::TextureHandle>,
@@ -416,9 +396,7 @@ impl App {
             tour_cam: String::new(),
             tour_wait: None,
             tour_kept: false,
-            lens_job: None,
             title: String::new(),
-            lens_note: Default::default(),
             arm_job: None,
             texture: None,
             texture_t: 0.0,
@@ -2205,9 +2183,6 @@ impl App {
         if matches!(title.as_str(), "Voting…" | "Press Go again") {
             out.push((AMBER, title.clone(), detail.clone()));
         }
-        if let Some(job) = &self.lens_job {
-            out.push((YELLOW, format!("Measuring the lens of “{}”", job.cam), "The camera moves on the stream".into()));
-        }
         if self.tour_wait.is_some() {
             out.push((YELLOW, "Picture tour · taking a picture".into(), detail.clone()));
         }
@@ -3023,125 +2998,6 @@ impl App {
         }
     }
 
-    /// Measure a camera's lens: press the camera buttons one by one, with a picture after each once the view has
-    /// settled, then work out the lens from each pair, away from the window.
-    fn lens_tick(&mut self, core: &mut Core) {
-        const CHANGE_WAIT: Duration = Duration::from_secs(8);
-        const STEADY: Duration = Duration::from_millis(1500);
-        const GIVE_UP: Duration = Duration::from_secs(25);
-        let Some(job) = self.lens_job.as_mut() else { return };
-        // Stopped part way: the camera goes back to its view.
-        let stop = |app: &mut Self, core: &mut Core, why: &str| {
-            if app.lens_job.as_ref().is_some_and(|j| !j.pictures.is_empty() && j.answer.is_none()) {
-                core.manual_press("Reset Camera");
-            }
-            app.lens_job = None;
-            core.log(Level::Warn, format!("Lens measuring stopped: {why}"));
-        };
-        if job.cam.is_empty() {
-            return stop(self, core, "by you.");
-        }
-        if let Some(rx) = &job.answer {
-            let Ok(found) = rx.try_recv() else { return };
-            let name = job.cam.clone();
-            self.lens_job = None;
-            let turns = ["left", "right", "up", "down"];
-            let good: Vec<f64> = found
-                .iter()
-                .flatten()
-                .filter(|m| m.misfit < 0.6 && m.overlap > 0.4 && m.turn_deg > 1.0)
-                .map(|m| m.fov_deg)
-                .collect();
-            let each: Vec<String> = found
-                .iter()
-                .zip(turns)
-                .map(|(m, t)| match m {
-                    Some(m) => format!("{t}: {:.1}° high, turned {:.1}°", m.fov_deg, m.turn_deg),
-                    None => format!("{t}: no match"),
-                })
-                .collect();
-            let mut sorted = good.clone();
-            sorted.sort_by(f64::total_cmp);
-            let text = match sorted.get(sorted.len() / 2) {
-                None => format!(
-                    "Not measured: the pictures could not be laid on each other ({}). Perhaps something moved, or one \
-                     step turns too far or not at all (Cam Step changes it).",
-                    each.join("; ")
-                ),
-                Some(&fov) if fov < 10.0 => format!(
-                    "Not measured: the view slides without changing shape ({}), as when a camera only crops a \
-                     larger picture. The lens cannot be told this way.",
-                    each.join("; ")
-                ),
-                Some(&fov) => {
-                    let spread = sorted.last().unwrap_or(&fov) - sorted.first().unwrap_or(&fov);
-                    if let Some(cam) = self.cfg.cameras.iter_mut().find(|c| c.name == name) {
-                        cam.fov = Some((fov * 10.0).round() / 10.0);
-                        cam.refit();
-                    }
-                    format!(
-                        "{fov:.1}° high, from {} of 4 turns {} apart ({}).",
-                        good.len(),
-                        if good.len() > 1 { format!("{spread:.1}°") } else { "none".into() },
-                        each.join("; ")
-                    )
-                }
-            };
-            core.log(Level::Info, format!("Lens of camera “{name}”: {text}"));
-            self.lens_note.insert(name, text);
-            return;
-        }
-        if core.guide.active() {
-            return stop(self, core, "a move started.");
-        }
-        let Some(frame) = core.capture.as_ref().and_then(|c| c.whole_frame(job.pressed)) else {
-            if job.pressed.elapsed() > GIVE_UP {
-                stop(self, core, "no picture from the stream.");
-            }
-            return;
-        };
-        let view = camera::thumb(&frame);
-        if camera::alike(&view, &job.steady.0) < 0.995 {
-            job.steady = (view.clone(), Instant::now());
-        }
-        if !job.changed {
-            // The first picture needs no change; after a press, wait for the view to move, but not for ever.
-            job.changed = job.pictures.is_empty()
-                || camera::alike(&view, &job.before) < 0.985
-                || job.pressed.elapsed() > CHANGE_WAIT;
-            if job.changed {
-                job.steady = (view, Instant::now());
-            }
-            return;
-        }
-        if job.steady.1.elapsed() < STEADY {
-            if job.pressed.elapsed() > GIVE_UP {
-                stop(self, core, "the view did not settle.");
-            }
-            return;
-        }
-        // A picture before the presses and after each but the last; then the next press.
-        let done = job.pictures.len();
-        if let Some(&button) = LENS_PRESSES.get(done) {
-            job.pictures.push(crate::lens::Grey::new(&frame));
-            if let Some(why) = core.press_blocker() {
-                return stop(self, core, why);
-            }
-            core.manual_press(button);
-            (job.pressed, job.before, job.changed) = (Instant::now(), camera::thumb(&frame), false);
-            if done + 1 == LENS_PRESSES.len() {
-                // After Reset Camera, nothing more to see: work it out.
-                let pictures = job.pictures.clone();
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    let found = pictures.windows(2).map(|p| crate::lens::measure(&p[0], &p[1])).collect();
-                    let _ = tx.send(found);
-                });
-                job.answer = Some(rx);
-            }
-        }
-    }
-
     /// The picture tour is the run going on.
     fn touring(&self) -> bool {
         self.run.as_ref().is_some_and(|r| r.name == TOUR)
@@ -3374,8 +3230,8 @@ impl App {
         }
     }
 
-    /// The camera's lens: measured, typed in, or to be measured on the stream.
-    fn lens_ui(&mut self, ui: &mut Ui, core: &Core, i: usize, showing: bool) {
+    /// The camera's lens: typed in, or worked out from the clicks.
+    fn lens_ui(&mut self, ui: &mut Ui, i: usize) {
         ui.horizontal_wrapped(|ui| {
             let cam = &mut self.cfg.cameras[i];
             ui.label("Lens:");
@@ -3395,59 +3251,16 @@ impl App {
                 }
                 None => {
                     ui.label(RichText::new("worked out from the clicks").color(MUTED));
+                    let hint = "Type in how high the lens sees, if you know it; the fit then keeps to it";
+                    if ui.small_button("Type it in").on_hover_text(hint).clicked() {
+                        // Start from what the clicks say, if anything.
+                        let now = cam.fit.as_ref().map(camera::Fit::fov_deg);
+                        cam.fov = Some(now.map_or(40.0, |f| (f * 10.0).round() / 10.0));
+                        cam.refit();
+                    }
                 }
             }
         });
-        let name = self.cfg.cameras[i].name.clone();
-        match &self.lens_job {
-            Some(job) => {
-                let text = if job.answer.is_some() {
-                    "Measuring the lens: working it out…".to_owned()
-                } else if job.pictures.is_empty() {
-                    "Measuring the lens: waiting for a steady picture…".to_owned()
-                } else {
-                    format!("Measuring the lens: pressed {}…", LENS_PRESSES[job.pictures.len() - 1])
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(text).color(MUTED).size(12.0));
-                    if ui.small_button("Stop").on_hover_text("Stops, and presses Reset Camera").clicked() {
-                        // Done on the next frame, where buttons can be pressed.
-                        self.lens_job.as_mut().expect("shown for it").cam.clear();
-                    }
-                });
-            }
-            None => {
-                let why = if !showing {
-                    Some("Show this camera's view first (Reset Camera).")
-                } else if core.guide.active() {
-                    Some("Wait until the move is done.")
-                } else {
-                    core.press_blocker()
-                };
-                let button = ui.add_enabled(why.is_none(), egui::Button::new("Measure the lens")).on_hover_text(
-                    "Presses Cam Left, Cam Right, Cam Up, Cam Down and Reset Camera on the stream, waiting for the \
-                         picture to settle after each, and works out from how the view changes shape how high the \
-                         lens sees. About half a minute; everyone watching sees the camera move.",
-                );
-                if let Some(why) = why {
-                    button.on_disabled_hover_text(why);
-                } else if button.clicked() {
-                    self.lens_job = Some(LensJob {
-                        cam: name.clone(),
-                        pictures: vec![],
-                        pressed: Instant::now(),
-                        before: vec![],
-                        changed: false,
-                        steady: (vec![], Instant::now()),
-                        answer: None,
-                    });
-                }
-            }
-        }
-        if let Some(t) = self.lens_note.get(&name) {
-            ui.label(RichText::new(format!("Last measurement: {t}")).color(MUTED).size(12.0));
-        }
     }
 
     /// Move the arm from pose to pose and take a picture at each.
@@ -3651,7 +3464,7 @@ impl App {
                     }
                     None => {}
                 }
-                self.lens_ui(ui, core, i, shown == Some(i));
+                self.lens_ui(ui, i);
                 if let Some(j) = remove {
                     let cam = &mut self.cfg.cameras[i];
                     cam.points.remove(j);
@@ -3880,14 +3693,9 @@ impl eframe::App for App {
             self.main_page(ui, &mut core, pose, &target, now);
         }
 
-        if self.lens_job.is_some() {
-            self.lens_tick(&mut core);
-        } else {
-            self.collect_arm(&mut core);
-            self.tour_tick(&mut core);
-        }
+        self.collect_arm(&mut core);
+        self.tour_tick(&mut core);
         core.whole_picture = self.touring()
-            || self.lens_job.is_some()
             || self.tab == Tab::Setup
             || self.cfg.camera_view
             || self.ai_waits.is_some() && self.cfg.settings.ai_look;

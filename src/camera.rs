@@ -189,12 +189,17 @@ impl Fit {
     }
 
     /// Where the camera is and which way it looks, in WORLD inches and degrees from straight ahead along X.
+    /// How high the lens sees, in degrees.
+    pub fn fov_deg(&self) -> f64 {
+        2.0 * (UNIT_H / 2.0 / self.focal).atan().to_degrees()
+    }
+
     pub fn describe(&self) -> String {
         let at = (V3::from(self.at) - world_to_base([0.0; 3])) / crate::common::INCH;
         let ahead = self.rotation().inverse() * V3::z();
         let heading = ahead.y.atan2(ahead.x).to_degrees();
         let down = (-ahead.z).asin().to_degrees();
-        let fov = 2.0 * (UNIT_H / 2.0 / self.focal).atan().to_degrees();
+        let fov = self.fov_deg();
         format!(
             "at X {:.0} Y {:.0} Z {:.0} in, looking {heading:.0}° round and {down:.0}° down, {fov:.0}° high",
             at.x, at.y, at.z

@@ -21,7 +21,6 @@ pub mod imgproc;
 pub mod items;
 pub mod kinematics;
 pub mod latency;
-pub mod lens;
 pub mod limits;
 pub mod model;
 pub mod objects;
