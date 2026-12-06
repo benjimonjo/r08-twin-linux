@@ -13,6 +13,7 @@
 use crate::common::Pose;
 use crate::kinematics::{self as k, Joints, pose_to_target};
 use crate::limits;
+use crate::sequence::Step;
 use nalgebra::{Matrix3, Rotation3, Vector3};
 use serde::{Deserialize, Serialize};
 
@@ -124,15 +125,6 @@ impl Item {
             Taught::Hole { ends: [a, b] } => (V3::from(*a), V3::from(*b)),
         }
     }
-}
-
-/// One move of a pick-up.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Step {
-    pub label: String,
-    pub pose: Pose,
-    /// Starts by itself when the one before has reached its target.
-    pub follows: bool,
 }
 
 /// The moves for the spike's tip to end at `tip`, `depth` inside the item: above the start, the start, the push in,

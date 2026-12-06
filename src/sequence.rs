@@ -6,7 +6,15 @@
 //! out. A move that ends any other way leaves the step as it is, to be tried again or skipped.
 use crate::common::Pose;
 use crate::guide::Mode;
-use crate::items::Step;
+
+/// One move of a route or a pick-up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub label: String,
+    pub pose: Pose,
+    /// Starts by itself when the one before has reached its target.
+    pub follows: bool,
+}
 
 pub struct Run {
     /// The route's or the item's name.

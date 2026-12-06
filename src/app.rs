@@ -21,7 +21,7 @@ use crate::planner::{describe_plan, fmt_step, plan_presses};
 use crate::reader::{Frame, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
 use crate::routes::{self, Leg, Route, Setup};
-use crate::sequence::{Next, Run};
+use crate::sequence::{Next, Run, Step};
 use crate::update::{self, Install, Stage, Updater};
 use crate::{ai, desktop, diagnostics, sim::Sim, x11};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
@@ -1268,7 +1268,7 @@ impl App {
                 {
                     let steps = ws
                         .iter()
-                        .map(|w| items::Step { label: format!("“{}”", w.name), pose: w.pose, follows: false })
+                        .map(|w| Step { label: format!("“{}”", w.name), pose: w.pose, follows: false })
                         .collect();
                     self.start_run(core, route.name.clone(), false, steps);
                 }
@@ -1300,7 +1300,7 @@ impl App {
         self.route_legs.as_ref().filter(|(of, _)| of.1 == wanted.1).map(|(_, l)| l.clone())
     }
 
-    fn start_run(&mut self, core: &mut Core, name: String, pick: bool, steps: Vec<items::Step>) {
+    fn start_run(&mut self, core: &mut Core, name: String, pick: bool, steps: Vec<Step>) {
         let mut run = Run::new(name, pick, steps);
         let next = run.step(0, false);
         self.run = Some(run);
