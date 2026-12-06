@@ -127,6 +127,9 @@ pub struct Camera {
     pub thumb: Vec<u8>,
     /// Worked out from the points; none with too few or ones that do not fit any camera.
     pub fit: Option<Fit>,
+    /// How high its lens sees (degrees), when measured: the fit keeps to it.
+    #[serde(default)]
+    pub fov: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -155,7 +158,7 @@ impl Camera {
 
     /// Work the camera out again from its points.
     pub fn refit(&mut self) {
-        self.fit = solve(&self.points, self.aspect);
+        self.fit = solve_with(&self.points, self.aspect, self.fov);
     }
 
     /// Worked out in an older way, or not at all.
@@ -235,13 +238,16 @@ struct Problem<'a> {
     clicks: Vec<(Seen, [f64; 2])>,
     pictures: &'a [ArmPicture],
     aspect: f64,
+    /// The focal length, in the fit's units, when the lens is measured.
+    focal: Option<f64>,
 }
 
 impl Problem<'_> {
-    fn new<'a>(points: &[Point], pictures: &'a [ArmPicture], aspect: f64) -> Problem<'a> {
+    fn new<'a>(points: &[Point], pictures: &'a [ArmPicture], aspect: f64, fov: Option<f64>) -> Problem<'a> {
         let clicks =
             points.iter().filter_map(|p| Some((p.seen()?, [p.at[0] * UNIT_H * aspect, p.at[1] * UNIT_H]))).collect();
-        Problem { clicks, pictures, aspect }
+        let focal = fov.map(focal_of);
+        Problem { clicks, pictures, aspect, focal }
     }
 
     fn numbers(&self) -> usize {
@@ -322,12 +328,22 @@ impl Problem<'_> {
     }
 }
 
+/// The focal length, in the fit's units, of a lens that sees `fov` degrees high.
+pub fn focal_of(fov: f64) -> f64 {
+    UNIT_H / 2.0 / (fov.to_radians() / 2.0).tan()
+}
+
 /// The camera that sees the clicks where they were made, if there are enough and some camera does.
 pub fn solve(points: &[Point], aspect: f64) -> Option<Fit> {
+    solve_with(points, aspect, None)
+}
+
+/// Likewise, with a lens that sees `fov` degrees high when that is known.
+pub fn solve_with(points: &[Point], aspect: f64, fov: Option<f64>) -> Option<Fit> {
     if missing(points).is_some() {
         return None;
     }
-    let problem = Problem::new(points, &[], aspect);
+    let problem = Problem::new(points, &[], aspect, fov);
     let bend = problem.numbers() >= BEND_NUMBERS;
     // A few points can be fitted by cameras that cannot be: try from many places, keep the best, then finish it.
     // Cameras that cannot be real come first only when no real one fits.
@@ -352,13 +368,19 @@ pub struct ArmTry {
 
 /// Make a camera better by pictures of the arm standing still, starting from `start`. It is better when the arm is
 /// nearer the yellow on average, which is what the fit brings down, and the camera can be real.
-pub fn refine_with_arm(points: &[Point], pictures: &[ArmPicture], aspect: f64, start: &Fit) -> ArmTry {
+pub fn refine_with_arm(
+    points: &[Point],
+    pictures: &[ArmPicture],
+    aspect: f64,
+    fov: Option<f64>,
+    start: &Fit,
+) -> ArmTry {
     let p0 = params(start);
     let before = (on_yellow(&p0, pictures, aspect), arm_off(&p0, pictures, aspect));
     if pictures.is_empty() {
         return ArmTry { fit: None, before, after: before };
     }
-    let problem = Problem::new(points, pictures, aspect);
+    let problem = Problem::new(points, pictures, aspect, fov);
     let (p, _) = refine(p0, &problem, true, 60);
     let after = (on_yellow(&p, pictures, aspect), arm_off(&p, pictures, aspect));
     let fit = problem.fit(p).filter(|f| believable(f) && after.1 < before.1 * 0.98);
@@ -379,6 +401,13 @@ fn starts(problem: &Problem) -> Vec<[f64; 8]> {
     let (xs, uv): (Vec<V3>, Vec<[f64; 2]>) =
         problem.clicks.iter().filter_map(|&(s, t)| if let Seen::At(x) = s { Some((x, t)) } else { None }).unzip();
     let mut out: Vec<[f64; 8]> = if xs.len() >= 6 { dlt(&xs, &uv).into_iter().collect() } else { vec![] };
+    let focals = match problem.focal {
+        Some(f) => {
+            out.iter_mut().for_each(|p| p[6] = f);
+            vec![f]
+        }
+        None => vec![500.0, 900.0],
+    };
     for heading in (0..360).step_by(30) {
         let h = (heading as f64).to_radians();
         for distance in [2.5, 4.5, 7.0, 11.0] {
@@ -389,7 +418,7 @@ fn starts(problem: &Problem) -> Vec<[f64; 8]> {
                 let down = look.cross(&right);
                 let r = Matrix3::from_rows(&[right.transpose(), down.transpose(), look.transpose()]);
                 let turn = Rotation3::from_matrix(&r).scaled_axis();
-                for focal in [500.0, 900.0] {
+                for &focal in &focals {
                     out.push([turn.x, turn.y, turn.z, at.x, at.y, at.z, focal, 0.0]);
                 }
             }
@@ -469,30 +498,35 @@ fn dlt(xs: &[V3], uv: &[[f64; 2]]) -> Option<[f64; 8]> {
 /// Levenberg–Marquardt on how far the clicks, and the arm in its pictures, are from where the camera sees them. Also
 /// returns its cost.
 fn refine(mut p: [f64; 8], problem: &Problem, bend: bool, rounds: usize) -> ([f64; 8], f64) {
-    let used = if bend { 8 } else { 7 };
+    // A measured lens stays as it is.
+    if let Some(f) = problem.focal {
+        p[6] = f;
+    }
+    let free: Vec<usize> = (0..8).filter(|&k| k < 6 || k == 6 && problem.focal.is_none() || k == 7 && bend).collect();
+    let used = free.len();
     let residuals = |p: &[f64; 8]| problem.residuals(p);
     let mut r = residuals(&p);
     let mut cost = r.norm_squared();
     let mut lambda = 1e-3;
     for _ in 0..rounds {
         let mut j = DMatrix::zeros(r.len(), used);
-        for k in 0..used {
+        for (c, &k) in free.iter().enumerate() {
             let h = 1e-6 * p[k].abs().max(1.0);
             let mut q = p;
             q[k] += h;
-            j.set_column(k, &((residuals(&q) - &r) / h));
+            j.set_column(c, &((residuals(&q) - &r) / h));
         }
         let jt = j.transpose();
         let jtj = &jt * &j;
         let g = &jt * &r;
         let mut a = jtj.clone();
-        for k in 0..used {
-            a[(k, k)] += lambda * jtj[(k, k)].max(1e-9);
+        for c in 0..used {
+            a[(c, c)] += lambda * jtj[(c, c)].max(1e-9);
         }
         let Some(step) = a.lu().solve(&(-g)) else { break };
         let mut q = p;
-        for k in 0..used {
-            q[k] += step[k];
+        for (c, &k) in free.iter().enumerate() {
+            q[k] += step[c];
         }
         let rq = residuals(&q);
         let cq = rq.norm_squared();
@@ -984,13 +1018,13 @@ mod tests {
                 })
                 .fold(0.0, f64::max)
         };
-        let tried = refine_with_arm(&pts, &pics, aspect, &rough);
+        let tried = refine_with_arm(&pts, &pics, aspect, None, &rough);
         assert!(tried.after.1 < tried.before.1, "{tried:?}");
         let better = tried.fit.expect("better");
         // The pictures alone bring a camera that puts the arm well off back onto it.
         let mut off_start = rough.clone();
         off_start.turn[2] += 0.15;
-        let found = refine_with_arm(&[], &pics, aspect, &off_start).fit.expect("found");
+        let found = refine_with_arm(&[], &pics, aspect, None, &off_start).fit.expect("found");
         assert!(found.arm.unwrap() > 0.9, "{:?} -> {:?}", arm_score(&off_start, &pics, aspect), found.arm);
         let (before, after) = (arm_score(&rough, &pics, aspect), better.arm.unwrap());
         assert!(after >= before && after > 0.95, "{before} -> {after}");
@@ -998,5 +1032,44 @@ mod tests {
         // Without yellow, there is nothing to go by.
         let grey = Frame { w: 64, h: 36, bgra: vec![90; 64 * 36 * 4] };
         assert!(ArmPicture::new(&grey, POSES[0]).is_none());
+    }
+
+    #[test]
+    fn a_measured_lens_is_kept_and_pins_the_camera_down() {
+        // The first try on the stream again: six tips close together, clicked a few pixels off.
+        let at = world_to_base([260.0, -210.0, 70.0]);
+        let look = (world_to_base([45.0, -10.0, 5.0]) - at).normalize();
+        let right = look.cross(&V3::z()).normalize();
+        let r = Matrix3::from_rows(&[right.transpose(), look.cross(&right).transpose(), look.transpose()]);
+        let fov = 2.0 * (UNIT_H / 2.0 / 1000.0f64).atan().to_degrees();
+        let truth = Fit {
+            turn: Rotation3::from_matrix(&r).scaled_axis().into(),
+            at: at.into(),
+            focal: 1000.0,
+            bend: 0.0,
+            misses: vec![],
+            rms: 0.0,
+            version: FIT_VERSION,
+            arm: None,
+        };
+        let aspect = 16.0 / 9.0;
+        let tips = [[61.6, -0.5, 26.8], [50.6, -21.5, 3.8], [38.6, -35.9, 3.8], [57.0, 0.0, 26.0], [34.4, 0.0, 25.9]];
+        let wobble = [[4.0, -3.0], [-5.0, 2.0], [3.0, 4.0], [-2.0, -5.0], [5.0, 3.0], [-4.0, -2.0]];
+        let points: Vec<Point> = tips
+            .iter()
+            .chain([&[39.4, -15.0, 19.9]])
+            .zip(wobble)
+            .map(|(&tip, w)| {
+                let p = truth.project(world_to_base(tip), aspect).unwrap();
+                Point { tip, at: [p[0] + w[0] / UNIT_H / aspect, p[1] + w[1] / UNIT_H], mark: Mark::Tip, q: None }
+            })
+            .collect();
+        let fit = solve_with(&points, aspect, Some(fov)).expect("solved");
+        assert!((fit.focal - 1000.0).abs() < 1e-9, "the lens is kept: {}", fit.focal);
+        // Six bunched clicks a few pixels off leave some doubt, but much less than without the lens.
+        let off = (V3::from(fit.at) - at).norm();
+        let unmeasured = solve(&points, aspect).expect("solved");
+        let off_unmeasured = (V3::from(unmeasured.at) - at).norm();
+        assert!(off < 0.8 && off * 1.8 < off_unmeasured, "{off:.2} m off, without the lens {off_unmeasured:.2} m");
     }
 }

@@ -69,6 +69,8 @@ pub struct Settings {
     pub self_learn: bool,
     pub show_axes: bool,
     pub show_trail: bool,
+    /// The whole window bar in the colour of what the robot and the app are doing.
+    pub color_bar: bool,
     /// Show the AI the camera picture.
     pub ai_look: bool,
     pub ai_model: String,
@@ -102,6 +104,7 @@ impl Default for Settings {
             self_learn: true,
             show_axes: true,
             show_trail: true,
+            color_bar: true,
             ai_look: true,
             ai_model: "qwen2.5:7b-instruct".into(),
             ai_url: "http://127.0.0.1:11434/api/chat".into(),

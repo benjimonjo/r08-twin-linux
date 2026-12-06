@@ -135,6 +135,15 @@ The window has the app's own title bar instead of the desktop's: **ABORT** is al
 the settings and the buttons to minimise, maximise and close. Drag the bar to move the window, double-click it to maximise,
 and drag an edge to resize. The settings open in a window of their own.
 
+Next to the name, the bar says what the robot and the app are doing, and the whole bar takes its colour. It shows the
+most pressing of these: a move that needs attention (red); the robot's panel in some other state than IDLE or MOVING
+(red); a paused move (amber); a move going on, with the route or tour and which press of how many (yellow); a vote or a
+second press of Go (amber); measuring a lens, taking the tour's pictures or making a camera better (yellow); the robot
+moving without a move of the app's (yellow); a route waiting for its next move (green); the robot idle (green); the
+read-out lost (red); nothing read yet (grey). Hover to see all that apply, in that order. Without the banner marked,
+moving is told from the numbers changing. The desktop's window title says the same, so it shows in the taskbar. **Colour
+the window bar** in the settings turns the colour off, leaving the dot and the words.
+
 To switch between Discord accounts, e.g. your main and an alt, give each account's R08Twin plugin its own port (42808 and
 42809, say) and type the port of the one you want under **Discord plugin** in the settings, then press Enter or **Use**. The app
 lets the other plugin go and waits on the new port; the settings show which account is connected. If both accounts run in
@@ -240,6 +249,14 @@ longest spike in the picture. Spread the points out, near and far, left and righ
 camera is worked out; from 8 on, its lens bending is too. Each point says how many pixels its click is from where the
 camera puts the tip, and the picture shows that as a red line. Remove a point that is far off, or click again at the same
 pose to move it. Do the same for the other camera.
+
+**Measure the lens** works out how high the camera's lens sees, which a few clicks cannot tell from how far away the
+camera is. With this camera's view showing and the Stream Controller role, it presses Cam Left, Cam Right, Cam Up, Cam
+Down and Reset Camera on the stream, waiting for the picture to settle after each, and works out the lens from how the
+view changes shape; the stream's boxes, which do not move, are left out. It takes about half a minute and everyone
+watching sees the camera move. The result is kept with the camera and the fit keeps to it; it can also be typed in, or
+forgotten with ×. If the view only slides without changing shape, the camera crops a larger picture and the lens cannot
+be told this way.
 
 Clicks can also go on the round cover in the middle of the shoulder (J2), elbow (J3) or wrist (J5): pick which above the
 points before clicking. Such a click only says that the joint's axis passes there, so it counts for half a tip; at least
@@ -383,6 +400,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
 | `bindings.rs` | Saved sets of controller bindings, and their files |
 | `camera.rs` | Where the stream's cameras are, from the spike's tip clicked in the picture |
+| `lens.rs` | How high a camera's lens sees, from two pictures with the camera turned between them |
 | `items.rs`, `sequence.rs` | Items taught with the spike and the moves that pick them up; routes and pick-ups run step by step |
 | `backup.rs` | Backups of all settings and learned digits, and restoring them |
 | `routes.rs`, `files.rs` | Routes through waypoints, and the files that carry waypoints, routes, objects and bindings |
