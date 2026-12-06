@@ -1,5 +1,6 @@
 //! Everything the user set up, in `~/.config/r08-twin/config.json`.
 use crate::bindings::Bindings;
+use crate::camera::Camera;
 use crate::common::{Pose, Settings};
 use crate::gamepad::PadConfig;
 use crate::items::{Item, PickSettings};
@@ -46,6 +47,9 @@ pub struct Config {
     /// Items taught with the spike, and how they are picked up.
     pub items: Vec<Item>,
     pub pick: PickSettings,
+    /// The stream's cameras, worked out from clicked tips, and whether to draw the twin on the picture.
+    pub cameras: Vec<Camera>,
+    pub twin_on_picture: bool,
     /// Lets the desktop reopen the same screen share without asking.
     pub capture_token: Option<String>,
     /// What was last captured in an X11 session.
@@ -75,6 +79,8 @@ impl Default for Config {
             routes: vec![],
             items: vec![],
             pick: PickSettings::default(),
+            cameras: vec![],
+            twin_on_picture: true,
             capture_token: None,
             x11_target: None,
             discord: None,
@@ -111,6 +117,8 @@ impl Config {
         let mut c: Self = serde_json::from_slice(data)?;
         c.pad.upgrade();
         c.level = c.level.min(crate::common::STEP_LEVELS.len() - 1);
+        // Worked out again, so a better way of doing it reaches cameras that were set up before.
+        c.cameras.iter_mut().for_each(Camera::refit);
         Ok(c)
     }
 
@@ -152,6 +160,8 @@ impl Config {
             routes: vec![],
             items: vec![],
             pick: PickSettings::default(),
+            cameras: vec![],
+            twin_on_picture: true,
             capture_token: None,
             x11_target: None,
             discord: None,

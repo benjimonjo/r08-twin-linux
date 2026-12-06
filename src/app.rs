@@ -1,6 +1,7 @@
 //! The window.
 use crate::backup::{self, Backup};
 use crate::bindings::{self, Bindings};
+use crate::camera;
 use crate::capture::{Capture, CaptureState, Source};
 use crate::chrome;
 use crate::cloth::Cloth;
@@ -186,6 +187,14 @@ pub struct App {
     pick: Pick,
     x11_targets: Vec<x11::Target>,
     drag_from: Option<egui::Pos2>,
+    /// The camera being worked out, the name typed for a new one, and whether clicks on the picture add its points.
+    cam_sel: Option<usize>,
+    cam_name: String,
+    cam_clicking: bool,
+    /// The picture's view, small and grey, to know which camera shows it.
+    view_thumb: Vec<u8>,
+    /// Points on the robot's surface, to draw it on the picture: part, and where in its frame.
+    cam_dots: Vec<(usize, V3)>,
     texture: Option<egui::TextureHandle>,
     texture_t: f64,
     teach: [String; 6],
@@ -348,6 +357,11 @@ impl App {
             pick: Pick::Table,
             x11_targets: vec![],
             drag_from: None,
+            cam_sel: None,
+            cam_name: String::new(),
+            cam_clicking: false,
+            view_thumb: Vec::new(),
+            cam_dots: Vec::new(),
             texture: None,
             texture_t: 0.0,
             teach: Default::default(),
@@ -1961,6 +1975,7 @@ impl App {
                     ui.label(&self.teach_result);
                 }
             });
+            self.cameras_card(ui, core, frame);
         }
 
         card(ui, "Discord plugin", |ui| {
@@ -2583,6 +2598,7 @@ impl App {
             self.texture_t = now;
             let rgba: Vec<u8> = frame.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
             let img = egui::ColorImage::from_rgba_unmultiplied([frame.w, frame.h], &rgba);
+            self.view_thumb = camera::thumb(frame);
             match &mut self.texture {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                 None => self.texture = Some(ui.ctx().load_texture("capture", img, egui::TextureOptions::LINEAR)),
@@ -2592,7 +2608,7 @@ impl App {
         let area = ui.available_rect_before_wrap().shrink(8.0);
         let scale = (area.width() / frame.w as f32).min(area.height() / frame.h as f32);
         let rect = Align2::CENTER_CENTER.align_size_within_rect(vec2(frame.w as f32, frame.h as f32) * scale, area);
-        let resp = ui.allocate_rect(rect, Sense::drag()).on_hover_cursor(egui::CursorIcon::Crosshair);
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Crosshair);
         let p = ui.painter_at(rect);
         let full = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         p.image(self.texture.as_ref().unwrap().id(), rect, full, Color32::WHITE);
@@ -2602,6 +2618,16 @@ impl App {
                 let b = egui::Rect::from_min_size(min, vec2(r.width as f32, r.height as f32) * scale);
                 p.rect_stroke(b, 0.0, Stroke::new(2.0, c), egui::StrokeKind::Outside);
             }
+        }
+        self.twin_on_picture(&p, rect);
+        if self.cam_clicking && self.cam_sel.is_some_and(|i| i < self.cfg.cameras.len()) {
+            if resp.clicked()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let at = [((pos.x - rect.min.x) / rect.width()) as f64, ((pos.y - rect.min.y) / rect.height()) as f64];
+                self.add_camera_point(core, frame, at);
+            }
+            return;
         }
         if resp.drag_started() {
             self.drag_from = ui.input(|i| i.pointer.press_origin());
@@ -2636,6 +2662,216 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The spike's tip as read now, clicked at `at` in the picture, for the camera being worked out. Clicking again at
+    /// the same pose moves that point.
+    fn add_camera_point(&mut self, core: &mut Core, frame: &Frame, at: [f64; 2]) {
+        let Some(i) = self.cam_sel.filter(|&i| i < self.cfg.cameras.len()) else { return };
+        let Some(p) = core.obs.pose.filter(|_| core.obs.fresh(clock()) && !core.guide.active()) else {
+            core.log(Level::Warn, "No point added: wait until the robot stands still and its numbers are read.");
+            return;
+        };
+        let tip = [p[0], p[1], p[2]];
+        let cam = &mut self.cfg.cameras[i];
+        match cam.points.iter_mut().find(|q| q.tip == tip) {
+            Some(q) => q.at = at,
+            None => cam.points.push(camera::Point { tip, at }),
+        }
+        cam.thumb = camera::thumb(frame);
+        cam.aspect = frame.w as f64 / frame.h as f64;
+        cam.refit();
+    }
+
+    /// The twin drawn on the picture, by the camera that shows it; while a camera is worked out, its points too.
+    fn twin_on_picture(&mut self, p: &egui::Painter, rect: egui::Rect) {
+        let n = self.cfg.cameras.len();
+        let working = self.cam_sel.filter(|&i| self.cam_clicking && i < n);
+        let Some(ci) = working.or_else(|| camera::which(&self.cfg.cameras, &self.view_thumb)) else { return };
+        if self.cam_dots.is_empty() {
+            self.cam_dots = model::robot_parts()
+                .iter()
+                .enumerate()
+                .flat_map(|(i, part)| {
+                    part.iter()
+                        .step_by(37)
+                        .map(move |v| (i, V3::new(v.pos[0] as f64, v.pos[1] as f64, v.pos[2] as f64)))
+                })
+                .collect();
+        }
+        let cam = &self.cfg.cameras[ci];
+        let screen = |uv: [f64; 2]| rect.min + vec2(uv[0] as f32 * rect.width(), uv[1] as f32 * rect.height());
+        if let Some(fit) = cam.fit.as_ref().filter(|f| self.cfg.twin_on_picture && camera::believable(f)) {
+            let at = |v: V3| fit.project(v, cam.aspect).map(screen);
+            let fk = k::forward(&self.q_vis);
+            let frames = model::part_frames(&fk);
+            let dot = Color32::from_rgba_unmultiplied(0xff, 0xd8, 0x30, 120);
+            for (part, v) in &self.cam_dots {
+                if let Some(s) = at((frames[*part] * v.push(1.0)).xyz()).filter(|s| rect.contains(*s)) {
+                    p.circle_filled(s, 1.2, dot);
+                }
+            }
+            let flange = frames[6].fixed_view::<3, 1>(0, 3).into_owned();
+            let chain: Vec<V3> = fk.joint_pos.iter().copied().chain([flange, fk.tip]).collect();
+            for w in chain.windows(2) {
+                if let (Some(a), Some(b)) = (at(w[0]), at(w[1])) {
+                    p.line_segment([a, b], Stroke::new(2.5, Color32::from_rgb(0x40, 0xd0, 0xff)));
+                }
+            }
+            if let Some(tip) = at(fk.tip) {
+                for (k, c) in model::AXIS_COLORS.iter().enumerate() {
+                    let mut end = fk.tip;
+                    end[k] += 0.25;
+                    if let Some(e) = at(end) {
+                        p.line_segment([tip, e], Stroke::new(2.0, Color32::from_rgb(c[0], c[1], c[2])));
+                    }
+                }
+                p.circle_stroke(tip, 6.0, Stroke::new(2.0, Color32::WHITE));
+            }
+            for it in &self.cfg.items {
+                let (a, b) = it.line();
+                if let (Some(a), Some(b)) =
+                    (at(k::world_to_base([a.x, a.y, a.z])), at(k::world_to_base([b.x, b.y, b.z])))
+                {
+                    p.line_segment([a, b], Stroke::new(3.0, Color32::from_rgb(0xf0, 0x9a, 0x38)));
+                }
+            }
+        }
+        if working.is_some() || cam.fit.is_none() {
+            let font = FontId::proportional(12.0);
+            for (j, pt) in cam.points.iter().enumerate() {
+                let s = screen(pt.at);
+                if let Some(q) = cam.fit.as_ref().and_then(|f| f.project(k::world_to_base(pt.tip), cam.aspect)) {
+                    // Where the camera puts this tip: the line is how far the click is from it.
+                    p.line_segment([s, screen(q)], Stroke::new(1.5, RED));
+                    p.circle_filled(screen(q), 2.5, RED);
+                }
+                p.circle_stroke(s, 5.0, Stroke::new(1.5, Color32::WHITE));
+                p.text(s + vec2(7.0, -7.0), Align2::LEFT_BOTTOM, format!("{}", j + 1), font.clone(), Color32::WHITE);
+            }
+        }
+    }
+
+    /// Work out the stream's cameras from the spike's tip clicked in the picture.
+    fn cameras_card(&mut self, ui: &mut Ui, core: &Core, frame: &Frame) {
+        card(ui, "4. Cameras", |ui| {
+            ui.label(
+                RichText::new(
+                    "Work out where each camera is, to draw the twin on the picture. Press Reset camera on the panel \
+                     first: the view it comes back to is the one that is worked out.",
+                )
+                .color(MUTED)
+                .size(12.0),
+            );
+            let px = frame.h as f64 / 1000.0;
+            let shown = camera::which(&self.cfg.cameras, &self.view_thumb);
+            let mut delete = None;
+            for (i, c) in self.cfg.cameras.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                        delete = Some(i);
+                    }
+                    if ui.selectable_label(self.cam_sel == Some(i), &c.name).clicked() {
+                        self.cam_sel = if self.cam_sel == Some(i) { None } else { Some(i) };
+                    }
+                    let text = match &c.fit {
+                        Some(f) if !camera::believable(f) => {
+                            format!("{} points: no real camera fits them yet", c.points.len())
+                        }
+                        Some(f) => format!("{} points, {:.0} px off on average", c.points.len(), f.rms * px),
+                        None if c.points.len() >= camera::MIN_POINTS => {
+                            format!("{} points that fit no camera: one may be clicked wrong", c.points.len())
+                        }
+                        None => format!("{} of at least {} points", c.points.len(), camera::MIN_POINTS),
+                    };
+                    ui.label(RichText::new(text).color(MUTED).size(12.0));
+                    if shown == Some(i) {
+                        ui.colored_label(GREEN, "showing now");
+                    }
+                });
+            }
+            if let Some(i) = delete {
+                self.cfg.cameras.remove(i);
+                self.cam_sel = None;
+                self.cam_clicking = false;
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.cam_name).hint_text("e.g. Front").desired_width(140.0));
+                let name = self.cam_name.trim().to_owned();
+                let free = !name.is_empty() && !self.cfg.cameras.iter().any(|c| c.name == name);
+                if ui.add_enabled(free, egui::Button::new("New camera")).clicked() {
+                    self.cfg.cameras.push(camera::Camera::new(name, frame));
+                    self.cam_name.clear();
+                    self.cam_sel = Some(self.cfg.cameras.len() - 1);
+                    self.cam_clicking = true;
+                }
+            });
+            if let Some(i) = self.cam_sel.filter(|&i| i < self.cfg.cameras.len()) {
+                ui.separator();
+                let name = self.cfg.cameras[i].name.clone();
+                ui.checkbox(&mut self.cam_clicking, format!("Clicks on the picture add points to “{name}”"));
+                ui.label(
+                    RichText::new(format!(
+                        "Jog the spike somewhere and wait until it stands still, then click the tip of the longest \
+                         spike in the picture. Spread the points out: near and far, left and right, high and low. \
+                         {} points are enough, more make it better; clicking again at the same pose moves that point.",
+                        camera::MIN_POINTS
+                    ))
+                    .color(MUTED)
+                    .size(12.0),
+                );
+                if !core.obs.fresh(clock()) || core.guide.active() {
+                    ui.colored_label(AMBER, "Waiting for the robot to stand still with its numbers read.");
+                }
+                let c = &self.cfg.cameras[i];
+                if !c.points.is_empty() && shown != Some(i) {
+                    ui.colored_label(
+                        AMBER,
+                        "The picture does not look like this camera's view. Press Reset camera, or switch to it.",
+                    );
+                }
+                let mut remove = None;
+                for (j, pt) in c.points.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("×").on_hover_text("Remove this point").clicked() {
+                            remove = Some(j);
+                        }
+                        let xyz: Vec<String> =
+                            (0..3).map(|a| format!("{} {}", AXES[a], fmt_axis(a, pt.tip[a]))).collect();
+                        ui.label(format!("{}. {}", j + 1, xyz.join("  ")));
+                        if let Some(m) = c.fit.as_ref().and_then(|f| f.misses.get(j)) {
+                            let off = m * px;
+                            let color = if off > 12.0 { AMBER } else { MUTED };
+                            ui.label(RichText::new(format!("{off:.0} px off")).color(color).size(12.0));
+                        }
+                    });
+                }
+                match &c.fit {
+                    Some(f) if camera::believable(f) => {
+                        ui.label(RichText::new(format!("The camera is {}.", f.describe())).color(MUTED).size(12.0));
+                    }
+                    Some(f) => {
+                        ui.colored_label(
+                            AMBER,
+                            format!(
+                                "The best fit is a camera {}, which cannot be right. Add more points, at other \
+                                 heights and nearer and farther from the camera, or remove one that is far off.",
+                                f.describe()
+                            ),
+                        );
+                    }
+                    None => {}
+                }
+                if let Some(j) = remove {
+                    let cam = &mut self.cfg.cameras[i];
+                    cam.points.remove(j);
+                    cam.refit();
+                }
+            }
+            ui.separator();
+            ui.checkbox(&mut self.cfg.twin_on_picture, "Draw the twin on the picture")
+                .on_hover_text("By the camera whose view the picture shows, once it is worked out");
+        });
     }
 
     fn log_tab(&mut self, ui: &mut Ui, core: &Core) {

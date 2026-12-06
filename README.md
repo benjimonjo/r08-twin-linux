@@ -228,6 +228,22 @@ follow by themselves, the same way. A move that does not reach its target stays 
 step**; **End** stops following the pick-up. If neither end can be reached at any turn of the spike, the Log says so. Nothing
 checks for collisions with other things yet, and an item that has moved has to be taught again.
 
+## Cameras
+
+The app can work out where each of the stream's cameras is, and then draw the twin on the picture: dots on the arm's
+surface, its joints as a blue line, the panel's X, Y and Z at the spike's tip, and taught items. It shows how well the
+model and the tool fit the real robot.
+
+On the **Setup** tab, with the picture shared, press **Reset camera** on the panel, type a name under **4. Cameras** and
+press **New camera**. Then, again and again: jog the spike somewhere, wait until it stands still, and click the tip of the
+longest spike in the picture. Spread the points out, near and far, left and right, high and low. After 6 points the
+camera is worked out; from 8 on, its lens bending is too. Each point says how many pixels its click is from where the
+camera puts the tip, and the picture shows that as a red line. Remove a point that is far off, or click again at the same
+pose to move it. Do the same for the other camera.
+
+The app knows which camera the picture shows by comparing it with each one's view, so the twin is drawn only in the view
+that **Reset camera** brings back. After zooming or turning the camera, press **Reset camera** again.
+
 ## Updates
 
 The app asks GitHub for the latest release when it starts and every 6 hours. When there is a newer one, the window bar says
@@ -337,6 +353,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `cloth.rs` | The tarp over the turntable, as a cloth simulation that sleeps while the arm stands still |
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
 | `bindings.rs` | Saved sets of controller bindings, and their files |
+| `camera.rs` | Where the stream's cameras are, from the spike's tip clicked in the picture |
 | `items.rs`, `sequence.rs` | Items taught with the spike and the moves that pick them up; routes and pick-ups run step by step |
 | `backup.rs` | Backups of all settings and learned digits, and restoring them |
 | `routes.rs`, `files.rs` | Routes through waypoints, and the files that carry waypoints, routes, objects and bindings |

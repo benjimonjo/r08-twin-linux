@@ -3,6 +3,7 @@ pub mod app;
 pub mod backup;
 pub mod bindings;
 pub mod bridge;
+pub mod camera;
 pub mod capture;
 pub mod chat;
 pub mod chrome;
