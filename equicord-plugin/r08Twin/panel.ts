@@ -36,6 +36,21 @@ export const PANEL_PROBES = { main: "move:x_plus", safe: "robot_panel:go_to_safe
 
 const BUTTON = 2;
 const LINK_STYLE = 5;
+const MESSAGE_COMPONENT = 3;
+
+/**
+ * A click on a robot panel button, as Discord queues it to wait for the bot's answer. Meanwhile Discord shows the button
+ * as busy, and the plugin will not press it; leaving this out keeps the button usable. Only the panel's own buttons count,
+ * by their ids, so everything else in Discord waits as before.
+ */
+export function isPanelClick(action: any): boolean {
+    if (action?.type !== "INTERACTION_QUEUE") return false;
+    const d = action.data ?? action.interaction ?? {};
+    const type = d.interactionType ?? d.type ?? action.interactionType;
+    if (type != null && type !== MESSAGE_COMPONENT) return false;
+    const customId = d.customId ?? d.custom_id ?? action.customId;
+    return typeof customId === "string" && BUTTON_IDS.has(customId);
+}
 
 export interface PanelButton {
     customId: string;

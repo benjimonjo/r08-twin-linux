@@ -12,7 +12,10 @@ const stubs: Record<string, string> = {
     "@webpack/common": `export const MessageStore = { getMessages: id => ({ toArray: () => globalThis.messages[id] ?? [] }) };
         export const ChannelStore = { getChannel: id => globalThis.channels[id] };
         export const GuildStore = { getGuild: () => globalThis.guild };
-        export const FluxDispatcher = { dispatch: e => globalThis.openSidebar(e) };
+        export const FluxDispatcher = {
+            dispatch: e => globalThis.openSidebar(e), _interceptors: globalThis.interceptors = [],
+            addInterceptor(f) { this._interceptors.push(f); },
+        };
         export const PopoutWindowStore = {
             getWindowKeys: () => Object.keys(globalThis.popouts), getWindowOpen: () => true,
             getWindow: k => globalThis.popouts[k],
@@ -126,6 +129,16 @@ const plugin: any = (await import("../r08Twin/index.ts")).default;
 test("plugin behaviour", async t => {
     plugin.start();
     await tick();
+    await t.test("keeps panel buttons usable while Discord waits for the bot", () => {
+        const [keep] = g.interceptors;
+        const click = (customId: string) => ({ type: "INTERACTION_QUEUE", messageId: "10", data: { interactionType: 3, customId } });
+        assert.equal(keep(click("move:x_plus")), true);
+        assert.equal(keep(click("someone_elses:button")), false, "other bots wait as before");
+        assert.equal(keep({ type: "INTERACTION_QUEUE", data: { interactionType: 2, customId: "move:x_plus" } }), false);
+        g.store.instantButtons = false;
+        assert.equal(keep(click("move:x_plus")), false);
+        g.store.instantButtons = true;
+    });
     const ask = async (data: any) => {
         sent.length = 0;
         deliver([JSON.stringify(data)]);
@@ -375,6 +388,7 @@ test("plugin behaviour", async t => {
     });
     plugin.stop();
     assert.equal(closed, 1);
+    assert.deepEqual(g.interceptors, [], "stopping takes it away");
 
     await t.test("does not connect from an account that is not on the server", () => {
         g.guild = undefined;

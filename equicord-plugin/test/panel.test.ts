@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BUTTON_IDS, findElement, findInPages, findMessage, identify, listButtons, messageText, shownChannels, showsLabel } from "../r08Twin/panel.ts";
+import { BUTTON_IDS, findElement, findInPages, findMessage, identify, isPanelClick, listButtons, messageText, shownChannels, showsLabel } from "../r08Twin/panel.ts";
 
 const btn = (customId: string, label: string) => ({ type: 2, style: 1, customId, label });
 const link = { type: 2, style: 5, url: "https://example.com", label: "Help" };
@@ -124,4 +124,14 @@ test("finds /vote and builds its request", async () => {
     const value = (type: number) => voteRequest(cmd("e"), { type, name: "target" }, { id: "42", username: "me" }, where)
         .data.options[0].value;
     assert.deepEqual([value(6), value(9), value(3)], ["42", "42", "<@42>"]);
+});
+
+test("only clicks on the robot's panel buttons skip the wait for the bot", () => {
+    const queued = (data: any) => ({ type: "INTERACTION_QUEUE", messageId: "10", data });
+    assert.ok(isPanelClick(queued({ interactionType: 3, customId: "robot:abort" })));
+    assert.ok(isPanelClick(queued({ type: 3, custom_id: "move:z_minus" })), "either spelling");
+    assert.ok(!isPanelClick(queued({ interactionType: 3, customId: "shop:buy" })));
+    assert.ok(!isPanelClick(queued({ interactionType: 2, customId: "move:x_plus" })), "a command is not a click");
+    assert.ok(!isPanelClick({ type: "INTERACTION_SUCCESS", data: { interactionType: 3, customId: "move:x_plus" } }));
+    assert.ok(!isPanelClick(queued({ interactionType: 3 })) && !isPanelClick(undefined));
 });

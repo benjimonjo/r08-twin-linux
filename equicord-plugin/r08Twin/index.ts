@@ -18,7 +18,7 @@ import {
 
 import { ChatLog, type Names } from "./chat";
 import {
-    ABORT_IDS, BUTTON_IDS, findInPages, findMessage, hasRole, identify, isNewerPanel, messageText, PANEL_PROBES,
+    ABORT_IDS, BUTTON_IDS, findInPages, findMessage, hasRole, identify, isNewerPanel, isPanelClick, messageText, PANEL_PROBES,
     ROBOT_GUILD, shownChannels, showsLabel
 } from "./panel";
 import * as stream from "./stream";
@@ -38,6 +38,11 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Let R08 Twin press panel buttons. Off: it can only highlight the next button. Abort always works.",
         default: false,
+    },
+    instantButtons: {
+        type: OptionType.BOOLEAN,
+        description: "Keep the robot's panel buttons usable while Discord waits for the bot to answer a click, like the InstantButtons plugin but only for these buttons. The bot still ignores presses that come too fast.",
+        default: true,
     },
     controllerRole: {
         type: OptionType.STRING,
@@ -246,6 +251,9 @@ async function bringUp(customId: string, abort: boolean) {
     return appears(3000);
 }
 
+/** Leaves panel clicks out of Discord's queue of clicks waiting for a bot (see isPanelClick). True drops the action. */
+const instantButtons = (action: any) => Boolean(settings.store.instantButtons) && isPanelClick(action);
+
 async function press(customId: string): Promise<string | undefined> {
     if (!BUTTON_IDS.has(customId)) return "that is not a robot panel button";
     const abort = ABORT_IDS.has(customId);
@@ -391,12 +399,16 @@ export default definePlugin({
     },
 
     start() {
+        (FluxDispatcher as any).addInterceptor?.(instantButtons);
         running = {};
         statusTimer = setInterval(update, STATUS_MS);
         stayConnected(running);
     },
 
     stop() {
+        const interceptors: unknown[] | undefined = (FluxDispatcher as any)._interceptors;
+        const i = interceptors?.indexOf(instantButtons) ?? -1;
+        if (i !== -1) interceptors!.splice(i, 1);
         running = undefined;
         connected = false;
         pages().forEach(p => p.removeEventListener("click", onClick, true));
