@@ -193,9 +193,11 @@ it is checked again then. When a move reaches its target, the next stop is fille
 at its stop, to try again or **Skip this stop**. **End the route** stops following it. A route names its waypoints, so a
 waypoint that is deleted has to be removed from the route too.
 
-**Export…** saves all waypoints, routes and mapped objects in one file; **Import…**, or dropping such a file on the window
-while the Move tab is open, adds what is new in one. Nothing is replaced: something whose name is taken gets a number, and
-routes follow it.
+**Export…** saves all waypoints, routes and mapped objects in one file. **Import…**, or dropping such a file on the window
+while the Move tab is open, reads one. If it has routes, choose which one (when there are several) and where it goes:
+**Add its stops to** the route chosen next to **Route**, after the stops it has, or **Make a new route** under the name
+you type. The file's waypoints and objects that are not here yet are added as well. Nothing is replaced: something whose
+name is taken gets a number, and the route's stops follow it.
 
 ## Items for the spike
 

@@ -59,6 +59,26 @@ fn chosen(answer: ashpd::Result<SelectedFiles>) -> Result<Option<PathBuf>> {
     }
 }
 
+/// The user's documents folder, as the desktop names it in `user-dirs.dirs`; else `~/Documents`, else home.
+pub fn documents_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    let named = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|t| documents_in(&t, &home));
+    [named, Some(home.join("Documents")), Some(home)].into_iter().flatten().find(|d| d.is_dir())
+}
+
+/// `XDG_DOCUMENTS_DIR` in the text of a `user-dirs.dirs` file.
+fn documents_in(text: &str, home: &Path) -> Option<PathBuf> {
+    let line = text.lines().find_map(|l| l.trim().strip_prefix("XDG_DOCUMENTS_DIR="))?;
+    let value = line.trim().trim_matches('"');
+    match value.strip_prefix("$HOME") {
+        Some(rest) => Some(home.join(rest.trim_start_matches('/'))),
+        None => Some(PathBuf::from(value)).filter(|p| p.is_absolute()),
+    }
+    // A documents folder that is the home folder itself means the desktop has none.
+    .filter(|p| p != home)
+}
+
 fn filter(kind: &Kind) -> FileFilter {
     FileFilter::new(kind.what).glob(&format!("*.{}", kind.ext))
 }
@@ -69,7 +89,8 @@ pub fn save<T>(kind: &Kind, name: &str, data: &[u8], fallback: &Path) -> Result<
     let offered = file_name(name, kind.fallback_name, kind.ext);
     let answer = pollster::block_on(async {
         let ask = SelectedFiles::save_file().title(format!("Export {}", kind.what.to_lowercase()).as_str());
-        ask.current_name(offered.as_str()).filter(filter(kind)).send().await?.response()
+        let ask = ask.current_name(offered.as_str()).filter(filter(kind)).current_folder::<PathBuf>(documents_dir())?;
+        ask.send().await?.response()
     });
     let path = match chosen(answer) {
         Ok(Some(path)) => path,
@@ -102,7 +123,7 @@ pub fn save_in(kind: &Kind, name: &str, data: &[u8], dir: &Path) -> Result<PathB
 pub fn open(kind: &Kind) -> Result<Option<PathBuf>> {
     let answer = pollster::block_on(async {
         let ask = SelectedFiles::open_file().title(format!("Import {}", kind.what.to_lowercase()).as_str());
-        ask.multiple(false).filter(filter(kind)).send().await?.response()
+        ask.multiple(false).filter(filter(kind)).current_folder::<PathBuf>(documents_dir())?.send().await?.response()
     });
     chosen(answer).context("drop the file onto this window instead")
 }
@@ -134,6 +155,16 @@ mod tests {
         assert!(local_path("https://example.com/x").is_none() && local_path("file:///x%2").is_none());
         assert_eq!(file_name("../a/b", "x", "json"), "___a_b.json");
         assert_eq!(file_name("", "backup", "zip"), "backup.zip");
+    }
+
+    #[test]
+    fn the_documents_folder_comes_from_user_dirs() {
+        let home = Path::new("/home/a");
+        let text = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n";
+        assert_eq!(documents_in(text, home), Some("/home/a/Dokumente".into()));
+        assert_eq!(documents_in("XDG_DOCUMENTS_DIR=\"/data/docs\"", home), Some("/data/docs".into()));
+        assert_eq!(documents_in("XDG_DOCUMENTS_DIR=\"$HOME/\"", home), None, "home itself is no documents folder");
+        assert_eq!(documents_in("XDG_MUSIC_DIR=\"$HOME/Music\"", home), None);
     }
 
     #[test]

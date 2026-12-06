@@ -139,8 +139,25 @@ impl Setup {
 
     /// Add what `other` has and this lacks. Nothing is replaced: something with a name that is taken by something
     /// else gets a number, and routes follow their waypoints' new names. Returns how many of each were added.
-    pub fn merge(&mut self, mut other: Setup) -> [usize; 3] {
-        let mut added = [0; 3];
+    pub fn merge(&mut self, other: Setup) -> [usize; 3] {
+        let ([w, o], routes) = self.merge_points(other);
+        let mut r = 0;
+        for route in routes {
+            if self.routes.iter().any(|x| x.stops == route.stops && same_name(&x.name, &route.name)) {
+                continue;
+            }
+            let name = free_name(&route.name, |n| self.routes.iter().any(|x| x.name == n));
+            self.routes.push(Route { name, ..route });
+            r += 1;
+        }
+        [w, r, o]
+    }
+
+    /// Add the waypoints and objects of `other` that this lacks, as [`Setup::merge`] does, and give back its routes
+    /// with their stops named as the waypoints are called here. Returns how many waypoints and objects were added.
+    pub fn merge_points(&mut self, mut other: Setup) -> ([usize; 2], Vec<Route>) {
+        let mut added = [0; 2];
+        let mut called = std::collections::HashMap::new();
         for w in other.waypoints {
             // Already here, perhaps under the number it got when the same file was imported before.
             let known = self.waypoints.iter().find(|x| x.pose == w.pose && same_name(&x.name, &w.name));
@@ -148,21 +165,17 @@ impl Setup {
                 Some(x) => x.name.clone(),
                 None => free_name(&w.name, |n| self.waypoints.iter().any(|x| x.name == n)),
             };
-            for r in &mut other.routes {
-                r.stops.iter_mut().filter(|s| **s == w.name).for_each(|s| *s = name.clone());
-            }
+            called.insert(w.name.clone(), name.clone());
             if known.is_none() {
                 self.waypoints.push(Waypoint { name, ..w });
                 added[0] += 1;
             }
         }
-        for r in other.routes {
-            if self.routes.iter().any(|x| x.stops == r.stops && same_name(&x.name, &r.name)) {
-                continue;
+        // All at once, as a new name can be the old name of another of their waypoints.
+        for s in other.routes.iter_mut().flat_map(|r| &mut r.stops) {
+            if let Some(name) = called.get(s) {
+                s.clone_from(name);
             }
-            let name = free_name(&r.name, |n| self.routes.iter().any(|x| x.name == n));
-            self.routes.push(Route { name, ..r });
-            added[1] += 1;
         }
         for mut o in other.objects {
             let mut renamed = o.clone();
@@ -175,9 +188,9 @@ impl Setup {
             }
             *o.name_mut() = free_name(o.name(), |n| self.objects.iter().any(|x| x.name() == n));
             self.objects.push(o);
-            added[2] += 1;
+            added[1] += 1;
         }
-        added
+        (added, other.routes)
     }
 }
 
@@ -212,7 +225,7 @@ fn same_name(have: &str, wanted: &str) -> bool {
 }
 
 /// `wanted`, or with the first number after it that is not taken.
-fn free_name(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
+pub fn free_name(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
     let wanted = wanted.trim();
     (1..).map(|n| if n == 1 { wanted.to_owned() } else { format!("{wanted} ({n})") }).find(|n| !taken(n)).unwrap()
 }
@@ -277,6 +290,21 @@ mod tests {
         }
         mine.merge(Setup { objects: vec![other], ..Default::default() });
         assert_eq!(mine.objects[1].name(), "Plate 1 (2)");
+        // A route can also be taken on its own, to go into a route of mine or under a new name.
+        let mut mine = Setup { waypoints: vec![wp("b", 70.0)], ..Default::default() };
+        let (added, routes) = mine.merge_points(Setup::from_json(&text).unwrap());
+        assert_eq!((added, routes[0].stops.clone()), ([2, 1], vec!["a".to_owned(), "b (2)".to_owned()]));
+        assert!(mine.routes.is_empty(), "the route is left to the caller");
+        // Their "b" becomes "b (2)", which is also the name of another of theirs, which becomes "b (3)".
+        let two = Setup {
+            waypoints: vec![wp("b", 1.0), wp("b (2)", 2.0)],
+            routes: vec![Route { name: "r".into(), stops: vec!["b".into(), "b (2)".into()] }],
+            objects: vec![],
+        };
+        let mut mine = Setup { waypoints: vec![wp("b", 70.0)], ..Default::default() };
+        let (_, routes) = mine.merge_points(two);
+        let poses: Vec<f64> = routes[0].resolve(&mine.waypoints).unwrap().iter().map(|w| w.pose[0]).collect();
+        assert_eq!(poses, [1.0, 2.0]);
         assert!(same_name("b (12)", "b") && !same_name("b (x)", "b") && !same_name("bb", "b"));
     }
 

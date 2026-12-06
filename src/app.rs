@@ -62,6 +62,34 @@ type V3 = nalgebra::Vector3<f64>;
 /// What the check of a route's legs depends on.
 type LegsFor = (Option<Pose>, Vec<Pose>, usize, Settings);
 
+/// A file with routes that is being imported: one of its routes goes into a route that is there, or becomes a new
+/// one under a name the user gives it.
+struct Import {
+    setup: Setup,
+    /// Which of the file's routes.
+    route: usize,
+    /// Name for a new route.
+    name: String,
+}
+
+fn free_route_name(routes: &[Route], wanted: &str) -> String {
+    routes::free_name(wanted, |n| routes.iter().any(|r| r.name == n))
+}
+
+/// "2 waypoints and 1 object", leaving out what there are none of.
+fn counted(what: &[(usize, &str)]) -> String {
+    let parts: Vec<String> = what
+        .iter()
+        .filter(|(k, _)| *k > 0)
+        .map(|&(k, one)| format!("{k} {one}{}", if k == 1 { "" } else { "s" }))
+        .collect();
+    match parts.as_slice() {
+        [] => "nothing new".into(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Move,
@@ -141,6 +169,8 @@ pub struct App {
     setup_file: Option<Receiver<anyhow::Result<files::Done<Setup>>>>,
     /// What happened to the last export or import, and whether it went well.
     setup_note: (String, bool),
+    /// A file with routes, waiting to be told where its route goes.
+    import: Option<Import>,
     selected: Option<usize>,
     /// Name and depth typed for a new item, and the item picked in the list.
     item_name: String,
@@ -306,6 +336,7 @@ impl App {
             route_job: None,
             setup_file: None,
             setup_note: Default::default(),
+            import: None,
             selected: None,
             item_name: String::new(),
             item_depth: 3.0,
@@ -1331,21 +1362,19 @@ impl App {
         let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         for got in opened.into_iter().chain(dropped.map(|p| routes::read(&p))) {
             match got {
+                Ok(theirs) if !theirs.routes.is_empty() => {
+                    let name = self.free_route_name(&theirs.routes[0].name);
+                    self.import = Some(Import { setup: theirs, route: 0, name });
+                    self.setup_note = Default::default();
+                }
                 Ok(theirs) => {
-                    let mut mine = Setup {
-                        waypoints: std::mem::take(&mut self.cfg.waypoints),
-                        routes: std::mem::take(&mut self.cfg.routes),
-                        objects: std::mem::take(&mut self.cfg.objects),
-                    };
+                    let mut mine = self.take_setup();
                     let [w, r, o] = mine.merge(theirs);
-                    (self.cfg.waypoints, self.cfg.routes, self.cfg.objects) =
-                        (mine.waypoints, mine.routes, mine.objects);
-                    let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+                    self.put_setup(mine);
                     self.setup_note = if w + r + o == 0 {
-                        ("Nothing new in that file.".into(), true)
+                        ("Nothing new in that file: everything in it is here already.".into(), true)
                     } else {
-                        let what = [n(w, "waypoint", "waypoints"), n(r, "route", "routes"), n(o, "object", "objects")];
-                        (format!("Imported {}, {} and {}.", what[0], what[1], what[2]), true)
+                        (format!("Imported {}.", counted(&[(w, "waypoint"), (o, "object")])), true)
                     };
                 }
                 Err(e) => self.setup_note = (format!("That did not work: {e:#}."), false),
@@ -1380,6 +1409,125 @@ impl App {
             let (text, good) = &self.setup_note;
             ui.label(RichText::new(text).color(if *good { MUTED } else { AMBER }).size(12.0));
         });
+        self.import_route(ui);
+    }
+
+    /// Where the route of a file that is being imported goes: into the chosen route, or into a new one.
+    fn import_route(&mut self, ui: &mut Ui) {
+        let Some(imp) = self.import.as_mut() else { return };
+        let into = self.route_sel.filter(|&i| i < self.cfg.routes.len());
+        let busy = |i: usize| self.run.as_ref().is_some_and(|r| !r.pick && r.name == self.cfg.routes[i].name);
+        let (mut done, mut cancel) = (None, false);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let theirs = &imp.setup.routes;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Import the route");
+                if theirs.len() > 1 {
+                    let before = imp.route;
+                    egui::ComboBox::from_id_salt("import route").selected_text(&theirs[imp.route].name).show_ui(
+                        ui,
+                        |ui| {
+                            for (i, r) in theirs.iter().enumerate() {
+                                ui.selectable_value(&mut imp.route, i, &r.name);
+                            }
+                        },
+                    );
+                    if imp.route != before {
+                        imp.name = free_route_name(&self.cfg.routes, &theirs[imp.route].name);
+                    }
+                } else {
+                    ui.strong(&theirs[0].name);
+                }
+                let stops = &theirs[imp.route].stops;
+                ui.label(
+                    RichText::new(format!("{} stops: {}", stops.len(), stops.join(" → "))).color(MUTED).size(12.0),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                let target = into.map(|i| (i, self.cfg.routes[i].name.clone()));
+                let label = target
+                    .as_ref()
+                    .map_or("Add its stops to the chosen route".to_owned(), |(_, n)| format!("Add its stops to “{n}”"));
+                let ok = target.as_ref().is_some_and(|&(i, _)| !busy(i));
+                let b = ui.add_enabled(ok, egui::Button::new(label));
+                let b = b.on_disabled_hover_text(if target.is_some() {
+                    "Not while that route is being followed"
+                } else {
+                    "Choose a route next to Route above"
+                });
+                if b.on_hover_text("The stops go after the ones it has").clicked() {
+                    done = Some(into);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut imp.name).hint_text("Name").desired_width(140.0));
+                let name = imp.name.trim();
+                let free = !name.is_empty() && !self.cfg.routes.iter().any(|r| r.name == name);
+                let b = ui.add_enabled(free, egui::Button::new("Make a new route"));
+                if b.on_disabled_hover_text("Needs a name that no route has").clicked() {
+                    done = Some(None);
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+            ui.label(
+                RichText::new("Waypoints and objects in the file that are not here yet are added too.")
+                    .color(MUTED)
+                    .size(12.0),
+            );
+        });
+        if cancel {
+            self.setup_note = ("Nothing was imported.".into(), true);
+            self.import = None;
+        } else if let Some(into) = done
+            && let Some(imp) = self.import.take()
+        {
+            self.finish_import(imp, into);
+        }
+    }
+
+    fn finish_import(&mut self, imp: Import, into: Option<usize>) {
+        let mut mine = self.take_setup();
+        let ([w, o], mut routes) = mine.merge_points(imp.setup);
+        self.put_setup(mine);
+        let stops = routes.swap_remove(imp.route).stops;
+        let k = counted(&[(stops.len(), "stop")]);
+        let did = match into {
+            Some(i) => {
+                self.cfg.routes[i].stops.extend(stops);
+                format!("Added {k} to “{}”", self.cfg.routes[i].name)
+            }
+            None => {
+                let name = imp.name.trim().to_owned();
+                let did = format!("Made the route “{name}” with {k}");
+                self.cfg.routes.push(Route { name, stops });
+                self.route_sel = Some(self.cfg.routes.len() - 1);
+                did
+            }
+        };
+        let also = if w + o > 0 {
+            format!(", and added {}", counted(&[(w, "waypoint"), (o, "object")]))
+        } else {
+            String::new()
+        };
+        self.setup_note = (format!("{did}{also}."), true);
+    }
+
+    fn free_route_name(&self, wanted: &str) -> String {
+        free_route_name(&self.cfg.routes, wanted)
+    }
+
+    fn take_setup(&mut self) -> Setup {
+        Setup {
+            waypoints: std::mem::take(&mut self.cfg.waypoints),
+            routes: std::mem::take(&mut self.cfg.routes),
+            objects: std::mem::take(&mut self.cfg.objects),
+        }
+    }
+
+    fn put_setup(&mut self, s: Setup) {
+        (self.cfg.waypoints, self.cfg.routes, self.cfg.objects) = (s.waypoints, s.routes, s.objects);
     }
 
     /// Send the question once the picture for it is there. Without one after a while, it goes without.
@@ -2809,6 +2957,15 @@ pub fn default_options() -> Options {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn counts_in_words() {
+        assert_eq!(super::counted(&[(2, "waypoint"), (0, "route"), (1, "object")]), "2 waypoints and 1 object");
+        assert_eq!(super::counted(&[(1, "stop")]), "1 stop");
+        assert_eq!(super::counted(&[(0, "stop")]), "nothing new");
+        let routes = [super::Route { name: "test".into(), stops: vec![] }];
+        assert_eq!(super::free_route_name(&routes, "test"), "test (2)");
+    }
+
     #[test]
     fn dates() {
         assert_eq!(super::date(0), "1970-01-01 00:00 UTC");
