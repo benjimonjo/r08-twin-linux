@@ -2,7 +2,7 @@
  * The picture of a stream you are watching, straight from Discord's video, so nothing has to be visible on the desktop.
  * Only the parts the app asks for are sent.
  */
-import { findByCodeLazy, findStoreLazy } from "@webpack";
+import { findByCodeLazy, findStoreLazy, mapMangledModuleLazy } from "@webpack";
 
 import { packPicture, type Rect } from "./picture";
 
@@ -19,7 +19,30 @@ export interface Watch {
 
 const VideoStreamStore = findStoreLazy("VideoStreamStore");
 /** Discord's own shared access to a video; several users of the same one are counted. */
-const openVideo: (id: string) => { stream: MediaStream; release(): void; } = findByCodeLazy("addDirectVideoOutputSink(");
+const openDirectVideo: (id: string) => { stream: MediaStream; release(): void; } = findByCodeLazy("addDirectVideoOutputSink(");
+
+// Without Discord's own Electron (Equibop, Vesktop, a stock-Electron Discord) there is no direct video: Discord then
+// takes the stream from its browser voice engine instead, and so does this. Same pieces Discord itself uses there.
+const fn = (m: any, test: (code: string) => boolean) => typeof m === "function" && test(String(m));
+/** Stream id to the MediaStream of the browser voice engine. */
+const WebVideoStreams = mapMangledModuleLazy(/\i\(\)\("VideoStream"\)/, {
+    get: m => fn(m, c => /return \w+\[\w+\]\}$/.test(c) && !c.includes("VideoStream") && !c.includes("delete"))
+});
+/** Counts who wants a stream's video, so the voice engine keeps receiving it. */
+const WebVideoUsers = mapMangledModuleLazy(/0===\i&&\i\?\.\(\i,!0\),\i\[\i\]=\i\+1/, {
+    add: m => fn(m, c => c.includes(",!0)") && c.includes("+1")),
+    remove: m => fn(m, c => c.includes("--"))
+});
+
+function openVideo(id: string): { stream: MediaStream; release(): void; } {
+    if ((window as any).createDiscordStream != null) return openDirectVideo(id);
+
+    const stream: MediaStream | undefined = WebVideoStreams.get(id);
+    if (!stream) throw new Error("Discord has no video for this stream yet");
+    WebVideoUsers.add(id);
+    let released = false;
+    return { stream, release() { if (!released) { released = true; WebVideoUsers.remove(id); } } };
+}
 
 const RETRY_MS = 1000;
 

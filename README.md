@@ -252,8 +252,8 @@ pose to move it. Do the same for the other camera.
 
 **Lens** says how high the camera's lens sees. Normally the fit works it out from the clicks, which tell it well only
 when they are spread out: near and far from the camera, high and low. If you know it, **Type it in** and the fit keeps
-to it; × forgets it again. The stream's camera buttons cannot measure it: the views are cut from a wider picture, and
-the narrow lenses barely change shape when turned, so the pictures cannot tell one lens from another.
+to it; × forgets it again. The stream's camera buttons cannot measure it: the cameras are zoomed in, and a narrow view
+barely changes shape when turned a few degrees, so the pictures cannot tell one lens from another.
 
 Clicks can also go on the round cover in the middle of the shoulder (J2), elbow (J3) or wrist (J5): pick which above the
 points before clicking. Such a click only says that the joint's axis passes there, so it counts for half a tip; at least
