@@ -1,6 +1,6 @@
 //! Geometry to draw: robot links, tool, mapped objects, floor, and the orbit camera. No OpenGL here.
 use crate::common::INCH;
-use crate::kinematics::{Fk, SPIKES_IN, world_origin, world_to_base};
+use crate::kinematics::{Fk, SPIKES_IN, world_to_base};
 use crate::objects::Object;
 use nalgebra::{Matrix4, Vector3};
 
@@ -21,6 +21,8 @@ const YELLOW: [u8; 3] = [0xde, 0xba, 0x18];
 const MESH_YELLOW: [u8; 3] = [0xff, 0xff, 0x00];
 const STEEL: [u8; 3] = [0xa8, 0xa0, 0x8e];
 const RED: [u8; 3] = [0xb8, 0x32, 0x32];
+/// The faceplate's colour in the robot file.
+const FACEPLATE: [u8; 3] = [29, 29, 29];
 const SEG: usize = 24;
 
 /// Joint frames, then the cylinder that balances the upper arm's weight, and its rod.
@@ -68,6 +70,9 @@ pub fn robot_parts() -> [Vec<Vertex>; PARTS] {
     for (part, extra) in EXTRAS {
         parts[part].extend(parse_ply(extra, true).expect("bundled meshes are valid"));
     }
+    // The robot file leaves 10 mm of air between the wrist and the faceplate, which turns inside the ring at the
+    // wrist's end: fill it with the faceplate's hub. The flange face, and so the tool, stays where it is.
+    cylinder(&mut parts[6], V3::new(0.0, 0.0, -0.042), V3::new(0.0, 0.0, -0.030), 0.080, 0.080, FACEPLATE);
     tool(&mut parts[6]);
     parts
 }
@@ -256,19 +261,20 @@ pub fn floor_lines() -> Vec<Vertex> {
     out
 }
 
+/// Length of each axis drawn at the spike's tip, metres.
+const AXIS_LENGTH: f64 = 0.25;
 pub const AXIS_COLORS: [[u8; 3]; 3] = [[235, 90, 90], [90, 205, 120], [100, 160, 255]];
 
-/// Axes at the robot base and at the panel's WORLD origin.
+/// The panel's X, Y and Z, from the origin: drawn at the spike's tip, they show which way each jogs it. The WORLD
+/// frame is parallel to the base frame.
 pub fn axis_lines() -> Vec<Vertex> {
     let mut out = Vec::new();
-    for (origin, len) in [(V3::zeros(), 0.55), (world_origin(), 0.30)] {
-        for k in 0..3 {
-            let mut end = origin;
-            end[k] += len;
-            let col = AXIS_COLORS[k].map(|c| c as f32 / 255.0);
-            for p in [origin, end] {
-                out.push(Vertex { pos: [p.x as f32, p.y as f32, p.z as f32], nrm: [0.0, 0.0, 1.0], col });
-            }
+    for k in 0..3 {
+        let mut end = V3::zeros();
+        end[k] = AXIS_LENGTH;
+        let col = AXIS_COLORS[k].map(|c| c as f32 / 255.0);
+        for p in [V3::zeros(), end] {
+            out.push(Vertex { pos: [p.x as f32, p.y as f32, p.z as f32], nrm: [0.0, 0.0, 1.0], col });
         }
     }
     out
@@ -366,6 +372,26 @@ mod tests {
         assert!(parts[1].len() >= 6156 * 3);
         assert!(parts.iter().flatten().all(|v| v.pos.iter().all(|c| c.abs() < 3.0)));
         assert!(parts.iter().flatten().all(|v| v.col != [1.0, 1.0, 0.0]), "all yellow is the robot's paint");
+    }
+
+    #[test]
+    fn the_faceplate_meets_the_wrist() {
+        let parts = robot_parts();
+        let fk = crate::kinematics::forward(&[0.3, 0.2, -0.1, 0.5, 0.4, 0.6]);
+        let at = part_frames(&fk);
+        // Along the tool axis, how far out each part goes, measured from the flange face.
+        let axis = fk.frames[6].fixed_view::<3, 1>(0, 2).into_owned();
+        let face = fk.frames[6].fixed_view::<3, 1>(0, 3).into_owned();
+        let along = |part: usize| {
+            parts[part]
+                .iter()
+                .map(move |v| (at[part] * V3::from(v.pos.map(f64::from)).push(1.0)).xyz() - face)
+                .map(move |d| d.dot(&axis))
+        };
+        let wrist_ends = along(5).fold(f64::MIN, f64::max);
+        let plate_starts = along(6).fold(f64::MAX, f64::min);
+        assert!(plate_starts <= wrist_ends, "a gap of {:.1} mm", (plate_starts - wrist_ends) * 1000.0);
+        assert!(wrist_ends - plate_starts < 0.003, "it reaches no more than a little way into the wrist");
     }
 
     #[test]
