@@ -22,7 +22,7 @@ use crate::render::{Renderer, Scene};
 use crate::routes::{self, Leg, Route, Setup};
 use crate::sequence::{Next, Run, Step};
 use crate::update::{self, Install, Stage, Updater};
-use crate::{ai, desktop, sim::Sim, x11};
+use crate::{ai, desktop, diagnostics, sim::Sim, x11};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
 use eframe::egui_glow;
 use std::path::PathBuf;
@@ -203,6 +203,8 @@ pub struct App {
     backup_open: Option<Backup>,
     /// What happened to the last backup or restore, and whether it went well.
     backup_note: (String, bool),
+    /// When the diagnostics were last copied, to say so for a moment.
+    copied_at: f64,
 }
 
 impl App {
@@ -348,6 +350,7 @@ impl App {
             backup_file: None,
             backup_open: None,
             backup_note: Default::default(),
+            copied_at: f64::NEG_INFINITY,
         })
     }
 
@@ -1840,6 +1843,20 @@ impl App {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
     }
 
+    /// Copy what helps to find a problem, and say so.
+    fn copy_diagnostics(&mut self, ui: &mut Ui, core: &Core) -> egui::Response {
+        let copied = clock() - self.copied_at < 3.0;
+        let b = ui.button(if copied { "Copied" } else { "Copy diagnostics" }).on_hover_text(
+            "Copies the version, system, plugin, vote and reading state and the latest log lines, to paste into a \
+             message when something does not work. It includes your Discord user name.",
+        );
+        if b.clicked() {
+            ui.ctx().copy_text(diagnostics::report(core, &self.updater.install.describe()));
+            self.copied_at = clock();
+        }
+        b
+    }
+
     /// Save everything in one file, and bring it back from one.
     fn backup_card(&mut self, ui: &mut Ui, core: &Core) {
         let got = self.backup_file.as_ref().and_then(|r| r.try_recv().ok());
@@ -1926,7 +1943,7 @@ impl App {
         });
     }
 
-    /// Version and updates, in the settings.
+    /// Version, updates and diagnostics, in the settings.
     fn updates_card(&mut self, ui: &mut Ui, core: &Core) {
         card(ui, "Updates", |ui| {
             let install = &self.updater.install;
@@ -2022,6 +2039,11 @@ impl App {
                     "Downloads a new version by itself. Installing a package needs your password, so that waits for you."
                 };
                 ui.checkbox(&mut s.auto_update, "Update automatically").on_hover_text(tip);
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                self.copy_diagnostics(ui, core);
+                ui.label(RichText::new("for a message about a problem").color(MUTED).size(12.0));
             });
             if restart {
                 self.restart(ui.ctx());
@@ -2383,6 +2405,8 @@ impl App {
     }
 
     fn log_tab(&mut self, ui: &mut Ui, core: &Core) {
+        self.copy_diagnostics(ui, core);
+        ui.separator();
         for l in core.log.iter().rev() {
             let color = match l.level {
                 Level::Info => TEXT,
@@ -2442,17 +2466,33 @@ impl App {
                             let text = pose.map_or("–".into(), |p| {
                                 format!("{}{}", fmt_axis(i, p[i]), if i < 3 { "" } else { "°" })
                             });
-                            ui.label(RichText::new(text).size(20.0).monospace().color(if fresh {
-                                TEXT
-                            } else {
-                                MUTED
-                            }));
+                            let doubtful = fresh && core.obs.doubtful[i];
+                            let color = match (fresh, doubtful) {
+                                (false, _) => MUTED,
+                                (_, true) => AMBER,
+                                _ => TEXT,
+                            };
+                            let shown = ui.label(RichText::new(text).size(20.0).monospace().color(color));
+                            if doubtful {
+                                let reads = core.obs.raw.split(" | ").nth(i).unwrap_or("").to_owned();
+                                shown.on_hover_text(format!(
+                                    "Not sure of this number: the stream reads “{reads}” and it has not settled. If \
+                                     it stays like this, teach the digits in Setup."
+                                ));
+                            }
                         });
                         if i == 2 {
                             ui.end_row();
                         }
                     }
                 });
+                if core.obs.held > 0 && now - core.obs.held_at < 3.0 {
+                    ui.colored_label(AMBER, "Ignored a reading that jumped further than the robot can move.")
+                        .on_hover_text(format!(
+                            "{} readings held back so far. A jump that is read three times in a row is believed.",
+                            core.obs.held
+                        ));
+                }
                 if let Some(n) = core.near_limit.filter(|_| pose.is_some()) {
                     let color = if n.margin < core.settings.limit_margin { RED } else { AMBER };
                     ui.colored_label(color, format!("Joint limit: {}", n.text()));

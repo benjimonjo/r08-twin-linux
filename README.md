@@ -210,6 +210,12 @@ the next start, or press **Restart now** (not while a move runs). **Update autom
 releases without asking, but never restarts the app; a package still waits for your password. It is off until you turn it
 on. Untick **Look for new versions** to keep the app from contacting GitHub at all.
 
+## When something does not work
+
+**Copy diagnostics**, on the Log tab and in the settings' **Updates** card, copies a report to paste into a message: the
+version and how it was installed, the system, the plugin's connection, role and vote, the picture and the reading, the
+controller and the latest log lines. It names your Discord account but has no tokens or settings files.
+
 ## Stream tab
 
 Shows what the plugin knows about the streams on the robot's server (who, where, channel status, viewers, picture size), the
@@ -301,6 +307,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `backup.rs` | Backups of all settings and learned digits, and restoring them |
 | `routes.rs`, `files.rs` | Routes through waypoints, and the files that carry waypoints, routes, objects and bindings |
 | `update.rs` | Finds, downloads, checks and installs new releases |
+| `diagnostics.rs` | The report that **Copy diagnostics** copies |
 | `sim.rs` | Pretend robot for `--sim` and tests |
 
 ```bash

@@ -11,6 +11,7 @@ pub mod common;
 pub mod config;
 pub mod core;
 pub mod desktop;
+pub mod diagnostics;
 pub mod digits;
 pub mod files;
 pub mod gamepad;
