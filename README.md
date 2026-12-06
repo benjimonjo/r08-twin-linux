@@ -346,7 +346,6 @@ has its own regions, which stay valid when Discord changes the quality.
 | `diagnostics.rs` | The report that **Copy diagnostics** copies |
 | `gamepad.rs`, `pad_view.rs` | Game controller, and the page with its picture |
 | `desktop.rs` | The app's icon and menu entry |
-| `update.rs` | Finds, downloads, checks and installs new releases |
 | `sim.rs` | Pretend robot for `--sim` and tests |
 
 ```bash

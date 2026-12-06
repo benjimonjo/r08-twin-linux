@@ -58,6 +58,9 @@ pub struct Config {
     pub pad: PadConfig,
     /// Bindings saved under a name.
     pub pad_sets: Vec<Bindings>,
+    /// Settings this version does not know, such as those of a newer or experimental one, kept as they are.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Config {
@@ -78,6 +81,7 @@ impl Default for Config {
             use_discord: false,
             pad: PadConfig::default(),
             pad_sets: vec![],
+            other: Default::default(),
         }
     }
 }
@@ -155,6 +159,7 @@ impl Config {
             // The old mapping uses raw button numbers, which mean something else on every controller.
             pad: PadConfig::default(),
             pad_sets: vec![],
+            other: Default::default(),
         })
     }
 }
@@ -162,6 +167,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_of_other_versions_are_kept() {
+        let text = br#"{"level": 1, "later": [{"name": "x", "depth": 2.0}], "pick": {"lift": 7.0}}"#;
+        let c = Config::from_json(text).unwrap();
+        assert_eq!((c.level, c.pick.lift), (1, 7.0));
+        let back: serde_json::Value = serde_json::to_value(&c).unwrap();
+        assert_eq!(back["later"][0]["name"], "x");
+        assert_eq!(Config::from_json(serde_json::to_string(&c).unwrap().as_bytes()).unwrap(), c);
+    }
 
     #[test]
     fn imports_python_config_and_round_trips() {
