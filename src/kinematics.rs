@@ -9,8 +9,9 @@ use std::sync::LazyLock;
 pub type Joints = [f64; 6];
 type V3 = Vector3<f64>;
 
-/// Tool spikes: (length from the flange face, offset along flange Y), inches.
-pub const SPIKES_IN: [(f64, f64); 3] = [(10.8, 1.5), (7.2, 0.0), (14.4, -1.5)];
+/// Tool spikes in the tool's own frame: (length from the flange face, offset along the row), inches. The tip spike is
+/// the robot controller's tool: 0.38 m out and 0.025 m to the side.
+pub const SPIKES_IN: [(f64, f64); 3] = [(10.8, 0.025 / INCH), (7.2, 0.0), (0.38 / INCH, -0.025 / INCH)];
 /// The panel's X/Y/Z is the tip of this spike.
 pub const TCP_SPIKE: usize = 2;
 
@@ -35,6 +36,10 @@ struct Limits {
     min_deg: [f64; 6],
     max_deg: [f64; 6],
 }
+
+/// The tool's frame is the flange's turned this much about Z, so that its row of spikes, along the tool's Y, lies
+/// along the flange's X.
+pub const TOOL_TURN_DEG: f64 = 90.0;
 #[derive(Deserialize)]
 struct RobotFile {
     dh: [DhRow; 6],
@@ -90,7 +95,8 @@ pub fn forward(q: &Joints) -> Fk {
     }
     let (length, offset) = SPIKES_IN[TCP_SPIKE];
     let flange = &frames[6];
-    let tip = column3(flange, 3) + column3(flange, 1) * (offset * INCH) + column3(flange, 2) * (length * INCH);
+    // The row runs along the tool's Y, which is the flange's Y turned by TOOL_TURN_DEG about Z: the flange's −X.
+    let tip = column3(flange, 3) - column3(flange, 0) * (offset * INCH) + column3(flange, 2) * (length * INCH);
     Fk { frames, joint_pos, joint_axis, tip }
 }
 
@@ -138,7 +144,7 @@ fn clamp_joints(mut q: Joints) -> Joints {
     q
 }
 
-/// Lowest and highest angle per joint, as FANUC gives them. See [`crate::limits::angles`] for J3.
+/// Lowest and highest angle per joint, from the robot controller's settings, in this model's joint angles.
 pub fn joint_limits_deg() -> ([f64; 6], [f64; 6]) {
     (ROBOT.limits.min_deg, ROBOT.limits.max_deg)
 }

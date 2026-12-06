@@ -163,7 +163,10 @@ presses brings a joint within 5° of a limit, it looks for another order; if the
 move does not start and the Move tab says which press is the problem. Moves away from a limit are always allowed. Within 15° you get
 a warning, also while somebody else moves the robot. Both distances are in the settings. This covers **Guide me**, **Press for me** and the
 controller's **Go**, but not single presses on the panel or with the controller. The angles are estimates from the model, and the
-real robot may have tighter limits or stop for other reasons. J4 and J6 turn without end, so they have no limits here.
+real robot may stop for other reasons. The limits are the robot controller's own: J1 ±50°, J2 −60° to 75°, J3 −70° to 85°
+(against the upper arm) and J5 ±120°; J4 and J6 turn without end. The controller also keeps the spike's tip in a box, X 31.5
+to 102.4 in, Y −59.1 to 59.1 in and Z −31.5 to 98.4 in, and a move that would leave it does not start either. The spike's tip
+is the controller's tool: 0.38 m out from the flange and 0.025 m to the side.
 
 Moving the robot needs the **Stream Controller** role on its Discord server. The plugin checks this all the time; without the
 role, "Guide me", the panel buttons and a running job stop; "Press for me" and the controller's Go can only vote for it, as

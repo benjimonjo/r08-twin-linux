@@ -28,8 +28,14 @@ fn forward_kinematics_matches() {
         let rot: [f64; 9] = get(&c["rot"]);
         let tip: [f64; 3] = get(&c["tip"]);
         let (jp, ja): ([[f64; 3]; 6], [[f64; 3]; 6]) = (get(&c["jp"]), get(&c["ja"]));
+        // The tip is the robot controller's tool now, not the original's: 0.38 m out along the flange's Z and
+        // 0.025 m along its X. The arm itself is unchanged.
+        let _ = tip;
+        let r = fk.flange_rotation();
+        let flange = fk.frames[6].fixed_view::<3, 1>(0, 3).into_owned();
+        let expected = flange + r * nalgebra::Vector3::new(0.025, 0.0, 0.38);
+        assert!((fk.tip - expected).norm() < 1e-9, "{:?} vs {expected:?}", fk.tip);
         for i in 0..3 {
-            assert!((fk.tip[i] - tip[i]).abs() < 1e-9);
             for j in 0..3 {
                 assert!((fk.flange_rotation()[(i, j)] - rot[i * 3 + j]).abs() < 1e-9);
             }
@@ -46,18 +52,30 @@ fn inverse_kinematics_matches() {
     let data = json("core.json");
     let cases = data["ik"].as_array().unwrap();
     let mut same = 0;
+    // The original's answers that the robot controller's limits allow, moved to its tool: the pose that those joints
+    // give is solved again, and nearly always to the same joints.
+    let (lo, hi) = k::joint_limits_deg();
+    let mut tried = 0;
     for c in cases {
-        let pose: Pose = get(&c["pose"]);
-        let prev: Option<k::Joints> = get(&c["prev"]);
-        let s = k::solve_ik(&k::pose_to_target(&pose), prev.as_ref());
         let q: k::Joints = get(&c["q"]);
+        let prev: Option<k::Joints> = get(&c["prev"]);
         let (pe, re) = (c["pe"].as_f64().unwrap(), c["re"].as_f64().unwrap());
-        // Never a worse answer than the original's, and nearly always the same one.
-        let cost = |p: f64, r: f64| p * 1000.0 + r.to_degrees() * 2.0;
-        assert!(cost(s.pos_err_m, s.rot_err_rad) <= cost(pe, re) + 1.0, "{pose:?}: {s:?} vs {pe} {re}");
+        let inside = (0..6).all(|i| (lo[i]..=hi[i]).contains(&q[i].to_degrees()));
+        if !inside || pe > 0.008 || re.to_degrees() > 3.0 {
+            continue;
+        }
+        tried += 1;
+        let fk = k::forward(&q);
+        let (w, p, r) = nalgebra::Rotation3::from_matrix_unchecked(fk.flange_rotation()).euler_angles();
+        let tip = (fk.tip - k::world_origin()) / r08_twin::common::INCH;
+        let pose: Pose = [tip.x, tip.y, tip.z, w.to_degrees(), p.to_degrees(), r.to_degrees()];
+        let s = k::solve_ik(&k::pose_to_target(&pose), prev.as_ref());
+        assert!(s.reachable(), "{pose:?}: {s:?}");
         same += (0..6).all(|i| (s.q[i] - q[i]).abs() < 1e-3) as usize;
     }
-    assert!(same * 10 >= cases.len() * 9, "only {same}/{} joint solutions agree", cases.len());
+    assert!(tried >= 10, "only {tried} cases within the limits");
+    // Narrower limits can make another of the arm's ways of reaching a pose the better one now and then.
+    assert!(same * 10 >= tried * 8, "only {same}/{tried} joint solutions agree");
 }
 
 #[test]
