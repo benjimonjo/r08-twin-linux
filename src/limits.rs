@@ -2,7 +2,7 @@
 //!
 //! The joint angles are worked out from the read-out with the model, so they are estimates. J4 and J6 turn without end,
 //! so they have no limits here: no warning and no reason to stop.
-use crate::common::{Pose, Settings, Target, wrap180};
+use crate::common::{INCH, Pose, Settings, Target, wrap180};
 use crate::kinematics::{self as k, Joints};
 use crate::planner::{Press, Variant, plan_variant, step_value};
 
@@ -15,13 +15,18 @@ const CLOSER: f64 = 0.2;
 /// If the model gets stuck with a joint this close to its limit, that limit is the reason.
 const STUCK: f64 = 8.0;
 
-/// Joint angles in degrees as FANUC counts them, which is how its limits are given.
-///
-/// There J3 is the angle of the forearm against the horizontal, upwards positive, so it also changes with J2.
+/// Joint angles in degrees, as the limits are given: J3 against the upper arm.
 pub fn angles(q: &Joints) -> [f64; 6] {
-    let mut a = q.map(f64::to_degrees);
-    a[2] = -(a[1] + a[2]);
-    a
+    q.map(f64::to_degrees)
+}
+
+/// The box the robot's controller keeps the tool tip in, in the panel's inches: lowest and highest X, Y and Z.
+pub const REACH_BOX: [(f64, f64); 3] =
+    [(0.8 / INCH, 2.6 / INCH), (-1.5 / INCH, 1.5 / INCH), (-0.8 / INCH, 2.5 / INCH)];
+
+/// How far (inches) the tool tip at `pose` is outside [`REACH_BOX`]; 0 inside.
+pub fn outside_box(pose: &Pose) -> f64 {
+    (0..3).map(|i| (REACH_BOX[i].0 - pose[i]).max(pose[i] - REACH_BOX[i].1).max(0.0)).fold(0.0, f64::max)
 }
 
 /// One joint and how far it is from the nearer one of its limits, in degrees. Beyond the limit, `margin` is negative.
@@ -108,7 +113,13 @@ fn check(pose: &Pose, start: &Joints, plan: &[Press], s: &Settings) -> Check {
         let parts = (size / if axis < 3 { STRIDE.0 } else { STRIDE.1 }).ceil().max(1.0);
         let from = pose[axis];
         for part in 1..=parts as usize {
+            let before = outside_box(&pose);
             pose[axis] = from + size * if positive { 1.0 } else { -1.0 } * part as f64 / parts;
+            // The controller does not go outside its box; moving back towards it is fine.
+            if axis < 3 && outside_box(&pose) > before.max(0.0) + 1e-6 {
+                out.stop = Some(format!("{} would take the tool outside the robot's box.", press.label()));
+                return out;
+            }
             let Some(next) = follow(&pose, &q) else {
                 let n = nearest(&q);
                 out.stop = Some(if n.margin < STUCK.max(s.limit_margin) {
@@ -187,18 +198,27 @@ mod tests {
     }
 
     #[test]
-    fn j3_is_the_angle_of_the_forearm() {
-        // Leaning the upper arm and bending the elbow back by the same amount keeps the forearm level.
+    fn the_limits_are_the_controllers() {
+        // J3 counts against the upper arm, as the controller's settings do: bending the elbow alone changes it.
         let q = deg([0.0, 30.0, -30.0, 0.0, 0.0, 0.0]);
-        assert!(angles(&q)[2].abs() < 1e-9);
-        let height = |q: &Joints| k::forward(q).joint_pos[4].z - k::forward(q).joint_pos[2].z;
-        let up = deg([0.0, 30.0, -50.0, 0.0, 0.0, 0.0]);
-        assert!(height(&up) > height(&q) && (angles(&up)[2] - 20.0).abs() < 1e-9, "up is positive");
-        // Far down: the model's own J3 is nowhere near 230°, but FANUC's is 12° from -132°.
-        let n = nearest(&deg([0.0, 60.0, 60.0, 0.0, 30.0, 0.0]));
-        assert_eq!((n.joint, n.limit), (2, -132.0));
-        assert!((n.margin - 12.0).abs() < 1e-9);
-        assert!(nearest(&deg([181.0, 0.0, 0.0, 0.0, 0.0, 0.0])).text().contains("1° beyond"));
+        assert!((angles(&q)[2] + 30.0).abs() < 1e-9);
+        let n = nearest(&deg([0.0, 10.0, 75.0, 0.0, 30.0, 0.0]));
+        assert_eq!((n.joint, n.limit), (2, 85.0));
+        assert!((n.margin - 10.0).abs() < 1e-9);
+        // J1 turns only 50° either way.
+        assert!(nearest(&deg([51.0, 0.0, 0.0, 0.0, 0.0, 0.0])).text().contains("1° beyond"));
+    }
+
+    #[test]
+    fn the_tool_stays_in_the_controllers_box() {
+        assert_eq!(outside_box(&HOME), 0.0);
+        assert!((outside_box(&[20.0, 0.0, 0.0, 180.0, 0.0, 0.0]) - (0.8 / INCH - 20.0)).abs() < 1e-9);
+        let s = Settings::default();
+        // From inside, a move out of the box is stopped; from outside, a move back in is not.
+        let out = plan(&[60.0, 0.0, -29.0, 180.0, -3.0, 0.0], &to(&[(2, -34.0)]), 2, &s, None);
+        assert!(out.check.and_then(|c| c.stop).is_some_and(|w| w.contains("box")));
+        let back = plan(&[60.0, 0.0, -33.0, 180.0, -3.0, 0.0], &to(&[(2, -29.0)]), 2, &s, None);
+        assert!(back.check.and_then(|c| c.stop).is_none_or(|w| !w.contains("box")));
     }
 
     #[test]
@@ -265,8 +285,8 @@ mod tests {
     #[test]
     fn the_way_back_from_a_limit_is_open() {
         let s = Settings::default();
-        // J5 at 123° of 125°: turning it further is blocked, turning it back is not.
-        let q = deg([0.0, 10.0, 10.0, 0.0, 123.0, 0.0]);
+        // J5 at 118° of 120°: turning it further is blocked, turning it back is not.
+        let q = deg([0.0, 10.0, 10.0, 0.0, 118.0, 0.0]);
         let fk = k::forward(&q);
         let (w, p, r) = nalgebra::Rotation3::from_matrix_unchecked(fk.flange_rotation()).euler_angles();
         let tip = (fk.tip - k::world_origin()) / crate::common::INCH;

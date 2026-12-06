@@ -41,38 +41,9 @@
     }
   ],
   "limits": {
-    "min_deg": [
-      -180.0,
-      -60.0,
-      -132.0,
-      -360.0,
-      -125.0,
-      -360.0
-    ],
-    "max_deg": [
-      180.0,
-      75.0,
-      230.0,
-      360.0,
-      125.0,
-      360.0
-    ],
-    "alt_min_deg": [
-      -180.0,
-      -60.0,
-      -305.0,
-      -360.0,
-      -125.0,
-      -360.0
-    ],
-    "alt_max_deg": [
-      180.0,
-      75.0,
-      192.0,
-      360.0,
-      125.0,
-      360.0
-    ]
+    "comment": "From the robot's own controller settings (r08 limits.txt), in this file's joint angles: J3 against the upper arm. J5's -30..210 there is 240 degrees wide, taken as 120 either side of a straight wrist. J4 and J6 have no limits there.",
+    "min_deg": [-50.0, -60.0, -70.0, -360.0, -120.0, -360.0],
+    "max_deg": [50.0, 75.0, 85.0, 360.0, 120.0, 360.0]
   },
   "meshes": [
     {

@@ -1,6 +1,6 @@
 //! Geometry to draw: robot links, tool, mapped objects, floor, and the orbit camera. No OpenGL here.
 use crate::common::INCH;
-use crate::kinematics::{Fk, SPIKES_IN, world_to_base};
+use crate::kinematics::{Fk, SPIKES_IN, TOOL_TURN_DEG, world_to_base};
 use crate::objects::Object;
 use nalgebra::{Matrix4, Vector3};
 
@@ -196,17 +196,23 @@ fn bar(out: &mut Vec<Vertex>, y: f64, start: f64, end: f64, size: [f64; 2], tip:
     }
 }
 
-/// Round steel plate with three spikes close together, in the flange frame: spikes along Z, the row along Y.
+/// Round steel plate with three spikes close together, in the flange frame: spikes along Z, the row along the tool's
+/// Y, which is the flange's turned by [`TOOL_TURN_DEG`] about Z.
 fn tool(out: &mut Vec<Vertex>) {
     const PLATE: f64 = 0.016;
-    cylinder(out, V3::zeros(), V3::new(0.0, 0.0, PLATE), 0.132, 0.132, STEEL);
+    let mut t = Vec::new();
+    cylinder(&mut t, V3::zeros(), V3::new(0.0, 0.0, PLATE), 0.132, 0.132, STEEL);
     for (length, offset) in SPIKES_IN {
-        bar(out, offset * INCH, PLATE, length * INCH, [0.0165, 0.016], 0.0015);
+        bar(&mut t, offset * INCH, PLATE, length * INCH, [0.0165, 0.016], 0.0015);
     }
     // Thinner pieces fill the gaps between them for most of the short spike's length.
-    for (offset, length) in [(0.75, 5.4), (-0.75, 6.5)] {
-        bar(out, offset * INCH, PLATE, length * INCH, [0.007, 0.0115], 0.003);
+    let half = SPIKES_IN[0].1 / 2.0;
+    for (offset, length) in [(half, 5.4), (-half, 6.5)] {
+        bar(&mut t, offset * INCH, PLATE, length * INCH, [0.007, 0.0115], 0.003);
     }
+    let (s, c) = (TOOL_TURN_DEG.to_radians().sin() as f32, TOOL_TURN_DEG.to_radians().cos() as f32);
+    let turn = |[x, y, z]: [f32; 3]| [c * x - s * y, s * x + c * y, z];
+    out.extend(t.into_iter().map(|v| Vertex { pos: turn(v.pos), nrm: turn(v.nrm), col: v.col }));
 }
 
 /// Mapped object in the base frame. Draws nothing while its points do not form a shape.
