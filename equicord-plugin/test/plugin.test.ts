@@ -38,7 +38,12 @@ const stubs: Record<string, string> = {
         };
         export const ChannelRouter = { transitionToChannel: id => globalThis.openChannel(id) };`,
     "@webpack": `export const findStoreLazy = () => ({ getStreamId: (...a) => globalThis.videoId(...a) });
-        export const findByCodeLazy = () => id => globalThis.openVideo(id);`,
+        export const findByCodeLazy = () => id => globalThis.openVideo(id);
+        export const mapMangledModuleLazy = () => ({
+            get: id => globalThis.webVideo.streams[id],
+            add: id => globalThis.webVideo.users.push(["add", id]),
+            remove: id => globalThis.webVideo.users.push(["remove", id]),
+        });`,
     "./style.css": "",
 };
 registerHooks({
@@ -310,6 +315,8 @@ test("plugin behaviour", async t => {
         g.store.shareChat = true;
     });
     await t.test("reads the stream's video only while the app wants it", async () => {
+        // Discord's own Electron, with direct video.
+        g.createDiscordStream = () => { };
         let give: (r: any) => void = () => { };
         let open = 0;
         g.openVideo = (id: string) => {
@@ -342,6 +349,16 @@ test("plugin behaviour", async t => {
         await ask({ type: "watch", stream: null });
         await tick();
         assert.equal(open, 0);
+
+        // Without direct video (Equibop, Vesktop): the browser voice engine's video, counted as one more viewer.
+        delete g.createDiscordStream;
+        g.webVideo = { streams: { [`3 ${GUILD} stream`]: { getVideoTracks: () => [{}] } }, users: [] };
+        await ask({ type: "watch", stream: `guild:${GUILD}:2:3`, fps: 5, size: null, regions: [[1, 2, 3, 1]] });
+        assert.equal(open, 0, "no direct video");
+        assert.deepEqual(g.webVideo.users, [["add", `3 ${GUILD} stream`]]);
+        await ask({ type: "watch", stream: null });
+        await tick();
+        assert.deepEqual(g.webVideo.users, [["add", `3 ${GUILD} stream`], ["remove", `3 ${GUILD} stream`]]);
     });
     await t.test("votes for the logged-in account in the stream's voice channel, only when asked", async () => {
         const vote = async (stream: string) => {

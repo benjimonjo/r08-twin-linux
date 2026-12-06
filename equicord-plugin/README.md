@@ -45,6 +45,9 @@ Discord user name, separated by commas, e.g. `myalt: 42809`. Every other account
 The picture is the video that Discord has already decoded. The app gets only the parts it reads (the number table, the
 banner and the Votes box), and the whole picture while its Setup tab is open. You have to be watching the stream, but its window may be
 covered. Discord may lower the quality of a small tile, so pop the stream out or enlarge it if numbers become unreadable.
+On Discord's own app the picture comes from its direct video; on clients without it, such as Equibop or Vesktop, it
+comes from the browser voice engine, as Discord itself does there, and the plugin counts as one more viewer so that the
+video keeps coming.
 
 Chat comes from the robot's channel and the voice channels with streams on the same server, never from other channels or
 private messages. It is what Discord has loaded, plus new messages as they arrive; open a channel once to get its older
