@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stop a commit whose Rust code is not formatted, as CI would. Turn on with: git config core.hooksPath .githooks
+if git diff --cached --name-only --diff-filter=ACM | grep -q '\.rs$'; then
+    if ! cargo fmt --check >/dev/null 2>&1; then
+        echo "The Rust code is not formatted: run cargo fmt, add the changes and commit again." >&2
+        echo "(git commit --no-verify skips this check.)" >&2
+        exit 1
+    fi
+fi

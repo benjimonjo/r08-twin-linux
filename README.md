@@ -432,6 +432,9 @@ node --test equicord-plugin/test/
 `tests/fixtures`. The app is on the `python-original` branch; the script that made the numbers, `rust/tests/gen_golden.py`,
 went with it and is in the history before the Python code was removed.
 
+CI stops at Rust code that is not formatted. To be stopped before committing instead, turn on the repository's hook once:
+`git config core.hooksPath .githooks`. It runs `cargo fmt --check` when a commit has Rust files.
+
 The decals and covers on the model are the meshes in `assets/robot`, traced and estimated from photos of the robot. If the
 covers change, edit `assets/robot/make.py` and run `python3 assets/robot/make.py` (needs
 numpy, scipy and opencv-python), then build again. The tarp is simulated in `src/cloth.rs`, where its size and stiffness are; after
