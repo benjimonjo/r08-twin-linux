@@ -37,9 +37,9 @@ struct Limits {
     max_deg: [f64; 6],
 }
 
-/// The tool's frame is the flange's turned this much about Z, so that its row of spikes, along the tool's Y, lies
-/// along the flange's X.
-pub const TOOL_TURN_DEG: f64 = 90.0;
+/// The tool's frame is the flange's turned this much about Z. Its row of spikes, along the tool's Y, lies along the
+/// flange's Y on the robot (the controller's file gives the tip's offset along its own X, which is not this model's).
+pub const TOOL_TURN_DEG: f64 = 0.0;
 #[derive(Deserialize)]
 struct RobotFile {
     dh: [DhRow; 6],
@@ -95,8 +95,10 @@ pub fn forward(q: &Joints) -> Fk {
     }
     let (length, offset) = SPIKES_IN[TCP_SPIKE];
     let flange = &frames[6];
-    // The row runs along the tool's Y, which is the flange's Y turned by TOOL_TURN_DEG about Z: the flange's −X.
-    let tip = column3(flange, 3) - column3(flange, 0) * (offset * INCH) + column3(flange, 2) * (length * INCH);
+    // The row runs along the tool's Y, which is the flange's Y turned by TOOL_TURN_DEG about Z.
+    let (s, c) = TOOL_TURN_DEG.to_radians().sin_cos();
+    let along = column3(flange, 1) * c - column3(flange, 0) * s;
+    let tip = column3(flange, 3) + along * (offset * INCH) + column3(flange, 2) * (length * INCH);
     Fk { frames, joint_pos, joint_axis, tip }
 }
 

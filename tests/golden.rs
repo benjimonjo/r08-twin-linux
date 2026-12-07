@@ -29,11 +29,11 @@ fn forward_kinematics_matches() {
         let tip: [f64; 3] = get(&c["tip"]);
         let (jp, ja): ([[f64; 3]; 6], [[f64; 3]; 6]) = (get(&c["jp"]), get(&c["ja"]));
         // The tip is the robot controller's tool now, not the original's: 0.38 m out along the flange's Z and
-        // 0.025 m along its X. The arm itself is unchanged.
+        // 0.025 m to the side, along the row of spikes (the flange's −Y). The arm itself is unchanged.
         let _ = tip;
         let r = fk.flange_rotation();
         let flange = fk.frames[6].fixed_view::<3, 1>(0, 3).into_owned();
-        let expected = flange + r * nalgebra::Vector3::new(0.025, 0.0, 0.38);
+        let expected = flange + r * nalgebra::Vector3::new(0.0, -0.025, 0.38);
         assert!((fk.tip - expected).norm() < 1e-9, "{:?} vs {expected:?}", fk.tip);
         for i in 0..3 {
             for j in 0..3 {
