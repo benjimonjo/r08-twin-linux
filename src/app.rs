@@ -139,6 +139,45 @@ fn hold_running(dir: &std::path::Path) -> Result<std::fs::File, bool> {
     }
 }
 
+/// Set when a later copy asked this one to come forward.
+static SHOW_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where the copy holding the lock listens for later copies.
+fn show_socket(dir: &std::path::Path) -> PathBuf {
+    dir.join("running.sock")
+}
+
+/// Ask the copy that holds the lock to come forward. True if it answered; copies from before 0.1.8 do not listen.
+fn ask_open_copy_to_show(dir: &std::path::Path) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(show_socket(dir)) else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut reply = [0u8; 2];
+    s.write_all(b"show\n").is_ok() && s.read_exact(&mut reply).is_ok() && &reply == b"ok"
+}
+
+/// Listen for later copies asking this one to come forward, and wake the window when one does. Only for the copy that
+/// holds the lock, so a socket left behind by one that crashed is its own to replace.
+fn listen_for_show(dir: &std::path::Path, ctx: egui::Context) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let path = show_socket(dir);
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path)?;
+    std::thread::Builder::new().name("show".into()).spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut asked = [0u8; 5];
+            if s.read_exact(&mut asked).is_ok() && &asked == b"show\n" {
+                SHOW_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+                ctx.request_repaint();
+                let _ = s.write_all(b"ok");
+            }
+        }
+    })?;
+    Ok(())
+}
+
 /// Another process of this app runs for this user, of any version. Linux only; elsewhere, none is found.
 fn other_copy_running() -> bool {
     let me = std::process::id().to_string();
@@ -3669,6 +3708,14 @@ impl eframe::App for App {
         let shared = self.core.clone();
         let mut core = shared.lock().unwrap();
 
+        if SHOW_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let ctx = ui.ctx();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            core.log(Level::Info, "R08 Twin was opened again: this is the copy that is open.");
+        }
+
         if let Some(t) = core.capture.as_ref().and_then(Capture::take_token) {
             self.cfg.capture_token = Some(t);
         }
@@ -3825,10 +3872,15 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
     // the lock do not hold it, so look for them too.
     let running = hold_running(&opts.config_dir);
     let already_open = matches!(running, Err(true)) || other_copy_running();
+    let holds_lock = running.is_ok();
     if let Ok(file) = running {
         let _ = RUNNING.set(file);
     }
     if already_open && std::env::var_os(SECOND_COPY).is_none() {
+        // The open copy comes forward by itself; older ones, and copies with other settings, do not listen.
+        if !holds_lock && ask_open_copy_to_show(&opts.config_dir) {
+            return Ok(());
+        }
         if already_open_window()? {
             // Open anyway: a new process, as a window cannot be opened twice in one.
             let exe = std::env::current_exe()?;
@@ -3850,8 +3902,17 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         multisampling: 4,
         ..Default::default()
     };
-    eframe::run_native("r08-twin", native, Box::new(|cc| Ok(Box::new(App::new(cc, opts)?))))
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    eframe::run_native(
+        "r08-twin",
+        native,
+        Box::new(move |cc| {
+            if holds_lock {
+                let _ = listen_for_show(&opts.config_dir, cc.egui_ctx.clone());
+            }
+            Ok(Box::new(App::new(cc, opts)?))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Only a small window saying that the app is already open. True if the user wants a second copy anyway.
@@ -3922,6 +3983,19 @@ pub fn default_options() -> Options {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_second_copy_asks_the_first_to_come_forward() {
+        let dir = std::env::temp_dir().join(format!("r08-twin-show-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!super::ask_open_copy_to_show(&dir), "nobody listens yet");
+        // A socket left behind by a copy that crashed is replaced.
+        std::fs::write(super::show_socket(&dir), "").unwrap();
+        super::listen_for_show(&dir, eframe::egui::Context::default()).unwrap();
+        assert!(super::ask_open_copy_to_show(&dir), "the open copy answers");
+        assert!(super::SHOW_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed), "and is told to come forward");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_second_copy_knows_the_first_is_open() {
         let dir = std::env::temp_dir().join(format!("r08-twin-lock-test-{}", std::process::id()));

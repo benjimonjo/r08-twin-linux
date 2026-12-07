@@ -320,9 +320,11 @@ on. Untick **Look for new versions** to keep the app from contacting GitHub at a
 version and how it was installed, the system, the plugin's connection, role and vote, the picture and the reading, the
 controller and the latest log lines. It names your Discord account but has no tokens or settings files.
 
-If the app is opened while it is already open, of any version, only a small window opens to say so: only one copy can
-reach the Discord plugin (the other gets "port 42809 is not available"), and both would save over each other's
-settings. **Close** leaves the open copy alone; **Open anyway** opens a second copy all the same.
+Only one copy of the app runs at a time: only one can reach the Discord plugin (the other gets "port 42809 is not
+available"), and both would save over each other's settings. Opening the app again brings the open copy forward
+instead, and its Log says so; where the desktop does not let a window take the focus, its taskbar entry asks for
+attention. When the open copy is from before 0.1.8 or keeps its settings elsewhere, only a small window opens to say
+that it is open: **Close** leaves it alone; **Open anyway** opens a second copy all the same.
 
 ## Stream tab
 
