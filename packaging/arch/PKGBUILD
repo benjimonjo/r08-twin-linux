@@ -1,7 +1,7 @@
 # Packages the released program for Arch, CachyOS and Manjaro. CI builds it from the tarball next to this file:
 #   R08_LABEL=v0.1.4 makepkg
 pkgname=r08-twin
-_label=${R08_LABEL:-v0.1.7}
+_label=${R08_LABEL:-v0.1.8}
 pkgver=${R08_PKGVER:-${_label#v}}
 pkgrel=1
 pkgdesc="Live 3D twin and jog-panel guide for the R08 robot stream"
