@@ -142,7 +142,9 @@ fn hold_running(dir: &std::path::Path) -> Result<std::fs::File, bool> {
 /// Another process of this app runs for this user, of any version. Linux only; elsewhere, none is found.
 fn other_copy_running() -> bool {
     let me = std::process::id().to_string();
-    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)) else { return false };
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)) else {
+        return false;
+    };
     let Ok(entries) = std::fs::read_dir("/proc") else { return false };
     entries.flatten().any(|e| {
         let name = e.file_name();
@@ -3902,8 +3904,10 @@ impl eframe::App for AlreadyOpen {
                 if ui.add(close).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                let anyway = egui::Button::new(RichText::new("Open anyway").size(15.0)).min_size(egui::vec2(140.0, 36.0));
-                if ui.add(anyway).on_hover_text("Opens a second copy, which cannot reach the Discord plugin").clicked() {
+                let anyway =
+                    egui::Button::new(RichText::new("Open anyway").size(15.0)).min_size(egui::vec2(140.0, 36.0));
+                if ui.add(anyway).on_hover_text("Opens a second copy, which cannot reach the Discord plugin").clicked()
+                {
                     self.anyway.store(true, std::sync::atomic::Ordering::Relaxed);
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }

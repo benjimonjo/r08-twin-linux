@@ -838,7 +838,10 @@ mod tests {
         // The lean towards a usual camera moves it a little: 9 m away, a few centimetres.
         assert!(fit.rms < 0.1, "{}", fit.rms);
         assert!((V3::from(fit.at) - V3::from(truth.at)).norm() < 0.1, "{:?}", fit.at);
-        assert!((fit.focal - truth.focal).abs() < truth.focal * 0.015 && (fit.bend - truth.bend).abs() < 0.01, "{fit:?}");
+        assert!(
+            (fit.focal - truth.focal).abs() < truth.focal * 0.015 && (fit.bend - truth.bend).abs() < 0.01,
+            "{fit:?}"
+        );
         // Somewhere else is drawn where this camera sees it.
         let p = world_to_base([20.0, -60.0, 0.0]);
         let (a, b) = (fit.project(p, aspect).unwrap(), truth.project(p, aspect).unwrap());
