@@ -255,8 +255,11 @@ pose to move it. Do the same for the other camera.
 
 **Lens** says how high the camera's lens sees. Normally the fit works it out from the clicks, which tell it well only
 when they are spread out: near and far from the camera, high and low. If you know it, **Type it in** and the fit keeps
-to it; × forgets it again. The stream's camera buttons cannot measure it: the cameras are zoomed in, and a narrow view
-barely changes shape when turned a few degrees, so the pictures cannot tell one lens from another.
+to it; × forgets it again. The stream's cameras have a 1/2.8" sensor behind a 4.7–94 mm zoom lens, so they see at most
+37° high, fully zoomed out; the fit never goes wider than that. How far Reset Camera zooms in is not known, so the lens
+still comes from the clicks. The stream's camera buttons cannot measure it: a narrow view barely changes shape when
+turned a few degrees, so the pictures cannot tell one lens from another. For the same reason, far away and zoomed in,
+clicks and arm pictures tell distance from zoom only when they are spread out near and far from the camera.
 
 Clicks can also go on the round cover in the middle of the shoulder (J2), elbow (J3) or wrist (J5): pick which above the
 points before clicking. Such a click only says that the joint's axis passes there, so it counts for half a tip; at least
@@ -313,6 +316,9 @@ on. Untick **Look for new versions** to keep the app from contacting GitHub at a
 **Copy diagnostics**, on the Log tab and in the settings' **Updates** card, copies a report to paste into a message: the
 version and how it was installed, the system, the plugin's connection, role and vote, the picture and the reading, the
 controller and the latest log lines. It names your Discord account but has no tokens or settings files.
+
+If the app is opened while it is already open, it says so: only one copy can reach the Discord plugin (the other gets
+"port 42809 is not available"), and both would save over each other's settings. Close one of them.
 
 ## Stream tab
 

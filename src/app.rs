@@ -123,6 +123,22 @@ struct Draft {
     inner: f64,
 }
 
+/// Hold the lock that says this copy of the app is running with these settings. Err(true) if another copy holds it,
+/// Err(false) if it cannot be told. The lock goes when the file is closed, also when the app crashes.
+fn hold_running(dir: &std::path::Path) -> Result<std::fs::File, bool> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("running.lock"))
+        .map_err(|_| false)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(true),
+        Err(_) => Err(false),
+    }
+}
+
 /// The name of the picture tour's run.
 const TOUR: &str = "Camera pictures";
 
@@ -142,6 +158,10 @@ pub struct App {
     tab: Tab,
     /// The settings window is open.
     settings_open: bool,
+    /// Held while this copy runs, so that a second copy can tell. None if another copy has it.
+    _running: Option<std::fs::File>,
+    /// Another copy was already open when this one started, and the warning has not been closed yet.
+    already_open: bool,
     /// The plugin port being typed in the settings, applied with Enter or "Use".
     port_text: String,
 
@@ -296,6 +316,13 @@ impl App {
             }
         };
 
+        // Only one copy can talk to the Discord plugin, and two would save over each other's settings.
+        let running = hold_running(&opts.config_dir);
+        let already_open = matches!(running, Err(true));
+        if already_open {
+            notes.push((Level::Warn, "R08 Twin is already open in another window.".into()));
+        }
+
         let mut core = Core::new(cfg.settings.clone(), cfg.level);
         (core.table, core.banner) = (cfg.table, cfg.banner);
         core.pad_cfg = cfg.pad.clone();
@@ -347,6 +374,8 @@ impl App {
             camera: Camera::default(),
             tab: Tab::Move,
             settings_open: false,
+            _running: running.ok(),
+            already_open,
             port_text: String::new(),
             q_vis: [0.0, 0.0, 0.0, 0.0, -0.6, 0.0],
             q_speed: 0.0,
@@ -2293,6 +2322,32 @@ impl App {
         }
     }
 
+    /// Warn that another copy was already open: only one reaches the Discord plugin and the controller.
+    fn already_open_notice(&mut self, ui: &mut Ui) {
+        let modal = egui::Modal::new(egui::Id::unique("already open")).show(ui.ctx(), |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("R08 Twin is already open");
+            ui.add_space(4.0);
+            ui.label(
+                "Another copy of the app is running with the same settings. Only one of them can reach the Discord \
+                 plugin, and both save over each other's settings. Close this one, or close the other one and keep \
+                 this one.",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Close this one").clicked() {
+                    ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                }
+                if ui.button("Keep it open").clicked() {
+                    self.already_open = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.already_open = false;
+        }
+    }
+
     fn restart(&mut self, ctx: &egui::Context) {
         update::restart_after_exit(self.updater.install.program());
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -3237,7 +3292,7 @@ impl App {
             ui.label("Lens:");
             match cam.fov {
                 Some(mut fov) => {
-                    let edit = ui.add(egui::DragValue::new(&mut fov).range(5.0..=150.0).speed(0.1).suffix("° high"));
+                    let edit = ui.add(egui::DragValue::new(&mut fov).range(5.0..=38.5).speed(0.1).suffix("° high"));
                     if edit.changed() {
                         cam.fov = Some(fov);
                     }
@@ -3684,6 +3739,9 @@ impl eframe::App for App {
 
         chrome::resize_edges(ui.ctx());
         self.window_bar(ui, &mut core);
+        if self.already_open {
+            self.already_open_notice(ui);
+        }
         if self.settings_open {
             self.settings_window(ui, &mut core);
         }
@@ -3807,6 +3865,17 @@ pub fn default_options() -> Options {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_second_copy_knows_the_first_is_open() {
+        let dir = std::env::temp_dir().join(format!("r08-twin-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = super::hold_running(&dir).expect("the first copy holds it");
+        assert!(matches!(super::hold_running(&dir), Err(true)), "the second copy is told");
+        drop(first);
+        assert!(super::hold_running(&dir).is_ok(), "free again once the first has gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn counts_in_words() {
         assert_eq!(super::counted(&[(2, "waypoint"), (0, "route"), (1, "object")]), "2 waypoints and 1 object");

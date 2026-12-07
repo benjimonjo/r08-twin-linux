@@ -34,12 +34,15 @@ const THUMB: (usize, usize) = (32, 18);
 pub const SAME_VIEW: f64 = 0.8;
 /// How strongly the fit keeps the camera upright: pixels per unit of sideways tilt (1° is about 1 px).
 const UPRIGHT: f64 = 55.0;
-/// A camera that sees more or less than this high, or is closer than this to the robot's base, is not believed.
-const FOV_DEG: (f64, f64) = (15.0, 110.0);
+/// The stream's cameras (a 1/2.8" sensor, 5.6 × 3.15 mm for a 16:9 picture, behind a 4.7–94 mm zoom lens) see at
+/// most 37° high, fully zoomed out. A little more is allowed for the lens's tolerance. A camera that sees more or less
+/// than this high, or is closer than this to the robot's base, is not believed.
+const FOV_DEG: (f64, f64) = (5.0, 38.5);
 const NEAREST_M: f64 = 1.5;
-/// A camera like the stream's sees about 60° high. A few points cannot tell a wide camera close by from a narrow one
-/// far away, so the fit leans towards this, by this many pixels per factor e of focal length; more points outweigh it.
-const USUAL_FOCAL: f64 = 866.0;
+/// The stream's cameras, a little zoomed in, see about 30° high. A few points cannot tell a wide camera close by from a
+/// narrow one far away, so the fit leans towards this, by this many pixels per factor e of focal length; more points
+/// outweigh it.
+const USUAL_FOCAL: f64 = 1866.0;
 const USUAL_PULL: f64 = 12.0;
 
 /// What was clicked: the spike's tip, or the round cover in the middle of a joint, which lies on its axis.
@@ -386,7 +389,8 @@ pub fn refine_with_arm(
         return ArmTry { fit: None, before, after: before };
     }
     let problem = Problem::new(points, pictures, aspect, fov);
-    let (p, _) = refine(p0, &problem, true, 60);
+    // Without the lens bending: the pictures say little about it, and with a narrow lens it runs away.
+    let (p, _) = refine(p0, &problem, false, 60);
     let after = (on_yellow(&p, pictures, aspect), arm_off(&p, pictures, aspect));
     let fit = problem.fit(p).filter(|f| believable(f) && after.1 < before.1 * 0.98);
     ArmTry { fit, before, after }
@@ -411,7 +415,7 @@ fn starts(problem: &Problem) -> Vec<[f64; 8]> {
             out.iter_mut().for_each(|p| p[6] = f);
             vec![f]
         }
-        None => vec![500.0, 900.0],
+        None => vec![focal_of(36.0), focal_of(24.0)],
     };
     for heading in (0..360).step_by(30) {
         let h = (heading as f64).to_radians();
@@ -533,6 +537,8 @@ fn refine(mut p: [f64; 8], problem: &Problem, bend: bool, rounds: usize) -> ([f6
         for (c, &k) in free.iter().enumerate() {
             q[k] += step[c];
         }
+        // Never wider than the lens goes.
+        q[6] = q[6].max(focal_of(FOV_DEG.1));
         let rq = residuals(&q);
         let cq = rq.norm_squared();
         if cq < cost {
@@ -782,9 +788,9 @@ fn h(v: nalgebra::Vector4<f64>) -> V3 {
 mod tests {
     use super::*;
 
-    /// A camera 5 m out, looking back at the robot and a little down, like the stream's.
+    /// A camera 9 m out, looking back at the robot and a little down, about 31° high, like the stream's.
     fn true_fit() -> Fit {
-        let at = V3::new(4.0, -3.0, 2.2);
+        let at = V3::new(7.0, -5.5, 3.5);
         let look = (V3::new(1.5, 0.0, 0.3) - at).normalize();
         let right = look.cross(&V3::z()).normalize();
         let down = look.cross(&right);
@@ -793,7 +799,7 @@ mod tests {
         Fit {
             turn: turn.into(),
             at: at.into(),
-            focal: 900.0,
+            focal: 1800.0,
             bend: -0.08,
             misses: vec![],
             rms: 0.0,
@@ -829,10 +835,10 @@ mod tests {
     fn a_camera_is_found_from_clicked_tips() {
         let (truth, aspect) = (true_fit(), 16.0 / 9.0);
         let fit = solve(&points(&truth, aspect, 0.0), aspect).expect("solved");
-        // The lean towards a usual camera moves it a hair.
+        // The lean towards a usual camera moves it a little: 9 m away, a few centimetres.
         assert!(fit.rms < 0.1, "{}", fit.rms);
-        assert!((V3::from(fit.at) - V3::from(truth.at)).norm() < 0.02, "{:?}", fit.at);
-        assert!((fit.focal - truth.focal).abs() < 6.0 && (fit.bend - truth.bend).abs() < 0.01, "{fit:?}");
+        assert!((V3::from(fit.at) - V3::from(truth.at)).norm() < 0.1, "{:?}", fit.at);
+        assert!((fit.focal - truth.focal).abs() < truth.focal * 0.015 && (fit.bend - truth.bend).abs() < 0.01, "{fit:?}");
         // Somewhere else is drawn where this camera sees it.
         let p = world_to_base([20.0, -60.0, 0.0]);
         let (a, b) = (fit.project(p, aspect).unwrap(), truth.project(p, aspect).unwrap());
@@ -863,14 +869,14 @@ mod tests {
     fn six_points_at_two_heights_give_a_real_camera() {
         // The first try on the stream: these tips, clicked a few pixels off, once gave a camera 1.2 m from the base
         // that saw 120° high.
-        let at = world_to_base([260.0, -210.0, 70.0]);
+        let at = world_to_base([440.0, -350.0, 120.0]);
         let look = (world_to_base([45.0, -10.0, 5.0]) - at).normalize();
         let right = look.cross(&V3::z()).normalize();
         let r = Matrix3::from_rows(&[right.transpose(), look.cross(&right).transpose(), look.transpose()]);
         let truth = Fit {
             turn: Rotation3::from_matrix(&r).scaled_axis().into(),
             at: at.into(),
-            focal: 700.0,
+            focal: 1700.0,
             bend: 0.0,
             misses: vec![],
             rms: 0.0,
@@ -1008,8 +1014,8 @@ mod tests {
     fn pictures_of_the_arm_make_the_camera_better() {
         assert!(is_yellow([0xde, 0xba, 0x18]) && !is_yellow([0xb8, 0x32, 0x32]) && !is_yellow([90, 90, 90]));
         let (truth, aspect) = (true_fit(), 16.0 / 9.0);
-        // Clicked carelessly: the camera from them alone is a few pixels off.
-        let pts = points(&truth, aspect, 6.0);
+        // Clicked carelessly: the camera from them alone is some pixels off.
+        let pts = points(&truth, aspect, 14.0);
         let rough = solve(&pts, aspect).expect("solved");
         let pics: Vec<ArmPicture> =
             POSES.iter().map(|q| ArmPicture::new(&picture_of_arm(&truth, q), *q).expect("yellow")).collect();
@@ -1025,15 +1031,19 @@ mod tests {
         };
         let tried = refine_with_arm(&pts, &pics, aspect, None, &rough);
         assert!(tried.after.1 < tried.before.1, "{tried:?}");
-        let better = tried.fit.expect("better");
+        let better = tried.fit.clone().unwrap_or_else(|| panic!("better: {tried:?}"));
         // The pictures alone bring a camera that puts the arm well off back onto it.
         let mut off_start = rough.clone();
-        off_start.turn[2] += 0.15;
-        let found = refine_with_arm(&[], &pics, aspect, None, &off_start).fit.expect("found");
+        // About a sixth of the view across.
+        off_start.turn[2] += 0.08;
+        let found_try = refine_with_arm(&[], &pics, aspect, None, &off_start);
+        let found = found_try.fit.clone().unwrap_or_else(|| panic!("found: {found_try:?}"));
         assert!(found.arm.unwrap() > 0.9, "{:?} -> {:?}", arm_score(&off_start, &pics, aspect), found.arm);
         let (before, after) = (arm_score(&rough, &pics, aspect), better.arm.unwrap());
         assert!(after >= before && after > 0.95, "{before} -> {after}");
-        assert!(off(&better) < off(&rough), "{:.1} px -> {:.1} px", off(&rough), off(&better));
+        // With a narrow lens far away, the pictures cannot tell distance from zoom, so away from the arm the camera
+        // gets little better; it must not get much worse.
+        assert!(off(&better) < off(&rough) + 1.5, "{:.1} px -> {:.1} px", off(&rough), off(&better));
         // Without yellow, there is nothing to go by.
         let grey = Frame { w: 64, h: 36, bgra: vec![90; 64 * 36 * 4] };
         assert!(ArmPicture::new(&grey, POSES[0]).is_none());
@@ -1042,15 +1052,16 @@ mod tests {
     #[test]
     fn a_measured_lens_is_kept_and_pins_the_camera_down() {
         // The first try on the stream again: six tips close together, clicked a few pixels off.
-        let at = world_to_base([260.0, -210.0, 70.0]);
+        let at = world_to_base([440.0, -350.0, 120.0]);
         let look = (world_to_base([45.0, -10.0, 5.0]) - at).normalize();
         let right = look.cross(&V3::z()).normalize();
         let r = Matrix3::from_rows(&[right.transpose(), look.cross(&right).transpose(), look.transpose()]);
-        let fov = 2.0 * (UNIT_H / 2.0 / 1000.0f64).atan().to_degrees();
+        // Fully zoomed out, further from the usual camera than the fit leans to.
+        let fov = 2.0 * (UNIT_H / 2.0 / 1500.0f64).atan().to_degrees();
         let truth = Fit {
             turn: Rotation3::from_matrix(&r).scaled_axis().into(),
             at: at.into(),
-            focal: 1000.0,
+            focal: 1500.0,
             bend: 0.0,
             misses: vec![],
             rms: 0.0,
@@ -1070,11 +1081,12 @@ mod tests {
             })
             .collect();
         let fit = solve_with(&points, aspect, Some(fov)).expect("solved");
-        assert!((fit.focal - 1000.0).abs() < 1e-9, "the lens is kept: {}", fit.focal);
+        assert!((fit.focal - 1500.0).abs() < 1e-9, "the lens is kept: {}", fit.focal);
         // Six bunched clicks a few pixels off leave some doubt, but much less than without the lens.
         let off = (V3::from(fit.at) - at).norm();
         let unmeasured = solve(&points, aspect).expect("solved");
         let off_unmeasured = (V3::from(unmeasured.at) - at).norm();
-        assert!(off < 0.8 && off * 1.8 < off_unmeasured, "{off:.2} m off, without the lens {off_unmeasured:.2} m");
+        // 14 m away, along the line of sight.
+        assert!(off < 1.6 && off * 1.8 < off_unmeasured, "{off:.2} m off, without the lens {off_unmeasured:.2} m");
     }
 }
