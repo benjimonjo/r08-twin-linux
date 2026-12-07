@@ -145,6 +145,62 @@ fn check(pose: &Pose, start: &Joints, plan: &[Press], s: &Settings) -> Check {
     out
 }
 
+/// Somewhere near `pose` to do the turns of `target` that the robot refused here: the X, Y and Z (inches) where the arm,
+/// by the model, has the most room to its joint limits both before and after the turns, inside the controller's box,
+/// and that the planned moves there and on to the target are allowed, at least 5 in from the places in `avoid`, where it
+/// was refused before. None if there is no such place close by.
+pub fn turn_place(
+    pose: &Pose,
+    target: &Target,
+    s: &Settings,
+    near: Option<&Joints>,
+    avoid: &[[f64; 3]],
+) -> Option<[f64; 3]> {
+    let turned: [f64; 3] = std::array::from_fn(|i| target[i + 3].unwrap_or(pose[i + 3]));
+    let room = |xyz: [f64; 3], angles: [f64; 3], seed: Option<&Joints>| -> Option<(f64, Joints)> {
+        let p = [xyz[0], xyz[1], xyz[2], angles[0], angles[1], angles[2]];
+        let ik = k::solve_ik(&k::pose_to_target(&p), seed);
+        ik.reachable().then(|| (nearest(&ik.q).margin, ik.q))
+    };
+    let here = [pose[0], pose[1], pose[2]];
+    let mut places: Vec<(f64, [f64; 3])> = Vec::new();
+    for dz in [0.0, 6.0, 12.0, 18.0] {
+        for dx in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+            for dy in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+                let xyz = [here[0] + dx, here[1] + dy, here[2] + dz];
+                let far = |a: &[f64; 3]| (0..3).map(|i| (a[i] - xyz[i]).powi(2)).sum::<f64>() >= 25.0;
+                if !far(&here) || !avoid.iter().all(far) {
+                    continue;
+                }
+                let probe = [xyz[0], xyz[1], xyz[2], 0.0, 0.0, 0.0];
+                if outside_box(&probe) > 0.0 {
+                    continue;
+                }
+                let Some((before, q)) = room(xyz, [pose[3], pose[4], pose[5]], near) else { continue };
+                let Some((after, _)) = room(xyz, turned, Some(&q)) else { continue };
+                let worst = before.min(after);
+                if worst >= s.limit_warn {
+                    // More room counts most, then being away from where it was refused, so that each try is somewhere
+                    // new; a shorter way round breaks ties.
+                    let away = avoid.iter().map(|a| (0..3).map(|i| (a[i] - xyz[i]).powi(2)).sum::<f64>().sqrt());
+                    let away = away.fold(18.0, f64::min);
+                    places.push((worst.min(45.0) + 0.8 * away - 0.3 * (dx * dx + dy * dy + dz * dz).sqrt(), xyz));
+                }
+            }
+        }
+    }
+    places.sort_by(|a, b| b.0.total_cmp(&a.0));
+    places.into_iter().take(6).map(|(_, xyz)| xyz).find(|xyz| {
+        let mut via = *target;
+        (via[0], via[1], via[2]) = (Some(xyz[0]), Some(xyz[1]), Some(xyz[2]));
+        let there = plan(pose, &via, 0, s, near);
+        let mut at = *pose;
+        at[..3].copy_from_slice(xyz);
+        at[3..].copy_from_slice(&turned);
+        there.blocked(s).is_none() && plan(&at, target, 0, s, None).blocked(s).is_none()
+    })
+}
+
 /// Plan the presses to `target`. If the shortest way gets too close to a joint limit, look for another order of the
 /// presses that does not. `near` are the joint angles the robot had a moment ago.
 pub fn plan(pose: &Pose, target: &Target, level: usize, s: &Settings, near: Option<&Joints>) -> Plan {

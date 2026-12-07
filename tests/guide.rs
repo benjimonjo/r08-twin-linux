@@ -562,15 +562,34 @@ fn a_refused_turn_waits_until_the_other_axes_have_moved() {
 }
 
 #[test]
-fn a_refused_turn_is_tried_in_smaller_steps() {
-    let mut r = Rig::new();
-    // Not in steps of 22.5° or more.
-    r.refuse = Some(Box::new(|b, level, _| b.starts_with("Za") && level <= 2));
-    r.start([None, None, None, None, None, Some(30.0)], Mode::Auto);
-    r.run();
-    assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
-    assert!(r.log.contains("Trying Za in smaller steps"), "{}", r.log);
-    assert!(r.sim.error_to(&[60.0, 0.0, -18.0, 180.0, -3.0, 30.0]) <= 1.0, "{}", r.log);
+fn a_turn_refused_here_is_made_where_the_arm_has_room() {
+    for mode in [Mode::Auto, Mode::Assist] {
+        let mut r = Rig::new();
+        // Refused where the arm is, in any step size; fine a few inches away.
+        r.refuse = Some(Box::new(|b, _, p| b == "Za+" && (p[0] - 60.0).hypot(p[1]).hypot(p[2] + 18.0) < 3.0));
+        r.start([None, None, None, None, None, Some(30.0)], mode);
+        r.run();
+        let case = format!("{mode:?}\n{}", r.log);
+        assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+        assert!(r.log.contains("Turning where the arm has more room"), "{case}");
+        assert!(!r.log.contains("smaller steps"), "smaller steps do not help where the place is the reason\n{case}");
+        assert!(r.log.contains("Refused Za+ at X +60.0"), "where it was refused is logged\n{case}");
+        assert!(r.sim.error_to(&[60.0, 0.0, -18.0, 180.0, -3.0, 30.0]) <= 1.0, "back where it was\n{case}");
+    }
+}
+
+#[test]
+fn a_turn_refused_down_low_is_made_elsewhere() {
+    for mode in [Mode::Auto, Mode::Assist] {
+        let mut r = Rig::new();
+        // Only refused while the tool is low; the first place tried may be low too.
+        r.refuse = Some(Box::new(|b, _, p| b == "Za+" && p[2] < -10.0));
+        r.start([None, None, None, None, None, Some(30.0)], mode);
+        r.run();
+        let case = format!("{mode:?}\n{}", r.log);
+        assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+        assert!(r.sim.error_to(&[60.0, 0.0, -18.0, 180.0, -3.0, 30.0]) <= 1.0, "back at the same height\n{case}");
+    }
 }
 
 #[test]
@@ -581,24 +600,8 @@ fn a_turn_that_is_always_refused_stops_the_job() {
     r.run();
     assert_eq!(r.guide.banner.0, "Needs attention", "{}", r.log);
     assert!(r.guide.banner.1.contains("refuses Za+") || r.guide.banner.1.contains("keeps refusing"), "{}", r.log);
-    assert!(r.log.contains("Lifting the tool"), "tried higher up before giving up\n{}", r.log);
+    assert!(r.log.contains("Turning where the arm has more room"), "tried elsewhere before giving up\n{}", r.log);
     assert!(r.log.contains("Y+"), "the other axes still moved\n{}", r.log);
-}
-
-#[test]
-fn a_turn_refused_down_low_is_made_higher_up() {
-    for mode in [Mode::Auto, Mode::Assist] {
-        let mut r = Rig::new();
-        // Only refused while the tool is low, in any step size.
-        r.refuse = Some(Box::new(|b, _, p| b == "Za+" && p[2] < -10.0));
-        r.start([None, None, None, None, None, Some(30.0)], mode);
-        r.run();
-        let case = format!("{mode:?}\n{}", r.log);
-        assert_eq!(r.guide.banner.0, "Target reached", "{case}");
-        assert!(r.log.contains("Lifting the tool 12 in"), "{case}");
-        assert!(r.log.contains("coming back down"), "{case}");
-        assert!(r.sim.error_to(&[60.0, 0.0, -18.0, 180.0, -3.0, 30.0]) <= 1.0, "back at the same height\n{case}");
-    }
 }
 
 #[test]
