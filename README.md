@@ -126,9 +126,12 @@ The robot refuses some turns depending on where the arm is. Its banner then show
 and the numbers stay the same; the app takes that as a refusal at once, without waiting for the error timeout. Without the
 banner, or if a press simply had no effect, the app waits once more in case the move was only late, and then tries the same
 press once more, as it may have got lost. If the turn is still refused, the app moves
-the other axes first and tries the turn from there, then in smaller steps, and as a last try lifts the tool 12 in, turns up
-there and comes back down to the same height. The joint limits are checked for that too. Only when all of that is refused,
-or turns are refused five times in one job, does the job stop. In **Guide me** you are first asked to press the button
+the other axes first, if they still have to move, and tries the turn from there. Then it looks, with the model and the
+controller's limits, for a place up to 12 in sideways and 18 in up where the arm has the most room to its joint limits
+before and after the turn, away from where it was refused: it goes there, turns, and goes on to the target. Smaller steps
+are not tried, as it is where the arm is that counts. Each refusal is logged with where it was and the model's joint
+angles, to compare with the controller's limits. Only when the turn is refused in three such places, or turns are refused
+six times in one job, does the job stop. In **Guide me** you are first asked to press the button
 again, in case the click was missed. Refused moves of X, Y or Z still stop the job.
 
 The window has the app's own title bar instead of the desktop's: **ABORT** is always at the top right, next to the cog for
