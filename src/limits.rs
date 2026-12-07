@@ -21,8 +21,7 @@ pub fn angles(q: &Joints) -> [f64; 6] {
 }
 
 /// The box the robot's controller keeps the tool tip in, in the panel's inches: lowest and highest X, Y and Z.
-pub const REACH_BOX: [(f64, f64); 3] =
-    [(0.8 / INCH, 2.6 / INCH), (-1.5 / INCH, 1.5 / INCH), (-0.8 / INCH, 2.5 / INCH)];
+pub const REACH_BOX: [(f64, f64); 3] = [(0.8 / INCH, 2.6 / INCH), (-1.5 / INCH, 1.5 / INCH), (-0.8 / INCH, 2.5 / INCH)];
 
 /// How far (inches) the tool tip at `pose` is outside [`REACH_BOX`]; 0 inside.
 pub fn outside_box(pose: &Pose) -> f64 {
