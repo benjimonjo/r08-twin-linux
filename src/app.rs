@@ -120,6 +120,40 @@ struct Draft {
     inner: f64,
 }
 
+/// Hold the lock that says this copy of the app is running with these settings. Err(true) if another copy holds it,
+/// Err(false) if it cannot be told. The lock goes when the file is closed, also when the app crashes.
+fn hold_running(dir: &std::path::Path) -> Result<std::fs::File, bool> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("running.lock"))
+        .map_err(|_| false)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(true),
+        Err(_) => Err(false),
+    }
+}
+
+/// Another process of this app runs for this user, of any version. Linux only; elsewhere, none is found.
+fn other_copy_running() -> bool {
+    let me = std::process::id().to_string();
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else { return false };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let pid = name.to_string_lossy();
+        pid.bytes().all(|b| b.is_ascii_digit())
+            && pid != me
+            && e.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == uid)
+            && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == "r08-twin")
+    })
+}
+
+/// The name of the picture tour's run.
 pub struct App {
     /// The window's title as last set, to set it only when it changes.
     title: String,
@@ -2812,8 +2846,28 @@ fn style(ctx: &egui::Context) {
     ctx.set_visuals(v);
 }
 
+/// Held while this copy runs, so that a second copy can tell.
+static RUNNING: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+/// Set when the user opens a second copy anyway.
+const SECOND_COPY: &str = "R08_TWIN_SECOND_COPY";
+
 /// Open the window and run until it is closed.
 pub fn run(opts: Options) -> anyhow::Result<()> {
+    // Only one copy can talk to the Discord plugin, and two would save over each other's settings. Copies from before
+    // the lock do not hold it, so look for them too.
+    let running = hold_running(&opts.config_dir);
+    let already_open = matches!(running, Err(true)) || other_copy_running();
+    if let Ok(file) = running {
+        let _ = RUNNING.set(file);
+    }
+    if already_open && std::env::var_os(SECOND_COPY).is_none() {
+        if already_open_window()? {
+            // Open anyway: a new process, as a window cannot be opened twice in one.
+            let exe = std::env::current_exe()?;
+            std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(SECOND_COPY, "1").spawn()?;
+        }
+        return Ok(());
+    }
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("R08 Twin")
@@ -2832,12 +2886,85 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// Only a small window saying that the app is already open. True if the user wants a second copy anyway.
+fn already_open_window() -> anyhow::Result<bool> {
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("R08 Twin is already open")
+            .with_app_id(desktop::APP_ID)
+            .with_icon(desktop::icon())
+            .with_inner_size([600.0, 215.0])
+            .with_resizable(false)
+            .with_always_on_top(),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let anyway = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chosen = anyway.clone();
+    eframe::run_native(
+        "r08-twin-already-open",
+        native,
+        Box::new(move |cc| {
+            style(&cc.egui_ctx);
+            Ok(Box::new(AlreadyOpen { anyway: chosen }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(anyway.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+struct AlreadyOpen {
+    anyway: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl eframe::App for AlreadyOpen {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("R08 Twin is already open").size(26.0).strong().color(AMBER));
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(
+                    "Another copy of the app is running. Only one copy can reach the Discord plugin, and both would \
+                     save over each other's settings. Use the copy that is open, or close it first.",
+                )
+                .size(16.0),
+            );
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                let close = egui::Button::new(RichText::new("Close").size(17.0)).min_size(egui::vec2(140.0, 36.0));
+                if ui.add(close).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let anyway =
+                    egui::Button::new(RichText::new("Open anyway").size(15.0)).min_size(egui::vec2(140.0, 36.0));
+                if ui.add(anyway).on_hover_text("Opens a second copy, which cannot reach the Discord plugin").clicked()
+                {
+                    self.anyway.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
+}
+
 pub fn default_options() -> Options {
     Options { config_dir: config::dir(), ..Default::default() }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_second_copy_knows_the_first_is_open() {
+        let dir = std::env::temp_dir().join(format!("r08-twin-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = super::hold_running(&dir).expect("the first copy holds it");
+        assert!(matches!(super::hold_running(&dir), Err(true)), "the second copy is told");
+        drop(first);
+        assert!(super::hold_running(&dir).is_ok(), "free again once the first has gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn counts_in_words() {
         assert_eq!(super::counted(&[(2, "waypoint"), (0, "route"), (1, "object")]), "2 waypoints and 1 object");
