@@ -287,6 +287,11 @@ pub struct App {
     tour_cam: String,
     tour_wait: Option<(Next, Instant)>,
     tour_kept: bool,
+    /// The tour waits at each stop for a click on the spike's tip instead of an arm picture; the click came; skip the
+    /// stop without one.
+    tour_click: bool,
+    tour_clicked: bool,
+    tour_skip: bool,
     /// The window's title as last set, to set it only when it changes.
     title: String,
     /// A camera being made better from them: its name, its clicks then, and the answer.
@@ -468,6 +473,9 @@ impl App {
             tour_cam: String::new(),
             tour_wait: None,
             tour_kept: false,
+            tour_click: false,
+            tour_clicked: false,
+            tour_skip: false,
             title: String::new(),
             arm_job: None,
             texture: None,
@@ -1512,7 +1520,13 @@ impl App {
     fn run_tick(&mut self, core: &mut Core) {
         let active = core.guide.active().then(|| core.guide.mode());
         if let Some(next) = self.run.as_mut().and_then(|r| r.tick(active, &core.guide.banner.0)) {
-            if self.touring() {
+            if self.touring() && self.tour_click {
+                // At a stop of the click tour: the click first, on the picture, which is on the Setup tab.
+                (self.tour_wait, self.tour_clicked, self.tour_skip) = (Some((next, Instant::now())), false, false);
+                self.tab = Tab::Setup;
+                let detail = "Target reached. Click the tip of the longest spike in the picture, or skip this stop.";
+                core.guide.banner = ("Click the spike's tip".into(), detail.into());
+            } else if self.touring() {
                 // At a stop of the picture tour: the picture first.
                 (self.tour_wait, self.tour_kept) = (Some((next, Instant::now())), false);
                 let detail = "Target reached. Waiting for the arm to stand still to take a picture.";
@@ -2024,7 +2038,12 @@ impl App {
             ),
             None => return,
         };
-        card(ui, if run.pick { "Picking up" } else { "Picture tour" }, |ui| {
+        let title = match (run.pick, self.tour_click) {
+            (true, _) => "Picking up",
+            (false, true) => "Click tour",
+            (false, false) => "Picture tour",
+        };
+        card(ui, title, |ui| {
             ui.colored_label(YELLOW, text);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!running, egui::Button::new("Skip this step")).clicked() {
@@ -2229,6 +2248,7 @@ impl App {
         let sim = if core.sim.is_some() { "Simulated robot " } else { "Robot " };
         let robot = |words: &str| (robot_color, format!("{sim}{words}"), robot_detail.to_owned());
         let run = self.run.as_ref().map(|r| match r.name.as_str() {
+            TOUR if self.tour_click => format!("Click tour, stop {} of {}", r.at + 1, r.steps.len()),
             TOUR => format!("Picture tour, stop {} of {}", r.at + 1, r.steps.len()),
             _ => format!("{}: stop {} of {}", r.what(), r.at + 1, r.steps.len()),
         });
@@ -2255,7 +2275,9 @@ impl App {
         if matches!(title.as_str(), "Voting…" | "Press Go again") {
             out.push((AMBER, title.clone(), detail.clone()));
         }
-        if self.tour_wait.is_some() {
+        if self.tour_wait.is_some() && self.tour_click {
+            out.push((YELLOW, "Click tour · click the spike's tip".into(), detail.clone()));
+        } else if self.tour_wait.is_some() {
             out.push((YELLOW, "Picture tour · taking a picture".into(), detail.clone()));
         }
         if self.arm_job.is_some() {
@@ -2990,7 +3012,7 @@ impl App {
         const APART_RAD: f64 = 0.14;
         const MOST: usize = 40;
         let take = std::mem::take(&mut self.arm_take);
-        let touring = self.tour_wait.is_some();
+        let touring = self.tour_wait.is_some() && !self.tour_click;
         let warn = |core: &mut Core, why: &str| {
             if take {
                 core.log(Level::Warn, format!("No arm picture taken: {why}"));
@@ -3070,6 +3092,10 @@ impl App {
         }
     }
 
+    fn tour_name(&self) -> &'static str {
+        if self.tour_click { "Click tour" } else { "Picture tour" }
+    }
+
     /// The picture tour is the run going on.
     fn touring(&self) -> bool {
         self.run.as_ref().is_some_and(|r| r.name == TOUR)
@@ -3078,6 +3104,9 @@ impl App {
     /// The picture tour's stops: a route's waypoints, or poses around the arm now, never lower, that the model can
     /// reach clear of the joint limits.
     fn tour_steps(&self, core: &Core) -> Result<Vec<Step>, String> {
+        if self.tour_click && self.tour_from.is_none() {
+            return self.click_steps(core);
+        }
         if let Some(name) = &self.tour_from {
             let route = self.cfg.routes.iter().find(|r| &r.name == name).ok_or("that route is gone")?;
             let ws = route.resolve(&self.cfg.waypoints).map_err(|w| format!("its waypoint “{w}” is gone"))?;
@@ -3121,26 +3150,57 @@ impl App {
         }
     }
 
+    /// The click tour's stops around the arm now: wider apart than the picture tour's, never lower, so that the
+    /// clicks are spread near and far from the camera, which is what tells its distance from its zoom. Each is
+    /// reached from the one before, nearest first, and the joint limits are checked on every leg. Once the camera is
+    /// worked out, only stops where it sees the tip are kept.
+    fn click_steps(&self, core: &Core) -> Result<Vec<Step>, String> {
+        let p = core.obs.pose.filter(|_| core.obs.fresh(clock())).ok_or("the arm's numbers are not read")?;
+        let cam = self.cam_sel.and_then(|i| self.cfg.cameras.get(i));
+        let seen = |to: &Pose| match cam.and_then(|c| c.fit.as_ref().filter(|f| camera::believable(f)).map(|f| (c, f)))
+        {
+            Some((c, f)) => f
+                .project(k::world_to_base([to[0], to[1], to[2]]), c.aspect)
+                .is_some_and(|[u, v]| (0.05..=0.95).contains(&u) && (0.05..=0.95).contains(&v)),
+            None => true,
+        };
+        let stops = routes::spread_stops(p, seen, core.guide.panel.level, &core.settings);
+        if stops.len() < 4 {
+            return Err("too few spread-out poses can be reached from here; move the arm somewhere roomier".into());
+        }
+        Ok(stops
+            .into_iter()
+            .enumerate()
+            .map(|(i, pose)| Step { label: format!("pose {}", i + 1), pose, follows: i > 0 })
+            .collect())
+    }
+
     /// Start or stop the picture tour as pressed, and go on from a stop once its picture is taken.
     fn tour_tick(&mut self, core: &mut Core) {
         match self.tour_press.take() {
+            Some(true) if self.tour_click && self.cam_sel.is_none_or(|i| i >= self.cfg.cameras.len()) => {
+                core.log(Level::Warn, "Click tour not started: pick the camera to click for first.");
+            }
             Some(true) if self.run.is_none() => match self.tour_steps(core) {
                 Ok(steps) => {
                     let n = steps.len();
                     self.tour_cam =
                         self.cam_sel.and_then(|i| self.cfg.cameras.get(i)).map_or(String::new(), |c| c.name.clone());
                     self.tour_wait = None;
+                    self.cam_clicking |= self.tour_click;
                     self.start_run(core, TOUR.into(), false, steps);
                     // Where its first move is started.
                     self.tab = Tab::Move;
+                    let each = if self.tour_click { "a click on the spike's tip" } else { "a picture" };
                     core.log(
                         Level::Info,
                         format!(
-                            "Picture tour: {n} stops. Start the first move; the rest follow, with a picture at each."
+                            "{}: {n} stops. Start the first move; the rest follow, with {each} at each.",
+                            self.tour_name()
                         ),
                     );
                 }
-                Err(why) => core.log(Level::Warn, format!("Picture tour not started: {why}.")),
+                Err(why) => core.log(Level::Warn, format!("{} not started: {why}.", self.tour_name())),
             },
             Some(false) if self.touring() => {
                 self.run = None;
@@ -3148,7 +3208,7 @@ impl App {
                 if core.guide.active() {
                     core.stop_job();
                 }
-                core.log(Level::Info, "Picture tour stopped.");
+                core.log(Level::Info, format!("{} stopped.", self.tour_name()));
             }
             _ => {}
         }
@@ -3158,10 +3218,18 @@ impl App {
         }
         const GIVE_UP: Duration = Duration::from_secs(12);
         let Some((_, since)) = &self.tour_wait else { return };
-        if !self.tour_kept && since.elapsed() < GIVE_UP {
+        if self.tour_click {
+            // No giving up: the click waits for the user, who may skip the stop.
+            if !self.tour_clicked && !self.tour_skip {
+                return;
+            }
+            if self.tour_skip {
+                core.log(Level::Info, "Click tour: stop skipped.");
+            }
+            self.tour_skip = false;
+        } else if !self.tour_kept && since.elapsed() < GIVE_UP {
             return;
-        }
-        if !self.tour_kept {
+        } else if !self.tour_kept {
             core.log(Level::Warn, "Picture tour: no picture at this stop; going on.");
         }
         let (next, _) = self.tour_wait.take().expect("checked above");
@@ -3207,6 +3275,7 @@ impl App {
             core.log(Level::Warn, "No point added: the arm's joints are not worked out from the numbers yet.");
             return;
         }
+        let click_tour = self.tour_click && self.touring() && self.tour_wait.is_some();
         let cam = &mut self.cfg.cameras[i];
         match cam.points.iter_mut().find(|p| p.tip == tip && p.mark == mark) {
             Some(p) => (p.at, p.q) = (at, q),
@@ -3215,6 +3284,12 @@ impl App {
         cam.thumb = camera::thumb(frame);
         cam.aspect = frame.w as f64 / frame.h as f64;
         cam.refit();
+        if click_tour && cam.name == self.tour_cam {
+            self.tour_clicked = true;
+            let n = cam.points.len();
+            let then = cam.fit.as_ref().map_or(String::new(), |f| format!(" The clicks are off by {:.0} px.", f.rms));
+            core.log(Level::Good, format!("Click tour: point {n} for camera “{}”.{then} Going on.", cam.name));
+        }
     }
 
     /// The twin drawn on the picture, by the camera that shows it; while a camera is worked out, its points too.
@@ -3340,14 +3415,22 @@ impl App {
         if self.touring() {
             let (at, n) = self.run.as_ref().map_or((0, 0), |r| (r.at + 1, r.steps.len()));
             ui.horizontal_wrapped(|ui| {
-                let text = if self.tour_wait.is_some() {
+                let text = if self.tour_wait.is_some() && self.tour_click {
+                    format!("Click tour: click the spike's tip in the picture, stop {} of {n}.", at - 1)
+                } else if self.tour_wait.is_some() {
                     format!("Picture tour: taking the picture at stop {at} of {n}…")
                 } else if at == 1 && !core.guide.active() {
-                    "Picture tour: start the first move on the Move tab; the rest follow by themselves.".to_owned()
+                    format!(
+                        "{}: start the first move on the Move tab; the rest follow by themselves.",
+                        self.tour_name()
+                    )
                 } else {
-                    format!("Picture tour: moving to stop {at} of {n}.")
+                    format!("{}: moving to stop {at} of {n}.", self.tour_name())
                 };
                 ui.colored_label(YELLOW, text);
+                if self.tour_click && self.tour_wait.is_some() && ui.button("Skip this stop").clicked() {
+                    self.tour_skip = true;
+                }
                 if ui.button("Stop the tour").clicked() {
                     self.tour_press = Some(false);
                 }
@@ -3373,7 +3456,21 @@ impl App {
                 )
                 .clicked()
             {
-                self.tour_press = Some(true);
+                (self.tour_press, self.tour_click) = (Some(true), false);
+            }
+            if ui
+                .add_enabled(free, egui::Button::new("Move and click"))
+                .on_hover_text(
+                    "Moves the arm from pose to pose for the camera picked above, and at each waits for you to click \
+                     the spike's tip in the picture (or skip the stop). Around the arm now: up to 13 poses up to \
+                     18 in sideways and 18 in up, never lower, spread near and far from the camera so the clicks tell \
+                     its distance from its zoom; once the camera is worked out, only poses where it sees the tip. \
+                     Each leg is checked against the joint limits, nothing else in the cell, so use a route of your \
+                     own where things are close.",
+                )
+                .clicked()
+            {
+                (self.tour_press, self.tour_click) = (Some(true), true);
             }
         });
     }

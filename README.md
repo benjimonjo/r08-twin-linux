@@ -288,6 +288,13 @@ things in the cell, so where something is close to the arm, use a route of your 
 **End** (Move tab) stops it; after a move is stopped or aborted, the tour waits at that stop until you start it again or
 end it.
 
+**Move and click** tours the same way for the clicks, for the camera picked above. Around the arm now, its poses are wider
+apart: up to 13, up to 18 in sideways and 18 in up, never lower, each reached from the one before with every leg clear of
+the joint limits, so that the clicks come near and far from the camera. Once the camera is worked out, only poses where
+it sees the tip are used. At each stop the app shows the Setup tab and waits for you to click the spike's tip in the
+picture; **Skip this stop** goes on without a click, for instance where the tip is hidden. The camera is worked out again
+with every click, as usual.
+
 The app knows which camera the picture shows by comparing it with each one's view, so the twin is drawn only in the view
 that **Reset camera** brings back. After zooming or turning the camera, press **Reset camera** again.
 

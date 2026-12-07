@@ -230,9 +230,66 @@ pub fn free_name(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
     (1..).map(|n| if n == 1 { wanted.to_owned() } else { format!("{wanted} ({n})") }).find(|n| !taken(n)).unwrap()
 }
 
+/// Stops spread around `p`, up to 18 in sideways and 18 in up, never lower, as far as `keep` allows: wide apart, so
+/// that a camera's clicks there are near and far from it. Each is reached from the one before, nearest first, and every
+/// leg is clear of the joint limits.
+pub fn spread_stops(p: Pose, keep: impl Fn(&Pose) -> bool, level: usize, s: &Settings) -> Vec<Pose> {
+    // Inches across, along and up.
+    const SPREAD: [[f64; 3]; 13] = [
+        [18.0, 18.0, 0.0],
+        [18.0, -18.0, 0.0],
+        [-18.0, -18.0, 0.0],
+        [-18.0, 18.0, 0.0],
+        [18.0, 0.0, 9.0],
+        [0.0, -18.0, 9.0],
+        [-18.0, 0.0, 9.0],
+        [0.0, 18.0, 9.0],
+        [18.0, 18.0, 18.0],
+        [18.0, -18.0, 18.0],
+        [-18.0, -18.0, 18.0],
+        [-18.0, 18.0, 18.0],
+        [0.0, 0.0, 9.0],
+    ];
+    let mut left: Vec<Pose> =
+        SPREAD.iter().map(|d| [p[0] + d[0], p[1] + d[1], p[2] + d[2], p[3], p[4], p[5]]).filter(|q| keep(q)).collect();
+    let (mut from, mut stops) = (p, Vec::new());
+    loop {
+        left.sort_by(|a, b| {
+            let d = |q: &Pose| (0..3).map(|i| (q[i] - from[i]).powi(2)).sum::<f64>();
+            d(a).total_cmp(&d(b))
+        });
+        let next = left.iter().position(|to| {
+            let leg = check_legs(Some(from), &[*to], level, s);
+            matches!(leg.first(), Some(Some(Leg::Clear | Leg::Close(_))))
+        });
+        let Some(i) = next else { break };
+        from = left.remove(i);
+        stops.push(from);
+    }
+    stops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spread_stops_go_wide_never_lower_and_every_leg_is_clear() {
+        let s = Settings::default();
+        let p = [60.0, 0.0, 10.0, 180.0, 0.0, 0.0];
+        let stops = spread_stops(p, |_| true, 1, &s);
+        assert!(stops.len() >= 8, "only {} of 13 stops from a roomy pose", stops.len());
+        assert!(stops.iter().all(|q| q[2] >= p[2] && q[3..] == p[3..]), "never lower, and the angle kept");
+        let span = |i: usize| {
+            stops.iter().map(|q| q[i]).fold(f64::MIN, f64::max) - stops.iter().map(|q| q[i]).fold(f64::MAX, f64::min)
+        };
+        assert!(span(0) >= 30.0 && span(1) >= 30.0 && span(2) >= 9.0, "spread out");
+        let legs = check_legs(Some(p), &stops, 1, &s);
+        assert!(legs.iter().all(|l| matches!(l, Some(Leg::Clear | Leg::Close(_)))), "{legs:?}");
+        // What the camera cannot see is left out.
+        let seen = spread_stops(p, |q| q[0] > p[0], 1, &s);
+        assert!(!seen.is_empty() && seen.iter().all(|q| q[0] > p[0]));
+    }
 
     fn wp(name: &str, x: f64) -> Waypoint {
         Waypoint { name: name.into(), pose: [x, 0.0, -18.0, 180.0, -3.0, 0.0] }
