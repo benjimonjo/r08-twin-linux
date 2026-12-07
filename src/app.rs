@@ -139,6 +139,21 @@ fn hold_running(dir: &std::path::Path) -> Result<std::fs::File, bool> {
     }
 }
 
+/// Another process of this app runs for this user, of any version. Linux only; elsewhere, none is found.
+fn other_copy_running() -> bool {
+    let me = std::process::id().to_string();
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)) else { return false };
+    let Ok(entries) = std::fs::read_dir("/proc") else { return false };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let pid = name.to_string_lossy();
+        pid.bytes().all(|b| b.is_ascii_digit())
+            && pid != me
+            && e.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == uid)
+            && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == "r08-twin")
+    })
+}
+
 /// The name of the picture tour's run.
 const TOUR: &str = "Camera pictures";
 
@@ -158,10 +173,6 @@ pub struct App {
     tab: Tab,
     /// The settings window is open.
     settings_open: bool,
-    /// Held while this copy runs, so that a second copy can tell. None if another copy has it.
-    _running: Option<std::fs::File>,
-    /// Another copy was already open when this one started, and the warning has not been closed yet.
-    already_open: bool,
     /// The plugin port being typed in the settings, applied with Enter or "Use".
     port_text: String,
 
@@ -316,13 +327,6 @@ impl App {
             }
         };
 
-        // Only one copy can talk to the Discord plugin, and two would save over each other's settings.
-        let running = hold_running(&opts.config_dir);
-        let already_open = matches!(running, Err(true));
-        if already_open {
-            notes.push((Level::Warn, "R08 Twin is already open in another window.".into()));
-        }
-
         let mut core = Core::new(cfg.settings.clone(), cfg.level);
         (core.table, core.banner) = (cfg.table, cfg.banner);
         core.pad_cfg = cfg.pad.clone();
@@ -374,8 +378,6 @@ impl App {
             camera: Camera::default(),
             tab: Tab::Move,
             settings_open: false,
-            _running: running.ok(),
-            already_open,
             port_text: String::new(),
             q_vis: [0.0, 0.0, 0.0, 0.0, -0.6, 0.0],
             q_speed: 0.0,
@@ -2322,32 +2324,6 @@ impl App {
         }
     }
 
-    /// Warn that another copy was already open: only one reaches the Discord plugin and the controller.
-    fn already_open_notice(&mut self, ui: &mut Ui) {
-        let modal = egui::Modal::new(egui::Id::unique("already open")).show(ui.ctx(), |ui| {
-            ui.set_max_width(420.0);
-            ui.heading("R08 Twin is already open");
-            ui.add_space(4.0);
-            ui.label(
-                "Another copy of the app is running with the same settings. Only one of them can reach the Discord \
-                 plugin, and both save over each other's settings. Close this one, or close the other one and keep \
-                 this one.",
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Close this one").clicked() {
-                    ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-                }
-                if ui.button("Keep it open").clicked() {
-                    self.already_open = false;
-                }
-            });
-        });
-        if modal.should_close() {
-            self.already_open = false;
-        }
-    }
-
     fn restart(&mut self, ctx: &egui::Context) {
         update::restart_after_exit(self.updater.install.program());
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -3739,9 +3715,6 @@ impl eframe::App for App {
 
         chrome::resize_edges(ui.ctx());
         self.window_bar(ui, &mut core);
-        if self.already_open {
-            self.already_open_notice(ui);
-        }
         if self.settings_open {
             self.settings_window(ui, &mut core);
         }
@@ -3840,7 +3813,27 @@ fn style(ctx: &egui::Context) {
 }
 
 /// Open the window and run until it is closed.
+/// Held while this copy runs, so that a second copy can tell.
+static RUNNING: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+/// Set when the user opens a second copy anyway.
+const SECOND_COPY: &str = "R08_TWIN_SECOND_COPY";
+
 pub fn run(opts: Options) -> anyhow::Result<()> {
+    // Only one copy can talk to the Discord plugin, and two would save over each other's settings. Copies from before
+    // the lock do not hold it, so look for them too.
+    let running = hold_running(&opts.config_dir);
+    let already_open = matches!(running, Err(true)) || other_copy_running();
+    if let Ok(file) = running {
+        let _ = RUNNING.set(file);
+    }
+    if already_open && std::env::var_os(SECOND_COPY).is_none() {
+        if already_open_window()? {
+            // Open anyway: a new process, as a window cannot be opened twice in one.
+            let exe = std::env::current_exe()?;
+            std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(SECOND_COPY, "1").spawn()?;
+        }
+        return Ok(());
+    }
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("R08 Twin")
@@ -3857,6 +3850,66 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
     };
     eframe::run_native("r08-twin", native, Box::new(|cc| Ok(Box::new(App::new(cc, opts)?))))
         .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Only a small window saying that the app is already open. True if the user wants a second copy anyway.
+fn already_open_window() -> anyhow::Result<bool> {
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("R08 Twin is already open")
+            .with_app_id(desktop::APP_ID)
+            .with_icon(desktop::icon())
+            .with_inner_size([600.0, 215.0])
+            .with_resizable(false)
+            .with_always_on_top(),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let anyway = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chosen = anyway.clone();
+    eframe::run_native(
+        "r08-twin-already-open",
+        native,
+        Box::new(move |cc| {
+            style(&cc.egui_ctx);
+            Ok(Box::new(AlreadyOpen { anyway: chosen }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(anyway.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+struct AlreadyOpen {
+    anyway: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl eframe::App for AlreadyOpen {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("R08 Twin is already open").size(26.0).strong().color(AMBER));
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(
+                    "Another copy of the app is running. Only one copy can reach the Discord plugin, and both would \
+                     save over each other's settings. Use the copy that is open, or close it first.",
+                )
+                .size(16.0),
+            );
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                let close = egui::Button::new(RichText::new("Close").size(17.0)).min_size(egui::vec2(140.0, 36.0));
+                if ui.add(close).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let anyway = egui::Button::new(RichText::new("Open anyway").size(15.0)).min_size(egui::vec2(140.0, 36.0));
+                if ui.add(anyway).on_hover_text("Opens a second copy, which cannot reach the Discord plugin").clicked() {
+                    self.anyway.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
 }
 
 pub fn default_options() -> Options {
