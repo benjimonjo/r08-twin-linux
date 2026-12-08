@@ -30,8 +30,8 @@ const Native = VencordNative.pluginHelpers.R08Twin as PluginNative<typeof import
 const PROTOCOL = 1;
 const RECONNECT_MS = 3000;
 const STATUS_MS = 500;
-/** The bot ignores faster presses. */
-const COOLDOWN_MS = 1000;
+/** A floor against runaway presses. The app keeps the time the bot needs, which it can measure. */
+const COOLDOWN_MS = 250;
 
 const settings = definePluginSettings({
     allowPress: {

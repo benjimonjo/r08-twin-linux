@@ -131,11 +131,19 @@ writes; delete those to undo it.
 
 The robot moves several axes at once, so **Press for me** does not wait to see each press of its first plan on the stream. It
 sends them as fast as the bot takes presses, and a press on an axis only once the robot should be done with the last one on that
-axis. How long that is comes from the joints the press turns, at the controller's joint speeds and accelerations (the
-speeds are in the settings), and from the controller's 0.3 m/s and 15°/s for the tool, corrected by how long moves are seen to
-take: from the first to the last MOVING on the banner. The Log gives the time the robot should be moving for the
+axis. How long that is comes from the robot controller's limits (`r08 limits.txt`): the joints the press turns, each at its
+top speed and acceleration (J1 3.6°/s, J2 2.8°/s, J3 3°/s, J4 and J5 13.75°/s, J6 15.5°/s), and the tool at 0.3 m/s and
+15°/s. The slowest of these is the time. The Log gives the time the robot should be moving for the
 whole plan. Once the stream has caught up, the pose is checked, and whatever is left is put right one checked press at a time.
 Near a joint limit, and with **Press ahead** turned off in the settings, every press is checked before the next.
+
+The bot leaves out a press that comes too soon after the last one. The app keeps presses at least **Least time between
+presses** apart, 1.1 s unless measured. **Measure**, next to it in the settings, finds the real time from what the robot does:
+it presses X+, then Y+ a set time later, waits for the stream to show both, and takes the robot back with X− and Y−. Each try
+has less time between the two presses (3 s down to 0.3 s), until the bot leaves the second one out. The shortest time that
+worked becomes the setting. It needs the panel's step size at 1 in or 0.25 in and room for one step in +X and +Y, and stops
+if you press a panel button or ABORT. The Discord plugin only refuses presses less than 0.25 s apart, so update it to measure
+below 1 s.
 
 Xa, Ya and Za only give the tool's direction together: turning one on the panel changes the read-out of the others too. So
 when a target gives some of the angles, the ones left empty are filled in with what they are when the move starts, and stay
@@ -438,9 +446,10 @@ Xbox, Switch Pro) and lights up what you press; click the box next to an input t
 follows the controller you are using.
 
 - **Moves the target only** (default): the sticks move the target pose in the window. Press the right stick to start the move.
-- **Presses the panel**: the sticks move the robot with panel presses while you hold them, one at a time and at most one
-  every 1.1 s (or the time set). An axis is pressed again only once the robot should be done with its last press: the app
-  works that out from the joints the press turns, at the joint speeds in the settings, as **Press for me** does. If several
+- **Presses the panel**: the sticks move the robot with panel presses while you hold them, one at a time and no closer
+  together than the least time between presses (see **Press for me**) or the time set. An axis is pressed again only once
+  the robot should be done with its last press: the app works that out from the joints the press turns, at the robot
+  controller's joint speeds, as **Press for me** does. If several
   axes are held, they take turns in between: whichever axis has been free the longest goes next. Nothing is queued: let go
   and no more presses are sent, but a press that was already sent still finishes unless you abort.
 
@@ -453,7 +462,8 @@ only while no stick or button is moving anything, the robot stands still and the
 why if it does not start. Both are called **Clear** and **Go** in the list, so you can put them on other buttons.
 
 After changing between these, or after a press was refused, return the stick to the middle
-before it jogs again. The controller also works while Discord has the focus.
+before it jogs again. While another window, Discord too, is in front of the app's, the controller sends nothing that moves the
+robot: the Log says so and a desktop notification asks you to bring the app's window to the front. Abort always goes.
 
 The **Bindings** row keeps different sets of bindings. Type a name and press **Save**; the list switches between the saved sets
 and **Default**. **Export…** writes the current bindings to a file that others can **Import…**. An import is added to the list and
@@ -465,6 +475,9 @@ Touchpad and Mute need SDL's direct access to the controller, which needs the ud
 (`steam-devices` or `game-devices-udev`).
 
 ## Settings
+
+When the app turns red (a move that needs attention, the robot in another state, or the read-out lost), a desktop notification
+says so, once each time, also while the window is minimised.
 
 **Back up…** under **Backup** in the settings saves everything in one `.zip` file: the settings, waypoints, routes, mapped
 objects, controller bindings and learned digits. Take it to another computer, or keep it before trying something. **Restore…**
@@ -487,7 +500,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `limits.rs` | Joint limits: warnings, and plans that stay away from them |
 | `mcp.rs` | The MCP server for AI clients, and the app's side of it |
 | `latency.rs` | Measures the stream's delay, and how long to wait because of it |
-| `timing.rs` | How long the robot takes for a press, from the joints it turns and from moves it was seen to make |
+| `timing.rs` | How long the robot takes for a press, from the joints it turns at the controller's speeds |
 | `guide.rs` | Carries out a plan and verifies it. No I/O |
 | `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |
 | `chat.rs` | Chat from Discord, and positions named in it |

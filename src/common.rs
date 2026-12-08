@@ -107,8 +107,8 @@ pub struct Settings {
     /// "Press for me" sends the presses of its first plan one after another, each when the robot should be done with
     /// the one before on that axis, without waiting to see it on the stream. Corrections after that go one at a time.
     pub press_ahead: bool,
-    /// How fast each joint turns (deg/s), for how long a press takes. Corrected by what is seen.
-    pub joint_speeds: [f64; 6],
+    /// The least time between two presses that the bot takes both of (s). Measured with [`crate::gap`].
+    pub press_gap: f64,
 }
 
 impl Default for Settings {
@@ -141,7 +141,7 @@ impl Default for Settings {
             auto_update: false,
             mcp_moves: false,
             press_ahead: true,
-            joint_speeds: crate::timing::JOINT_SPEEDS,
+            press_gap: 1.1,
         }
     }
 }

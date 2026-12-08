@@ -16,17 +16,37 @@ pub struct Sim {
     pub visible: bool,
     /// Shows MOVING until then without moving, as the real robot does for a move it refuses.
     flicker_until: f64,
+    /// The bot leaves out presses that come sooner than this after the last one it took (s). Not Abort.
+    pub cooldown: f64,
+    taken: f64,
 }
 
 impl Sim {
     pub fn new(pose: Pose, level: usize) -> Self {
-        Self { pose, goal: pose, level, t: 0.0, shows_step: true, ignore: 0, visible: true, flicker_until: 0.0 }
+        Self {
+            pose,
+            goal: pose,
+            level,
+            t: 0.0,
+            shows_step: true,
+            ignore: 0,
+            visible: true,
+            flicker_until: 0.0,
+            cooldown: 0.0,
+            taken: f64::NEG_INFINITY,
+        }
     }
 
     pub fn press(&mut self, button: &str) {
         if self.ignore > 0 {
             self.ignore -= 1;
             return;
+        }
+        if !button.ends_with("Abort") {
+            if self.t - self.taken < self.cooldown {
+                return;
+            }
+            self.taken = self.t;
         }
         match button {
             "Abort" | "Safe Abort" => self.goal = self.pose,

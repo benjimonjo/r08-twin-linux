@@ -26,8 +26,10 @@ nothing but Abort and the app starts no moves, not even with "Guide me". If the 
 
 After a click, Discord shows a button as busy until the bot answers, and the plugin does not press a busy button.
 **instantButtons** (on by default) leaves the robot panel's own buttons out of that wait, like the separate InstantButtons
-plugin but only for those buttons; other bots' buttons wait as before. The bot itself still ignores presses that come less
-than about a second apart, so this does not make moves faster: it keeps presses from being refused, and Abort from waiting.
+plugin but only for those buttons; other bots' buttons wait as before. The bot itself still leaves out presses that come too
+soon after the last one, so this does not make moves faster: it keeps presses from being refused, and Abort from waiting. The
+app keeps presses as far apart as the bot needs, a time it can measure; the plugin itself only refuses presses less than
+0.25 s apart.
 
 Turn on **openChannel** to let the plugin open the controls when the app presses a button. It uses the sidebar if SidebarChat
 is enabled, otherwise the main chat. Abort always opens them, and takes over the main chat if the sidebar cannot be shown.

@@ -6,6 +6,7 @@ use crate::common::{Pose, Settings, Target, clock};
 use crate::config::DiscordStream;
 use crate::digits::DigitBank;
 use crate::gamepad::{Pad, PadConfig, PadLogic, PadOutput, PadState};
+use crate::gap::GapTest;
 use crate::guide::{Action, Event, Guide, Level, Mode};
 use crate::kinematics::{IkSolution, Joints, pose_to_target, solve_ik};
 use crate::latency::{self, Latency};
@@ -14,7 +15,7 @@ use crate::panel::moves_robot;
 use crate::planner::Press;
 use crate::reader::{Observation, Region, TableReader};
 use crate::sim::Sim;
-use crate::timing::joint_moves;
+use crate::timing::{estimate, joint_moves};
 use crate::votes;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,14 @@ pub struct Core {
     pad_stop: bool,
     /// When the robot should be done with the controller's last press on each axis.
     pub pad_free: [f64; 6],
+    /// Is the app's window in the foreground? Set by the window. The controller moves nothing while it is not.
+    pub window_focused: bool,
+    /// The red state that was last notified, so that each is notified once.
+    red_notified: Option<String>,
+    /// Measuring the time the bot needs between presses.
+    pub gap_test: Option<GapTest>,
+    /// A time between presses that was measured, for the window to keep in the settings.
+    pub measured_gap: Option<f64>,
     last_press: f64,
     /// When the press that the plugin has not answered yet was sent.
     unanswered: Option<f64>,
@@ -112,6 +121,10 @@ impl Core {
             pad_cfg: PadConfig::default(),
             pad_stop: false,
             pad_free: [f64::NEG_INFINITY; 6],
+            window_focused: true,
+            red_notified: None,
+            gap_test: None,
+            measured_gap: None,
             last_press: f64::NEG_INFINITY,
             unanswered: None,
             events: Vec::new(),
@@ -167,7 +180,8 @@ impl Core {
             let wait = self.motion_wait();
             // Pressed ahead, the robot is busy with earlier presses that the stream does not show yet, so the first sign
             // of movement is not this press's.
-            if latency::visible(button, self.guide.panel.level, self.obs.has_banner) && !self.guide.pressing_ahead() {
+            let ahead = self.guide.pressing_ahead() || self.gap_test.is_some();
+            if latency::visible(button, self.guide.panel.level, self.obs.has_banner) && !ahead {
                 self.latency.pressed(now, &self.obs, wait);
             } else {
                 self.latency.pressed_unseen(now, wait);
@@ -343,6 +357,9 @@ impl Core {
 
     /// Why the app cannot press panel buttons itself right now, if it cannot.
     pub fn press_blocker(&self) -> Option<&'static str> {
+        if self.gap_test.is_some() {
+            return Some("The time between presses is being measured. Stop that first.");
+        }
         if self.sim.is_some() {
             return None;
         }
@@ -381,6 +398,9 @@ impl Core {
     /// Stop the job and press the panel's Abort button.
     pub fn abort(&mut self) {
         self.forget_vote();
+        if let Some(t) = &mut self.gap_test {
+            t.cancel("Abort");
+        }
         let actions = self.guide.cancel("Abort");
         self.run(actions);
         self.send("Abort");
@@ -458,14 +478,14 @@ impl Core {
         let axis = crate::common::AXES.iter().position(|a| *a == name)?;
         let press = Press::Jog { axis, positive: sign == "+", level: self.guide.panel.level };
         let moved = self.obs.pose.and_then(|p| joint_moves(&p, self.guide.joints.as_ref(), &[press])[0]);
-        Some((axis, self.guide.times.estimate(&press, moved.as_ref(), &self.settings)))
+        Some((axis, estimate(&press, moved.as_ref())))
     }
 
     /// May the controller press a panel button now?
     fn pad_ready(&self, now: f64) -> bool {
         let answered = self.unanswered.is_none_or(|t| now - t > PRESS_REPLY_TIMEOUT);
         // The plugin refuses presses less than a second apart. Each axis also waits for its last move: `pad_free`.
-        let interval = self.pad_cfg.repeat.max(1.1);
+        let interval = self.pad_cfg.repeat.max(self.settings.press_gap);
         answered && now - self.last_press >= interval && !(self.pad_cfg.wait_idle && self.moving(now))
     }
 
@@ -476,7 +496,15 @@ impl Core {
             if std::mem::take(&mut self.pad_stop) {
                 logic.disarm();
             }
-            let out = logic.update_timed(s, &self.pad_cfg, self.pad_ready(now), &self.pad_free, now);
+            let mut out = logic.update_timed(s, &self.pad_cfg, self.pad_ready(now), &self.pad_free, now);
+            // Abort always goes. Anything else waits until the user can see the window.
+            if !self.window_focused && !out.abort && (out.press.is_some() || out.go) {
+                (out.press, out.go) = (None, false);
+                self.pad_stop = true;
+                let why = "Bring R08 Twin's window to the front to move the robot with the controller.";
+                self.log(Level::Warn, format!("Controller: nothing sent, the window is in the background. {why}"));
+                crate::notify::send("The controller was blocked", why, false);
+            }
             if out.abort {
                 (self.pad.clear, self.pad.go) = (None, None);
                 self.pad_free = [f64::NEG_INFINITY; 6];
@@ -704,9 +732,74 @@ impl Core {
             self.guide.set_manual_wait(self.settings.motion_wait);
         }
         self.guide.joints = self.live.filter(IkSolution::reachable).map(|s| s.q);
+        self.guide.press_gap = self.settings.press_gap;
         let events = std::mem::take(&mut self.events);
+        if let Some(t) = &mut self.gap_test {
+            t.motion_wait = self.latency.wait().max(self.guide.motion_wait);
+            let actions = t.tick(now, &self.obs, &events, &self.settings);
+            let done = t.done.clone();
+            self.run(actions);
+            if let Some(done) = done {
+                self.gap_test = None;
+                self.measured_gap = done.ok();
+            }
+        }
         let actions = self.guide.tick(now, &self.obs, &events, &self.settings);
         self.run(actions);
+        self.notify_red(now);
+    }
+
+    /// Measure the time the bot needs between presses: see [`crate::gap`].
+    pub fn start_gap_test(&mut self, now: f64) {
+        let why = if self.guide.active() {
+            Some("Finish the running move first.")
+        } else if !self.obs.fresh(now) {
+            Some("The number table is not readable right now.")
+        } else {
+            self.press_blocker()
+        };
+        if let Some(why) = why {
+            return self.log(Level::Warn, format!("Not measured: {why}"));
+        }
+        match GapTest::start(self.guide.panel.level) {
+            Ok(t) => {
+                self.gap_test = Some(t);
+                self.log(Level::Info, "Measuring the time between presses: X+ and Y+, then back, closer each time.");
+            }
+            Err(e) => self.log(Level::Warn, format!("Not measured: {e}")),
+        }
+    }
+
+    pub fn stop_gap_test(&mut self) {
+        if let Some(t) = &mut self.gap_test {
+            t.cancel("stopped by you");
+        }
+    }
+
+    /// The red state the app is in, if any: as the window bar shows it. (title, detail)
+    fn red_state(&self, now: f64) -> Option<(String, String)> {
+        let (title, detail) = &self.guide.banner;
+        if title == "Needs attention" {
+            Some((title.clone(), detail.clone()))
+        } else if self.obs.banner_other && self.obs.fresh(now) {
+            Some(("The robot is in another state".into(), "The panel's banner is neither IDLE nor MOVING".into()))
+        } else if self.sim.is_none() && !self.obs.fresh(now) && self.obs.pose.is_some() {
+            Some(("The read-out was lost".into(), "The robot's numbers cannot be read; the ones shown are old".into()))
+        } else {
+            None
+        }
+    }
+
+    /// A desktop notification whenever the app turns red, once for each time.
+    fn notify_red(&mut self, now: f64) {
+        let red = self.red_state(now);
+        let title = red.as_ref().map(|(t, _)| t.clone());
+        if title != self.red_notified {
+            if let Some((t, d)) = &red {
+                crate::notify::send(t, d, true);
+            }
+            self.red_notified = title;
+        }
     }
 }
 

@@ -711,18 +711,6 @@ fn a_press_lost_while_pressing_ahead_is_put_right_one_press_at_a_time() {
 }
 
 #[test]
-fn seen_moves_teach_how_long_a_press_takes() {
-    let mut r = Rig::lagging(1.0, true);
-    assert_eq!(r.guide.times.learnt().1, 0);
-    r.start(target(), Mode::Assist);
-    r.run();
-    let (ratio, n) = r.guide.times.learnt();
-    assert!(n >= 2, "{}", r.log);
-    // Without the model, the guide takes 15°/s and 2 in/s for the panel's axes; the simulated robot is faster.
-    assert!(ratio < 1.0, "{ratio}");
-}
-
-#[test]
 fn assist_and_moves_near_a_limit_wait_for_each_press() {
     let mut r = Rig::new();
     r.s.press_ahead = true;

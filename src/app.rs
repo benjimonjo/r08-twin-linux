@@ -794,9 +794,9 @@ impl App {
                 ui.add(egui::DragValue::new(&mut c.threshold).range(0.1..=0.95).speed(0.01));
                 ui.add_enabled_ui(c.mode == PadMode::Press, |ui| {
                     ui.label("Presses at least");
-                    ui.add(egui::DragValue::new(&mut c.repeat).range(1.1..=10.0).speed(0.02).suffix(" s"))
+                    ui.add(egui::DragValue::new(&mut c.repeat).range(0.3..=10.0).speed(0.02).suffix(" s"))
                         .on_hover_text(
-                            "The bot ignores presses that come faster than about one per second. A held axis is \
+                            "Never less than the least time between presses in the settings. A held axis is \
                              pressed again only once the robot should be done with its last press, from the joint \
                              speeds; several held axes take turns.",
                         );
@@ -2317,6 +2317,9 @@ impl App {
         } else if self.tour_wait.is_some() {
             out.push((YELLOW, "Picture tour · taking a picture".into(), detail.clone()));
         }
+        if let Some(t) = &core.gap_test {
+            out.push((YELLOW, "Measuring the time between presses".into(), t.banner.clone()));
+        }
         if self.arm_job.is_some() {
             out.push((YELLOW, "Making the camera better".into(), "From the arm's pictures, in the background".into()));
         }
@@ -2723,20 +2726,39 @@ impl App {
                  pose is checked at the end, and anything left is put right one press at a time. Not near a joint \
                  limit, as the path between the presses is not checked.",
             );
-            ui.label("Joint speeds, for how long a press takes:");
-            ui.horizontal_wrapped(|ui| {
-                for (i, v) in s.joint_speeds.iter_mut().enumerate() {
-                    ui.label(format!("J{}", i + 1));
-                    ui.add(egui::DragValue::new(v).range(1.0..=360.0).speed(0.5).suffix("°/s"));
+            ui.label(
+                RichText::new(
+                    "How long a press takes comes from the robot controller's limits: J1 3.6°/s, J2 2.8°/s, J3 3°/s, \
+                     J4 and J5 13.75°/s, J6 15.5°/s, with their accelerations, and 0.3 m/s and 15°/s for the tool.",
+                )
+                .color(MUTED)
+                .size(12.0),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Least time between presses");
+                ui.add(egui::DragValue::new(&mut s.press_gap).range(0.3..=5.0).speed(0.01).suffix(" s")).on_hover_text(
+                    "The bot leaves out a press that comes sooner than this after the last. Press for me, pressing \
+                     ahead and the controller keep to it.",
+                );
+                if core.gap_test.is_some() {
+                    if ui.button("Stop measuring").clicked() {
+                        core.stop_gap_test();
+                    }
+                } else if ui
+                    .add_enabled(!core.guide.active(), egui::Button::new("Measure"))
+                    .on_hover_text(
+                        "Moves the robot: X+ and then Y+ a set time later, and back with X− and Y−, with less time \
+                         between them each try, until the bot leaves the second press out. Needs the panel's step \
+                         size at 1 in or 0.25 in, and room for one step in +X and +Y.",
+                    )
+                    .clicked()
+                {
+                    core.start_gap_test(clock());
                 }
             });
-            let (ratio, n) = core.guide.times.learnt();
-            let text = if n == 0 {
-                "Until a move is timed on the stream, presses are given half as long again.".to_owned()
-            } else {
-                format!("Moves seen: {n}. They take {ratio:.2} times as long as these speeds say.")
-            };
-            ui.label(RichText::new(text).color(MUTED).size(12.0));
+            if let Some(t) = &core.gap_test {
+                ui.colored_label(YELLOW, format!("Measuring: {}", t.banner));
+            }
         });
 
         card(ui, "Joint limits", |ui| {
@@ -4022,6 +4044,10 @@ impl eframe::App for App {
             || self.tab == Tab::Setup
             || self.cfg.camera_view
             || self.ai_waits.is_some() && self.cfg.settings.ai_look;
+        if let Some(gap) = core.measured_gap.take() {
+            self.cfg.settings.press_gap = gap;
+        }
+        core.window_focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
         core.settings = self.cfg.settings.clone();
         core.listen(self.cfg.settings.bridge_port, now);
         core.set_pad_config(&self.cfg.pad);
