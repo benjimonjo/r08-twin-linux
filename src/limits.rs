@@ -92,7 +92,7 @@ impl Plan {
 }
 
 /// The joint angles at `pose` when coming from `q`, without jumping to another way of reaching it.
-fn follow(pose: &Pose, q: &Joints) -> Option<Joints> {
+pub fn follow(pose: &Pose, q: &Joints) -> Option<Joints> {
     let mut seed = *q;
     for i in [3, 5] {
         seed[i] = wrap180(seed[i].to_degrees()).to_radians();

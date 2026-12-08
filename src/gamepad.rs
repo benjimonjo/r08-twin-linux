@@ -354,6 +354,13 @@ impl PadLogic {
 
     /// `ready`: a panel button may be pressed now.
     pub fn update(&mut self, s: &PadState, c: &PadConfig, ready: bool, now: f64) -> PadOutput {
+        self.update_timed(s, c, ready, &[f64::NEG_INFINITY; 6], now)
+    }
+
+    /// The same, where `free` says when the robot should be done with the last press on each axis. A held axis is only
+    /// pressed again from then on, and of the held axes that are free, the one free the longest goes first, so that
+    /// they take turns as their moves end.
+    pub fn update_timed(&mut self, s: &PadState, c: &PadConfig, ready: bool, free: &[f64; 6], now: f64) -> PadOutput {
         let bound = || c.buttons.iter().map(|(i, d)| (*i, *d)).filter(|(i, _)| s.family.has(*i));
         let down: BTreeSet<Input> = bound().map(|(i, _)| i).filter(|i| s.pressed(*i)).collect();
         let holds = |d: Does| down.iter().any(|i| c.button(*i) == d);
@@ -430,8 +437,11 @@ impl PadLogic {
         if ready {
             // Step first: the user pressed it because the next jog should use the new size.
             out.press = self.step.take().map(|(b, _)| b.to_owned()).or_else(|| {
-                let a = (0..6).max_by(|a, b| out.jog[*a].abs().total_cmp(&out.jog[*b].abs()))?;
-                (out.jog[a] != 0.0).then(|| format!("{}{}", AXES[a], if out.jog[a] > 0.0 { "+" } else { "-" }))
+                let pushed = |a: &usize| out.jog[*a].abs();
+                let a = (0..6)
+                    .filter(|a| out.jog[*a] != 0.0 && free[*a] <= now)
+                    .min_by(|a, b| free[*a].total_cmp(&free[*b]).then(pushed(b).total_cmp(&pushed(a))))?;
+                Some(format!("{}{}", AXES[a], if out.jog[a] > 0.0 { "+" } else { "-" }))
             });
         }
         out
@@ -626,6 +636,33 @@ mod tests {
         assert_eq!((o.abort, o.press, o.jog), (true, None, [0.0; 6]));
         let o = l.update(&pad(UP, &[Input::Start]), &c, true, 0.3);
         assert_eq!((o.abort, o.press), (false, None));
+    }
+
+    #[test]
+    fn held_axes_take_turns_and_each_waits_for_its_last_move() {
+        let (c, mut l) = (cfg(), PadLogic::default());
+        l.update(&pad(REST, &[]), &c, true, 0.0);
+        // Both left stick directions: two axes. The first takes 5 s a press, the second 2 s.
+        let both = [1.0, 1.0, 0.0, 0.0];
+        let o = l.update(&pad(both, &[]), &c, false, 0.0);
+        let axes: Vec<usize> = (0..6).filter(|a| o.jog[*a] != 0.0).collect();
+        assert_eq!(axes.len(), 2);
+        let took = |a: usize| if a == axes[0] { 5.0 } else { 2.0 };
+        let (mut free, mut last, mut sent) = ([f64::NEG_INFINITY; 6], f64::NEG_INFINITY, vec![]);
+        for i in 0..=200 {
+            let now = i as f64 * 0.05;
+            let o = l.update_timed(&pad(both, &[]), &c, now - last >= 1.1, &free, now);
+            if let Some(b) = o.press {
+                let a = AXES.iter().position(|x| *x == &b[..b.len() - 1]).unwrap();
+                assert!(now >= free[a] && now - last >= 1.1, "{b} at {now}");
+                (free[a], last) = (now + took(a), now);
+                sent.push((a, now));
+            }
+        }
+        // The slow axis at 0, 5 and 10 s; the quick one in between: 1.1, 3.1, 6.1 (5 s was taken) and about 8.1 s.
+        let count = |a| sent.iter().filter(|(x, _)| *x == a).count();
+        assert_eq!((count(axes[0]), count(axes[1])), (3, 4), "{sent:?}");
+        assert!(sent.windows(2).all(|w| w[1].1 - w[0].1 >= 1.1 - 1e-9), "{sent:?}");
     }
 
     #[test]

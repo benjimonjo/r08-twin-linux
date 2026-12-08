@@ -28,6 +28,27 @@ pub fn wrap180(a: f64) -> f64 {
     (a + 180.0).rem_euclid(360.0) - 180.0
 }
 
+/// Xa, Ya and Za only tell the tool's direction together: a turn on the panel changes the read-out of the others too.
+/// So a target that gives some of them keeps the others at what they are at `pose`, rather than at whatever they come to
+/// on the way. The read-out keeps Ya within ±90°, so a target beyond that is written the read-out's way, which is the
+/// same direction: Xa and Za half a turn round.
+pub fn whole_orientation(mut t: Target, pose: Option<&Pose>) -> Target {
+    if let Some(p) = pose.filter(|_| t[3..].iter().any(Option::is_some)) {
+        for i in 3..6 {
+            t[i] = t[i].or(Some(p[i]));
+        }
+    }
+    if let [Some(xa), Some(ya), Some(za)] = t[3..] {
+        let ya = wrap180(ya);
+        if ya.abs() > 90.0 {
+            t[3] = Some(wrap180(xa + 180.0));
+            t[4] = Some(180.0f64.copysign(ya) - ya);
+            t[5] = Some(wrap180(za + 180.0));
+        }
+    }
+    t
+}
+
 /// Signed change from `from` to `to` on one axis, taking the short way round for angles.
 pub fn axis_delta(axis: usize, from: f64, to: f64) -> f64 {
     if axis < 3 { to - from } else { wrap180(to - from) }
@@ -83,6 +104,11 @@ pub struct Settings {
     pub auto_update: bool,
     /// AI tools connected through `r08-twin --mcp` may move the robot.
     pub mcp_moves: bool,
+    /// "Press for me" sends the presses of its first plan one after another, each when the robot should be done with
+    /// the one before on that axis, without waiting to see it on the stream. Corrections after that go one at a time.
+    pub press_ahead: bool,
+    /// How fast each joint turns (deg/s), for how long a press takes. Corrected by what is seen.
+    pub joint_speeds: [f64; 6],
 }
 
 impl Default for Settings {
@@ -114,6 +140,31 @@ impl Default for Settings {
             check_updates: true,
             auto_update: false,
             mcp_moves: false,
+            press_ahead: true,
+            joint_speeds: crate::timing::JOINT_SPEEDS,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::Rotation3;
+
+    fn rot(xa: f64, ya: f64, za: f64) -> Rotation3<f64> {
+        Rotation3::from_euler_angles(xa.to_radians(), ya.to_radians(), za.to_radians())
+    }
+
+    #[test]
+    fn a_target_keeps_the_angles_it_does_not_give_and_is_written_as_the_read_out_writes_it() {
+        let pose = [69.1, 4.8, 42.9, 135.0, -23.0, 122.0];
+        let t = whole_orientation([None, None, None, Some(31.0), Some(-96.0), None], Some(&pose));
+        assert_eq!(t[..3], [None; 3]);
+        let [xa, ya, za] = [t[3].unwrap(), t[4].unwrap(), t[5].unwrap()];
+        assert!((ya - -84.0).abs() < 1e-9 && (xa - -149.0).abs() < 1e-9 && (za - -58.0).abs() < 1e-9, "{t:?}");
+        assert!(rot(xa, ya, za).angle_to(&rot(31.0, -96.0, 122.0)) < 1e-9);
+        // Positions alone stay as they are.
+        let only_x = [Some(1.0), None, None, None, None, None];
+        assert_eq!(whole_orientation(only_x, Some(&pose)), only_x);
     }
 }

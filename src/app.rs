@@ -531,7 +531,13 @@ impl App {
             }
             t[i] = Some(if i < 3 { v } else { wrap180(v) });
         }
-        Ok(t)
+        Ok(whole_orientation(t, pose.as_ref()))
+    }
+
+    /// A relative target, and angles left to keep, follow the pose. Once a move to it starts, it is where the move goes:
+    /// show that, so that it stays put while the robot gets there instead of running ahead.
+    fn hold_target(&mut self, t: &Target) {
+        self.set_fields(t);
     }
 
     fn set_fields(&mut self, t: &Target) {
@@ -773,15 +779,21 @@ impl App {
                 ui.selectable_value(&mut c.mode, PadMode::Target, "moves the target only")
                     .on_hover_text("Nothing is sent to the robot until you start the move yourself");
                 ui.selectable_value(&mut c.mode, PadMode::Press, "presses the panel").on_hover_text(
-                    "Moves the robot: one panel press at a time for as long as a stick or button is held",
+                    "Moves the robot: panel presses for as long as a stick or button is held, each axis again once \
+                     its last move should be done",
                 );
                 ui.separator();
                 ui.label("Stick threshold");
                 ui.add(egui::DragValue::new(&mut c.threshold).range(0.1..=0.95).speed(0.01));
                 ui.add_enabled_ui(c.mode == PadMode::Press, |ui| {
-                    ui.label("Repeat every");
+                    ui.label("Presses at least");
                     ui.add(egui::DragValue::new(&mut c.repeat).range(1.1..=10.0).speed(0.02).suffix(" s"))
-                        .on_hover_text("The bot ignores presses that come faster than about one per second");
+                        .on_hover_text(
+                            "The bot ignores presses that come faster than about one per second. A held axis is \
+                             pressed again only once the robot should be done with its last press, from the joint \
+                             speeds; several held axes take turns.",
+                        );
+                    ui.label("apart");
                     ui.checkbox(&mut c.wait_idle, "Wait for the robot to stop");
                 });
             });
@@ -1101,13 +1113,17 @@ impl App {
                     .on_hover_text("Shows the next button; you press it")
                     .clicked()
                 {
-                    core.start_job(*target.as_ref().unwrap(), Mode::Assist);
+                    let t = *target.as_ref().unwrap();
+                    self.hold_target(&t);
+                    core.start_job(t, Mode::Assist);
                 }
                 let again = core.vote_asked(clock());
                 let label = if again { primary("Yes, press for me") } else { egui::Button::new("Press for me") };
                 let auto = ui.add_enabled(ready && blocker.is_none(), label);
                 if auto.on_hover_text("Presses the panel buttons itself and checks every move").clicked() {
-                    core.go(*target.as_ref().unwrap(), clock());
+                    let t = *target.as_ref().unwrap();
+                    self.hold_target(&t);
+                    core.go(t, clock());
                 }
             });
             if let (Some(_), None) = (role_blocker, blocker) {
@@ -2692,6 +2708,30 @@ impl App {
             );
         });
 
+        card(ui, "Press for me", |ui| {
+            let s = &mut self.cfg.settings;
+            ui.checkbox(&mut s.press_ahead, "Press ahead, without waiting to see each press").on_hover_text(
+                "The robot moves several axes at once. The first plan of a job is then pressed as fast as the bot takes \
+                 presses, each one only once the robot should be done with the last press on the same axis. The \
+                 pose is checked at the end, and anything left is put right one press at a time. Not near a joint \
+                 limit, as the path between the presses is not checked.",
+            );
+            ui.label("Joint speeds, for how long a press takes:");
+            ui.horizontal_wrapped(|ui| {
+                for (i, v) in s.joint_speeds.iter_mut().enumerate() {
+                    ui.label(format!("J{}", i + 1));
+                    ui.add(egui::DragValue::new(v).range(1.0..=360.0).speed(0.5).suffix("°/s"));
+                }
+            });
+            let (ratio, n) = core.guide.times.learnt();
+            let text = if n == 0 {
+                "Until a move is timed on the stream, presses are given half as long again.".to_owned()
+            } else {
+                format!("Moves seen: {n}. They take {ratio:.2} times as long as these speeds say.")
+            };
+            ui.label(RichText::new(text).color(MUTED).size(12.0));
+        });
+
         card(ui, "Joint limits", |ui| {
             let s = &mut self.cfg.settings;
             ui.checkbox(&mut s.limit_stop, "Keep planned moves away from the joint limits").on_hover_text(
@@ -3938,7 +3978,12 @@ impl eframe::App for App {
         let target = self.target(pose);
         self.update_ghost(pose, &target);
         match core.pad.go.take() {
-            Some(t) if recent(Some(t)) => core.pad_go(&target, clock()),
+            Some(t) if recent(Some(t)) => {
+                if let Ok(t) = &target {
+                    self.hold_target(t);
+                }
+                core.pad_go(&target, clock());
+            }
             Some(_) => core.log(Level::Warn, "Controller: move not started, because this window was hidden."),
             None => {}
         }

@@ -11,8 +11,10 @@ use crate::kinematics::{IkSolution, Joints, pose_to_target, solve_ik};
 use crate::latency::{self, Latency};
 use crate::limits::{self, Near};
 use crate::panel::moves_robot;
+use crate::planner::Press;
 use crate::reader::{Observation, Region, TableReader};
 use crate::sim::Sim;
+use crate::timing::joint_moves;
 use crate::votes;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -65,6 +67,8 @@ pub struct Core {
     pub pad_cfg: PadConfig,
     /// The controller's jog inputs must be let go before they count again.
     pad_stop: bool,
+    /// When the robot should be done with the controller's last press on each axis.
+    pub pad_free: [f64; 6],
     last_press: f64,
     /// When the press that the plugin has not answered yet was sent.
     unanswered: Option<f64>,
@@ -107,6 +111,7 @@ impl Core {
             pad: Pad::default(),
             pad_cfg: PadConfig::default(),
             pad_stop: false,
+            pad_free: [f64::NEG_INFINITY; 6],
             last_press: f64::NEG_INFINITY,
             unanswered: None,
             events: Vec::new(),
@@ -160,7 +165,9 @@ impl Core {
             self.latency.cancel();
         } else if self.obs.fresh(now) && moves_robot(button) {
             let wait = self.motion_wait();
-            if latency::visible(button, self.guide.panel.level, self.obs.has_banner) {
+            // Pressed ahead, the robot is busy with earlier presses that the stream does not show yet, so the first sign
+            // of movement is not this press's.
+            if latency::visible(button, self.guide.panel.level, self.obs.has_banner) && !self.guide.pressing_ahead() {
                 self.latency.pressed(now, &self.obs, wait);
             } else {
                 self.latency.pressed_unseen(now, wait);
@@ -445,10 +452,19 @@ impl Core {
         self.log(Level::Warn, format!("Controller: move not started. {why}"));
     }
 
+    /// The axis that a jog button moves, and how long the robot should take for it from where it is (s).
+    pub fn press_time(&self, button: &str) -> Option<(usize, f64)> {
+        let (name, sign) = button.split_at(button.len().checked_sub(1)?);
+        let axis = crate::common::AXES.iter().position(|a| *a == name)?;
+        let press = Press::Jog { axis, positive: sign == "+", level: self.guide.panel.level };
+        let moved = self.obs.pose.and_then(|p| joint_moves(&p, self.guide.joints.as_ref(), &[press])[0]);
+        Some((axis, self.guide.times.estimate(&press, moved.as_ref(), &self.settings)))
+    }
+
     /// May the controller press a panel button now?
     fn pad_ready(&self, now: f64) -> bool {
         let answered = self.unanswered.is_none_or(|t| now - t > PRESS_REPLY_TIMEOUT);
-        // The plugin refuses presses less than a second apart.
+        // The plugin refuses presses less than a second apart. Each axis also waits for its last move: `pad_free`.
         let interval = self.pad_cfg.repeat.max(1.1);
         answered && now - self.last_press >= interval && !(self.pad_cfg.wait_idle && self.moving(now))
     }
@@ -460,9 +476,10 @@ impl Core {
             if std::mem::take(&mut self.pad_stop) {
                 logic.disarm();
             }
-            let out = logic.update(s, &self.pad_cfg, self.pad_ready(now), now);
+            let out = logic.update_timed(s, &self.pad_cfg, self.pad_ready(now), &self.pad_free, now);
             if out.abort {
                 (self.pad.clear, self.pad.go) = (None, None);
+                self.pad_free = [f64::NEG_INFINITY; 6];
                 self.abort();
             } else if out.pause && self.guide.active() {
                 self.toggle_pause();
@@ -473,7 +490,12 @@ impl Core {
                         self.log(Level::Warn, format!("Controller: {why}"));
                         self.pad_stop = true;
                     }
-                    None => self.send(b),
+                    None => {
+                        if let Some((axis, took)) = self.press_time(b) {
+                            self.pad_free[axis] = now + took;
+                        }
+                        self.send(b);
+                    }
                 }
             }
             if out.clear {

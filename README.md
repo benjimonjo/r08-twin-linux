@@ -104,6 +104,19 @@ writes; delete those to undo it.
    - **Press for me**: the app presses the buttons. It stops if a press has no effect, a move goes the wrong way, the
      numbers become unreadable, Discord disconnects, or you press a jog button yourself.
 
+The robot moves several axes at once, so **Press for me** does not wait to see each press of its first plan on the stream. It
+sends them as fast as the bot takes presses, and a press on an axis only once the robot should be done with the last one on that
+axis. How long that is comes from the joints the press turns, at the controller's joint speeds and accelerations (the
+speeds are in the settings), and from the controller's 0.3 m/s and 15°/s for the tool, corrected by how long moves are seen to
+take: from the first to the last MOVING on the banner. The Log gives the time the robot should be moving for the
+whole plan. Once the stream has caught up, the pose is checked, and whatever is left is put right one checked press at a time.
+Near a joint limit, and with **Press ahead** turned off in the settings, every press is checked before the next.
+
+Xa, Ya and Za only give the tool's direction together: turning one on the panel changes the read-out of the others too. So
+when a target gives some of the angles, the ones left empty are filled in with what they are when the move starts, and stay
+that. The read-out keeps Ya between −90° and +90°, so a target beyond that, such as Ya −96°, is written the way the read-out
+will show the same direction (Xa and Za half a turn round, Ya −84°).
+
 While a job runs, **Pause** (Space) presses nothing more until **Resume**; a move that was already sent still finishes. Resume
 plans again from where the robot is, so you may jog it by hand while paused. **Cancel** ends the job. A controller button can be
 bound to "Pause / resume". When something goes wrong the job does not end but pauses with the reason in red, so that you can
@@ -129,7 +142,8 @@ press once more, as it may have got lost. If the turn is still refused, the app 
 the other axes first, if they still have to move, and tries the turn from there. Then it looks, with the model and the
 controller's limits, for a place up to 12 in sideways and 18 in up where the arm has the most room to its joint limits
 before and after the turn, away from where it was refused: it goes there, turns, and goes on to the target. Smaller steps
-are not tried, as it is where the arm is that counts. Each refusal is logged with where it was and the model's joint
+are not tried, as it is where the arm is that counts. A turn refused with 2° or less still to go (or twice the angle tolerance, if that is
+more) is left as it is instead: the move ends there and the Log says how far off. Each refusal is logged with where it was and the model's joint
 angles, to compare with the controller's limits. Only when the turn is refused in three such places, or turns are refused
 six times in one job, does the job stop. In **Guide me** you are first asked to press the button
 again, in case the click was missed. Refused moves of X, Y or Z still stop the job.
@@ -399,9 +413,11 @@ Xbox, Switch Pro) and lights up what you press; click the box next to an input t
 follows the controller you are using.
 
 - **Moves the target only** (default): the sticks move the target pose in the window. Press the right stick to start the move.
-- **Presses the panel**: the sticks move the robot, one panel press at a time while you hold them, at most one every
-  1.1 s. If several directions are held, the strongest one counts. Nothing is queued: let go and no more presses are sent,
-  but a press that was already sent still finishes unless you abort.
+- **Presses the panel**: the sticks move the robot with panel presses while you hold them, one at a time and at most one
+  every 1.1 s (or the time set). An axis is pressed again only once the robot should be done with its last press: the app
+  works that out from the joints the press turns, at the joint speeds in the settings, as **Press for me** does. If several
+  axes are held, they take turns in between: whichever axis has been free the longest goes next. Nothing is queued: let go
+  and no more presses are sent, but a press that was already sent still finishes unless you abort.
 
 By default the left stick moves X and Y, and the right stick moves Z (↕) and turns Za (↔). The shape buttons (A, B, X and Y on
 other controllers) turn Xa and Ya. L1 makes the sticks move the 3D view and R1 makes them turn the tool. The triggers zoom, D-pad up/down changes
@@ -446,6 +462,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `limits.rs` | Joint limits: warnings, and plans that stay away from them |
 | `mcp.rs` | The MCP server for AI clients, and the app's side of it |
 | `latency.rs` | Measures the stream's delay, and how long to wait because of it |
+| `timing.rs` | How long the robot takes for a press, from the joints it turns and from moves it was seen to make |
 | `guide.rs` | Carries out a plan and verifies it. No I/O |
 | `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |
 | `chat.rs` | Chat from Discord, and positions named in it |

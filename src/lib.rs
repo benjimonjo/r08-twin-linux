@@ -33,6 +33,7 @@ pub mod render;
 pub mod routes;
 pub mod sequence;
 pub mod sim;
+pub mod timing;
 pub mod update;
 pub mod votes;
 pub mod x11;

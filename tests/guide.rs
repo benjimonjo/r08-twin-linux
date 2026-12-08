@@ -18,6 +18,8 @@ struct Rig {
     now: f64,
     events: Vec<Event>,
     pressed: Vec<String>,
+    /// When each of `pressed` was pressed.
+    press_times: Vec<f64>,
     log: String,
     /// The stream shows everything this much later.
     delay: f64,
@@ -44,6 +46,7 @@ impl Rig {
             now: 10.0,
             events: vec![],
             pressed: vec![],
+            press_times: vec![],
             log: String::new(),
             delay: 0.0,
             banner: true,
@@ -55,6 +58,8 @@ impl Rig {
             drop: None,
             refuse: None,
         };
+        // Most tests are about checking each press; pressing ahead has tests of its own.
+        rig.s.press_ahead = false;
         rig.sim.tick(rig.now, &mut rig.obs);
         rig
     }
@@ -72,6 +77,7 @@ impl Rig {
             self.sim.press(b);
         }
         self.pressed.push(b.into());
+        self.press_times.push(self.now);
     }
     fn handle(&mut self, actions: Vec<Action>) {
         for a in actions {
@@ -93,7 +99,12 @@ impl Rig {
             if let Event::UserClick(b) | Event::PressResult { button: b, error: None } = e
                 && visible(b, self.guide.panel.level, self.obs.has_banner)
             {
-                self.latency.pressed(self.now, &self.obs, self.latency.wait());
+                // As the core does.
+                if self.guide.pressing_ahead() {
+                    self.latency.pressed_unseen(self.now, self.latency.wait());
+                } else {
+                    self.latency.pressed(self.now, &self.obs, self.latency.wait());
+                }
             }
         }
         self.latency.tick(self.now, &self.obs);
@@ -579,6 +590,22 @@ fn a_turn_refused_here_is_made_where_the_arm_has_room() {
 }
 
 #[test]
+fn the_last_degree_of_a_refused_turn_is_left_rather_than_moving_away() {
+    for mode in [Mode::Auto, Mode::Assist] {
+        let mut r = Rig::new();
+        // Only the very end of the turn is refused.
+        r.refuse = Some(Box::new(|b, _, p| b == "Za+" && p[5] > 28.5));
+        r.start([None, None, None, None, None, Some(30.0)], mode);
+        r.run();
+        let case = format!("{mode:?}\n{}", r.log);
+        assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+        assert!(!r.log.contains("Turning where the arm has more room"), "it does not move away\n{case}");
+        assert!(r.log.contains("Leaving Za"), "and says what it left\n{case}");
+        assert!(r.sim.error_to(&[60.0, 0.0, -18.0, 180.0, -3.0, 30.0]) <= 2.0, "close to the target\n{case}");
+    }
+}
+
+#[test]
 fn a_turn_refused_down_low_is_made_elsewhere() {
     for mode in [Mode::Auto, Mode::Assist] {
         let mut r = Rig::new();
@@ -628,4 +655,79 @@ fn a_refusal_is_seen_at_once_from_the_banner() {
             }
         }
     }
+}
+
+/// The time from the start of the job to its end, and the rig.
+fn timed(delay: f64, ahead: bool, prepare: impl Fn(&mut Rig)) -> (f64, Rig) {
+    let mut r = Rig::lagging(delay, true);
+    r.s.press_ahead = ahead;
+    prepare(&mut r);
+    let t0 = r.now;
+    r.start(target(), Mode::Auto);
+    r.run();
+    (r.now - t0, r)
+}
+
+#[test]
+fn pressing_ahead_reaches_the_target_sooner_on_a_late_stream() {
+    let (careful, c) = timed(4.0, false, |_| {});
+    let (ahead, r) = timed(4.0, true, |_| {});
+    for r in [&c, &r] {
+        assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
+        assert!(r.sim.error_to(&GOAL) <= 1.0, "{}", r.log);
+    }
+    assert!(r.log.contains("sent without waiting"), "{}", r.log);
+    assert!(!r.log.contains("Re-planned"), "{}", r.log);
+    assert!(ahead < careful * 0.6, "ahead {ahead:.0} s, careful {careful:.0} s\n{}", r.log);
+}
+
+#[test]
+fn pressing_ahead_waits_for_the_last_press_on_the_same_axis_and_for_the_bot() {
+    let (_, r) = timed(4.0, true, |_| {});
+    let jogs: Vec<(usize, f64)> = r
+        .pressed
+        .iter()
+        .zip(&r.press_times)
+        .filter(|(b, _)| !b.starts_with("Step"))
+        .map(|(b, t)| (["X", "Y", "Z", "Xa", "Ya", "Za"].iter().position(|a| *a == &b[..b.len() - 1]).unwrap(), *t))
+        .collect();
+    for w in r.press_times.windows(2) {
+        assert!(w[1] - w[0] >= 1.1 - 1e-9, "{:?}", r.press_times);
+    }
+    // Different axes go at the bot's pace; the same axis only once the robot should be done with the last press, which
+    // for a long one is well after the bot would take it.
+    let gaps: Vec<f64> = jogs.windows(2).filter(|w| w[0].0 == w[1].0).map(|w| w[1].1 - w[0].1).collect();
+    assert!(gaps.iter().any(|g| *g > 2.0), "{gaps:?}\n{}", r.log);
+    assert!(jogs.windows(2).any(|w| w[0].0 != w[1].0 && w[1].1 - w[0].1 < 1.2), "{jogs:?}");
+}
+
+#[test]
+fn a_press_lost_while_pressing_ahead_is_put_right_one_press_at_a_time() {
+    let (_, r) = timed(2.0, true, |r| r.drop = Some("X-"));
+    assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
+    assert!(r.sim.error_to(&GOAL) <= 1.0, "{}", r.log);
+    let replanned = r.log.find("Re-planned").expect("the lost press is noticed");
+    assert!(!r.log[replanned..].contains("without waiting"), "{}", r.log);
+}
+
+#[test]
+fn seen_moves_teach_how_long_a_press_takes() {
+    let mut r = Rig::lagging(1.0, true);
+    assert_eq!(r.guide.times.learnt().1, 0);
+    r.start(target(), Mode::Assist);
+    r.run();
+    let (ratio, n) = r.guide.times.learnt();
+    assert!(n >= 2, "{}", r.log);
+    // Without the model, the guide takes 15°/s and 2 in/s for the panel's axes; the simulated robot is faster.
+    assert!(ratio < 1.0, "{ratio}");
+}
+
+#[test]
+fn assist_and_moves_near_a_limit_wait_for_each_press() {
+    let mut r = Rig::new();
+    r.s.press_ahead = true;
+    r.start(target(), Mode::Assist);
+    r.run();
+    assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
+    assert!(!r.log.contains("without waiting"), "{}", r.log);
 }

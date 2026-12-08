@@ -4,13 +4,18 @@
 //! plugin clicks it. Either way the next press only comes after the robot did what the last one should have done;
 //! unexpected moves lead to a new plan. Auto mode is stricter: anything it cannot explain stops the job.
 //!
+//! With [`Settings::press_ahead`], auto mode sends the presses of its first plan without waiting to see each one: the
+//! robot moves several axes at once, so a press goes as soon as the bot takes one and the robot should be done with the
+//! last press on the same axis, by [`MoveTimes`]. The final check then plans the rest, one press at a time.
+//!
 //! No I/O here: [`Guide::tick`] gets observations and panel events and returns [`Action`]s.
-use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis};
+use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis, whole_orientation};
 use crate::kinematics::Joints;
 use crate::latency::{UNMEASURED, visible};
 use crate::limits;
 use crate::planner::{Press, describe_plan, fmt_step, read_res, shows, step_value};
 use crate::reader::Observation;
+use crate::timing::{JointMove, MoveTimes, joint_moves};
 
 const MAX_RETRIES: u32 = 2;
 const MAX_ROUNDS: u32 = 8;
@@ -32,6 +37,8 @@ const LOST_MAX: f64 = 30.0;
 const MAX_REFUSALS: u32 = 6;
 /// Places tried for a refused turn before giving up.
 const MAX_PLACES: usize = 3;
+/// A refused turn with at most this much left (degrees, or twice the angle tolerance) is left as it is.
+const NEAR_ENOUGH_DEG: f64 = 2.0;
 /// A refused move shows MOVING for about a second and then IDLE again, with the same numbers. This long after that IDLE,
 /// a move that went through would show in the numbers.
 const REFUSED_IDLE: f64 = 1.0;
@@ -147,6 +154,17 @@ pub struct Guide {
     /// Since when a step press is believed done that the panel text did not show yet. Until it does, the text is
     /// from before that press.
     step_unconfirmed: Option<f64>,
+    /// How long presses take the robot.
+    pub times: MoveTimes,
+    /// The presses of this plan go without waiting to see each one.
+    ahead: bool,
+    /// What each press of the plan does to the joints.
+    moves: Vec<Option<JointMove>>,
+    /// When the robot should be done with the last press sent on each axis, and with all of them.
+    axis_done: [f64; 6],
+    all_done: f64,
+    /// When the stream first showed the robot moving for the press being checked.
+    moving_from: Option<f64>,
     out: Vec<Action>,
 }
 
@@ -187,6 +205,12 @@ impl Guide {
             step_seen: None,
             step_late: None,
             step_unconfirmed: None,
+            times: MoveTimes::default(),
+            ahead: false,
+            moves: Vec::new(),
+            axis_done: [f64::NEG_INFINITY; 6],
+            all_done: f64::NEG_INFINITY,
+            moving_from: None,
             out: Vec::new(),
         }
     }
@@ -204,6 +228,11 @@ impl Guide {
     }
     pub fn paused(&self) -> bool {
         self.active() && self.paused
+    }
+
+    /// Are the presses going without waiting to see each one?
+    pub fn pressing_ahead(&self) -> bool {
+        self.active() && self.ahead
     }
 
     /// Paused, and the last press is done: nothing is happening.
@@ -248,7 +277,42 @@ impl Guide {
         (self.state == State::Aim && self.mode == Mode::Assist && !self.paused).then(|| self.plan[self.index].button())
     }
 
+    /// How long the robot should take for press `i` of the plan (s).
+    fn estimate(&self, i: usize, s: &Settings) -> f64 {
+        self.times.estimate(&self.plan[i], self.moves.get(i).copied().flatten().as_ref(), s)
+    }
+
+    /// How long the robot should be moving for the whole plan (s): one press after another, or, pressing ahead, as
+    /// the presses would be sent.
+    fn moving_time(&self, s: &Settings) -> f64 {
+        if !self.ahead {
+            return (0..self.plan.len()).map(|i| self.estimate(i, s)).sum();
+        }
+        let (mut t, mut sent, mut axis_done, mut all_done) = (0.0, f64::NEG_INFINITY, [0.0f64; 6], 0.0f64);
+        for i in 0..self.plan.len() {
+            t = self.ready_at(i, sent, &axis_done, all_done).max(t);
+            sent = t;
+            let done = t + self.estimate(i, s);
+            if let Press::Jog { axis, .. } = self.plan[i] {
+                axis_done[axis] = done;
+            }
+            all_done = all_done.max(done);
+        }
+        all_done
+    }
+
+    /// When press `i` may go, pressing ahead: the bot takes it, and the robot is done with the last press on its axis.
+    /// A step press waits for all of them, as the robot may read the step size when it starts a move.
+    fn ready_at(&self, i: usize, last: f64, axis_done: &[f64; 6], all_done: f64) -> f64 {
+        let free = match self.plan[i] {
+            Press::Jog { axis, .. } => axis_done[axis],
+            Press::Step { .. } => all_done,
+        };
+        (last + PRESS_INTERVAL).max(free)
+    }
+
     pub fn start(&mut self, target: Target, mode: Mode, obs: &Observation, s: &Settings, now: f64) -> Vec<Action> {
+        let target = whole_orientation(target, obs.pose.as_ref());
         if self.active() {
             self.log(Level::Warn, "A job is already running. Stop it first.");
         } else if let Some(pose) = obs.pose.filter(|_| obs.fresh(now)) {
@@ -262,8 +326,13 @@ impl Guide {
                 return std::mem::take(&mut self.out);
             }
             self.warn_of_limits(&plan, s);
+            // Moving several axes at once leaves the path between the presses unchecked, so not near a limit.
+            let jogs = plan.presses.iter().filter(|p| matches!(p, Press::Jog { .. })).count();
+            self.ahead = mode == Mode::Auto && s.press_ahead && jogs > 1 && plan.warning(s).is_none();
+            self.moves = joint_moves(&pose, self.joints.as_ref(), &plan.presses);
             self.plan = plan.presses;
             (self.target, self.mode, self.t_start) = (target, mode, now);
+            (self.axis_done, self.all_done) = ([f64::NEG_INFINITY; 6], f64::NEG_INFINITY);
             (self.index, self.rounds, self.presses, self.retries) = (0, 0, 0, 0);
             (self.lost, self.blind, self.paused, self.resumed) = (None, 0.0, false, false);
             (self.postponed, self.was_postponed, self.refusals) = (None, [false; 6], 0);
@@ -272,7 +341,13 @@ impl Guide {
             self.refused_at.clear();
             // The first click can come before the next look at the numbers.
             (self.before, self.seq_before) = (pose, obs.seq);
-            let text = format!("Started: {} presses   {}", self.plan.len(), describe_plan(&self.plan));
+            let how = if self.ahead { ", sent without waiting for each," } else { "" };
+            let text = format!(
+                "Started: {} presses{how} about {:.0} s of moving   {}",
+                self.plan.len(),
+                self.moving_time(s),
+                describe_plan(&self.plan)
+            );
             self.log(Level::Info, text);
             self.next(now);
         } else {
@@ -346,7 +421,7 @@ impl Guide {
                         Level::Warn,
                     );
                 } else if self.state == State::Aim && !self.paused && *b == self.plan[self.index].button() {
-                    self.pressed(now);
+                    self.pressed(now, s);
                 } else if self.paused || matches!(self.state, State::Aim | State::CatchUp | State::Wrong) {
                     self.log(Level::Warn, format!("You pressed {b}; re-planning from where the robot ends up."));
                     self.panel.level = level.unwrap_or(self.panel.level);
@@ -370,7 +445,7 @@ impl Guide {
                     return;
                 }
                 match error {
-                    None => self.pressed(now),
+                    None => self.pressed(now, s),
                     Some(e) => self.fail(&format!("Could not press {button}: {e}")),
                 }
             }
@@ -391,16 +466,44 @@ impl Guide {
         })
     }
 
-    fn pressed(&mut self, now: f64) {
+    fn pressed(&mut self, now: f64, s: &Settings) {
         self.presses += 1;
         if self.presses > MAX_PRESSES {
             return self.fail("Stopped after too many presses; something is not responding as expected.");
+        }
+        self.moving_from = None;
+        if self.ahead {
+            return self.pressed_ahead(now, s);
         }
         (self.state, self.t_press, self.last_press) = (State::After, now, now);
         self.blind = 0.0;
         self.wait = self.motion_wait;
         self.out.push(Action::ClearHighlight);
         self.banner = ("Checking…".into(), format!("waiting for the robot after {}", self.plan[self.index].button()));
+    }
+
+    /// A press of a plan that goes without waiting went through: on to the next, or wait for all of them to finish.
+    fn pressed_ahead(&mut self, now: f64, s: &Settings) {
+        self.last_press = now;
+        let done = now + self.estimate(self.index, s);
+        match self.plan[self.index] {
+            Press::Jog { axis, .. } => self.axis_done[axis] = done,
+            Press::Step { level, .. } => {
+                self.panel.level = level;
+                self.step_unconfirmed = Some(now);
+            }
+        }
+        self.all_done = self.all_done.max(done);
+        // Until then the stream does not show where these presses leave the robot.
+        self.unseen_until = self.all_done + self.motion_wait;
+        self.index += 1;
+        if self.index < self.plan.len() {
+            return self.aim();
+        }
+        (self.state, self.t_press, self.blind) = (State::Final, now, 0.0);
+        self.out.push(Action::ClearHighlight);
+        let left = (self.all_done - now).max(0.0);
+        self.banner = ("Checking the pose".into(), format!("the robot should be done in about {left:.0} s"));
     }
 
     // ---------------------------------------------------------------- states
@@ -411,9 +514,16 @@ impl Guide {
             State::Aim if self.paused => {}
             State::Aim if self.resumed => {
                 // The user may have moved the robot in the meantime.
-                if self.settled(now, obs, s) {
+                if now >= self.unseen_until && self.settled(now, obs, s) {
                     self.resumed = false;
                     self.replan(now, pose, s, "resumed", false);
+                }
+            }
+            State::Aim if self.ahead => {
+                let ready = self.ready_at(self.index, self.last_press, &self.axis_done, self.all_done);
+                if self.mode == Mode::Auto && now >= ready {
+                    (self.state, self.t_press) = (State::Sent, now);
+                    self.out.push(Action::Press(self.plan[self.index].button()));
                 }
             }
             State::Aim => {
@@ -469,6 +579,9 @@ impl Guide {
         };
         let expect = step_value(level, axis) * if positive { 1.0 } else { -1.0 };
         let res = read_res(axis);
+        if obs.busy == Some(true) && obs.last_moving > self.t_press && self.moving_from.is_none() {
+            self.moving_from = Some(obs.last_moving);
+        }
         if !shows(level, axis) {
             // Too small for the read-out to show; the final check covers it.
             let saw_moving = obs.last_moving >= self.t_press;
@@ -506,6 +619,10 @@ impl Guide {
         let moved = axis_delta(axis, self.before[axis], pose[axis]);
         if (moved - expect).abs() <= (expect.abs() * 0.3).max(res * 1.6) {
             self.log(Level::Good, format!("{name}  {moved:+.1}{}", UNITS[axis]));
+            if let Some(from) = self.moving_from.filter(|_| obs.has_banner) {
+                let moves = self.moves.get(self.index).copied().flatten();
+                self.times.seen(&self.plan[self.index], moves.as_ref(), s, obs.last_moving - from);
+            }
             return self.advance(now);
         }
         if moved.abs() <= res * 1.2 {
@@ -589,10 +706,22 @@ impl Guide {
         });
         let at: Vec<String> = (0..6).map(|a| format!("{} {}", AXES[a], fmt_axis(a, pose[a]))).collect();
         self.log(Level::Info, format!("Refused {name} at {}; the model's joints: {joints}", at.join(" ")));
+        // What is left of this turn. Going somewhere else to turn is a long way for the last degree or two.
+        let left = self.target[axis].map_or(0.0, |t| axis_delta(axis, pose[axis], t));
+        let near_enough = NEAR_ENOUGH_DEG.max(2.0 * s.ang_tol);
         let how = if !self.tried_again[axis] && !seen {
             // The press may only have got lost. After the wait below, it is safe to press again.
             self.tried_again[axis] = true;
             format!("{name} had no effect. Trying it once more.")
+        } else if left.abs() <= near_enough {
+            self.target[axis] = None;
+            format!(
+                "{name} was refused with {:.1}° to go. Leaving {} {:+.1}° off the target rather than moving away to \
+                 turn.",
+                left.abs(),
+                AXES[axis],
+                -left
+            )
         } else if others && !self.was_postponed[axis] {
             // The other axes have to move anyway, so this costs nothing.
             (self.postponed, self.was_postponed[axis]) = (Some(axis), true);
@@ -725,6 +854,9 @@ impl Guide {
             return self.fail(&format!("Stopped to stay within the joint limits: {why}"));
         }
         self.warn_of_limits(&plan, s);
+        // Corrections go one press at a time, so that each is checked.
+        self.ahead = false;
+        self.moves = joint_moves(pose, self.joints.as_ref(), &plan.presses);
         self.plan = plan.presses;
         (self.index, self.retries) = (0, 0);
         let text = format!("Re-planned ({why}): {} presses   {}", self.plan.len(), describe_plan(&self.plan));
@@ -764,9 +896,10 @@ impl Guide {
             return;
         }
         let verb = if self.mode == Mode::Auto { "Pressing" } else { "Press" };
+        let ahead = if self.ahead { "  ·  without waiting" } else { "" };
         self.banner = (
             format!("{verb} {}", p.button().replace('-', "−")),
-            format!("{} of {}  ·  {}", self.index + 1, self.plan.len(), p.label()),
+            format!("{} of {}  ·  {}{ahead}", self.index + 1, self.plan.len(), p.label()),
         );
         self.out.push(Action::Highlight(p.button()));
     }
