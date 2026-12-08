@@ -37,6 +37,7 @@ stage() {
     install -Dm644 README.md "$1/usr/share/doc/r08-twin/README.md"
     install -Dm644 LICENSE "$1/usr/share/licenses/r08-twin/LICENSE"
     install -Dm644 assets/controllers/LICENSE "$1/usr/share/licenses/r08-twin/LICENSE-controller-pictures"
+    install -Dm644 assets/fonts/LICENSE "$1/usr/share/licenses/r08-twin/LICENSE-DejaVu-font"
     plugin=$1/usr/share/r08-twin/equicord-plugin
     install -Dm755 equicord-plugin/install.sh "$plugin/install.sh"
     install -Dm644 equicord-plugin/README.md "$plugin/README.md"
@@ -51,6 +52,7 @@ make_tarball() {
     install -m644 README.md "$t/"
     install -m644 LICENSE "$t/"
     install -m644 assets/controllers/LICENSE "$t/LICENSE-controller-pictures"
+    install -m644 assets/fonts/LICENSE "$t/LICENSE-DejaVu-font"
     install -m755 equicord-plugin/install.sh "$t/equicord-plugin/"
     install -m644 equicord-plugin/README.md "$t/equicord-plugin/"
     install -m644 equicord-plugin/r08Twin/* "$t/equicord-plugin/r08Twin/"

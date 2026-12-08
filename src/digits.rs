@@ -190,6 +190,9 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// DejaVu Sans, for systems that have neither it nor Liberation Sans. Its license is in `assets/fonts`.
+const BUNDLED_FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+
 /// Digits drawn from whatever common sans fonts are installed. Only used until real samples are learned.
 fn render_seeds() -> Vec<Template> {
     const FONTS: [&str; 7] = [
@@ -204,25 +207,9 @@ fn render_seeds() -> Vec<Template> {
     let load = |p: &str| FontVec::try_from_vec(std::fs::read(p).ok()?).ok();
     let mut fonts: Vec<FontVec> = FONTS.iter().filter_map(|p| load(p)).collect();
     if fonts.is_empty() {
-        // An AppImage brings its own copy of DejaVu Sans, for systems that have neither font.
-        let bundled = std::env::var_os("APPDIR").map(|d| format!("{}{}", d.to_string_lossy(), FONTS[1]));
-        fonts.extend(bundled.and_then(|p| load(&p)));
-    }
-    if fonts.is_empty() {
-        // Windows and macOS have Arial, which is drawn like Liberation Sans.
-        let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-        let others = [
-            format!(r"{windows}\Fonts\arial.ttf"),
-            format!(r"{windows}\Fonts\segoeui.ttf"),
-            "/System/Library/Fonts/Supplemental/Arial.ttf".into(),
-            "/Library/Fonts/Arial.ttf".into(),
-        ];
-        fonts.extend(others.iter().filter_map(|p| load(p)));
-    }
-    if fonts.is_empty() {
-        // The GUI toolkit always ships Hack, a relative of DejaVu Sans Mono.
-        let defs = eframe::egui::FontDefinitions::default();
-        fonts.extend(defs.font_data.get("Hack").and_then(|d| FontVec::try_from_vec((*d.font).as_ref().to_vec()).ok()));
+        // Windows, macOS and bare Linux systems: the copy of DejaVu Sans built into the program, so that the digits are
+        // learned from the same shapes everywhere.
+        fonts.extend(FontVec::try_from_vec(BUNDLED_FONT.to_vec()).ok());
     }
     let mut out = Vec::new();
     for font in &fonts {
