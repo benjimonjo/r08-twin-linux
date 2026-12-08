@@ -240,7 +240,7 @@ impl Core {
     }
 
     /// Others in the voice channel of the stream who could move the robot too.
-    fn other_controllers(&self) -> Vec<String> {
+    pub fn other_controllers(&self) -> Vec<String> {
         let (Some((s, _)), Some(p)) = (&self.discord, &self.plugin) else { return vec![] };
         if !self.settings.warn_controllers || self.sim.is_some() {
             return vec![];

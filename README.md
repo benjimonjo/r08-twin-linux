@@ -361,6 +361,37 @@ that is within them, and says so under the suggestion. The model
 can still be wrong, above all about things that are only in the picture, as the camera is not calibrated. Check the numbers and the
 3D view before you start.
 
+## AI tools (MCP)
+
+An AI client such as Claude Code or Claude Desktop can watch and move the robot through the app, as an
+[MCP](https://modelcontextprotocol.io) server. Add `r08-twin --mcp` to the client as a local (stdio) server; the settings'
+**AI tools** card shows the whole command with the program's path, ready to copy, for example:
+
+```bash
+claude mcp add r08-twin -- r08-twin --mcp
+```
+
+The server passes each call to the open app, so the app must be open; with `--config DIR`, it reaches the copy that uses
+that folder. Its tools:
+
+| Tool | Does |
+|---|---|
+| `get_status` | The pose read from the stream, the model's joint angles, whether the robot moves, the panel's step, the running move, and whether a move can start now |
+| `check_move` | Plans a move without making it: its presses, and how close the joints come to their limits |
+| `move_to` | Moves to a pose, absolute or relative (X, Y, Z in inches; Xa, Ya, Za in degrees), or to a waypoint, and waits until it ends |
+| `list_waypoints` | The saved waypoints |
+| `stop` | Stops the running move after the press it is on |
+| `abort` | Stops it and presses the panel's Abort |
+| `get_log` | The latest log lines |
+
+Moves are off until you tick **Let AI tools move the robot** in the settings; reading, planning, stop and abort always
+work. A move is made as **Press for me** makes it, refusals and all, and the Log says that an AI tool started it. Moves by
+AI tools always keep to the joint limits and the reach box, even with **Keep planned moves away from the joint limits**
+turned off; they never vote for you, and do not start while others in the voice channel have the controller role unless
+the call says the user allowed it. **ABORT** in the window works as always.
+
+The app takes the calls on `control.sock` in its settings folder, which only your user can open.
+
 ## Game controller
 
 Open the **Controller** tab and turn on **Use controller**. The picture matches your controller (DualSense, DualShock 4,
@@ -413,6 +444,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `imgproc.rs`, `digits.rs` | Digit reader |
 | `reader.rs` | Frames to an accepted pose: cell confirmation and speed gate |
 | `limits.rs` | Joint limits: warnings, and plans that stay away from them |
+| `mcp.rs` | The MCP server for AI clients, and the app's side of it |
 | `latency.rs` | Measures the stream's delay, and how long to wait because of it |
 | `guide.rs` | Carries out a plan and verifies it. No I/O |
 | `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |

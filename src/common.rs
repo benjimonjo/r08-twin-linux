@@ -81,6 +81,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// Download and install new releases without asking. A package still waits for the password.
     pub auto_update: bool,
+    /// AI tools connected through `r08-twin --mcp` may move the robot.
+    pub mcp_moves: bool,
 }
 
 impl Default for Settings {
@@ -111,6 +113,7 @@ impl Default for Settings {
             bridge_port: 42808,
             check_updates: true,
             auto_update: false,
+            mcp_moves: false,
         }
     }
 }

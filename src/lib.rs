@@ -22,6 +22,7 @@ pub mod items;
 pub mod kinematics;
 pub mod latency;
 pub mod limits;
+pub mod mcp;
 pub mod model;
 pub mod objects;
 pub mod pad_view;

@@ -292,6 +292,8 @@ pub struct App {
     tour_click: bool,
     /// The camera number the jog panel shows, as of this frame.
     panel_cam: Option<u32>,
+    /// The waypoints, for AI tools.
+    mcp_waypoints: Arc<Mutex<Vec<Waypoint>>>,
     tour_clicked: bool,
     tour_skip: bool,
     /// The window's title as last set, to set it only when it changes.
@@ -412,6 +414,13 @@ impl App {
         core::spawn(&core, &bank, move || ctx.request_repaint());
         let ctx = cc.egui_ctx.clone();
         gamepad::spawn(&core, move || ctx.request_repaint());
+        // AI tools reach the copy that holds the settings' lock.
+        let mcp_waypoints = Arc::new(Mutex::new(cfg.waypoints.clone()));
+        if RUNNING.get().is_some()
+            && let Err(e) = crate::mcp::listen(&opts.config_dir, core.clone(), mcp_waypoints.clone())
+        {
+            core.lock().unwrap().log(Level::Warn, format!("AI tools cannot reach the app: {e}"));
+        }
         Ok(Self {
             core,
             bank,
@@ -477,6 +486,7 @@ impl App {
             tour_kept: false,
             tour_click: false,
             panel_cam: None,
+            mcp_waypoints,
             tour_clicked: false,
             tour_skip: false,
             title: String::new(),
@@ -2698,6 +2708,32 @@ impl App {
             });
         });
 
+        card(ui, "AI tools", |ui| {
+            let s = &mut self.cfg.settings;
+            ui.checkbox(&mut s.mcp_moves, "Let AI tools move the robot").on_hover_text(
+                "AI clients connected through the app's MCP server may then start moves, which the app plans, checks \
+                 against the joint limits and presses like Press for me. They can always read the robot's state, \
+                 plan, stop and abort.",
+            );
+            ui.label(
+                RichText::new(
+                    "Connect an AI client such as Claude Code or Claude Desktop with this command as a local (stdio) \
+                     MCP server. It reaches this window while it is open. Moves by AI tools always keep to the joint \
+                     limits, never vote, and do not start while others have the controller role unless asked to.",
+                )
+                .color(MUTED)
+                .size(12.0),
+            );
+            let exe = desktop::program().map_or("r08-twin".into(), |p| p.display().to_string());
+            let command = format!("claude mcp add r08-twin -- \"{exe}\" --mcp");
+            ui.horizontal_wrapped(|ui| {
+                ui.code(&command);
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(command.clone());
+                }
+            });
+        });
+
         card(ui, "Discord plugin", |ui| {
             let port = self.cfg.settings.bridge_port;
             if self.port_text.is_empty() {
@@ -3857,6 +3893,11 @@ impl eframe::App for App {
         let shared = self.core.clone();
         let mut core = shared.lock().unwrap();
         self.panel_cam = core.panel_camera;
+        if let Ok(mut w) = self.mcp_waypoints.try_lock()
+            && *w != self.cfg.waypoints
+        {
+            w.clone_from(&self.cfg.waypoints);
+        }
 
         if SHOW_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             let ctx = ui.ctx();

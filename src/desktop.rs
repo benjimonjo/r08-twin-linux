@@ -67,7 +67,7 @@ pub fn install() -> Result<Vec<PathBuf>> {
 
 /// The file to start. In an AppImage that is the AppImage itself: the running program is inside a mount that goes
 /// away when it ends.
-fn program() -> Result<PathBuf> {
+pub fn program() -> Result<PathBuf> {
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
     Ok(match appimage {
         Some(p) => p,
