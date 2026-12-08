@@ -54,6 +54,11 @@ pub struct Core {
     listen_port: Option<u16>,
     pub plugin: Option<Status>,
     pub chat: Chat,
+    /// The file where refusals are kept, set by the window; none in tests. And the newest of them, oldest first.
+    pub refusal_file: Option<std::path::PathBuf>,
+    pub refusals: Vec<String>,
+    /// A chat message sent to the plugin and not answered yet: the channel's name, the text, and when it was sent.
+    pub say_pending: Option<(String, String, f64)>,
     /// The stream to read through the plugin, and where its pictures go.
     discord: Option<(DiscordStream, Feed)>,
     /// Get the whole picture, not only the parts that are read.
@@ -132,6 +137,9 @@ impl Core {
             panel_camera: None,
             vote_ask: None,
             vote_pending: None,
+            say_pending: None,
+            refusal_file: None,
+            refusals: Vec::new(),
             vote_start: None,
             role_wait: None,
         }
@@ -575,6 +583,40 @@ impl Core {
         }
     }
 
+    /// Send a chat message that the user typed in the app, to a channel of the robot's server. Only ever what the user
+    /// typed and sent themselves: nothing in the app writes to the chat by itself.
+    pub fn say(&mut self, channel_id: &str, channel: &str, text: &str, now: f64) {
+        let text = text.trim();
+        if text.is_empty() || self.say_pending.is_some() {
+            return;
+        }
+        match self.bridge.as_ref().map(|b| b.say(channel_id, text)) {
+            Some(Ok(())) => self.say_pending = Some((channel.to_owned(), text.to_owned(), now)),
+            Some(Err(e)) => self.log(Level::Warn, format!("Not sent to #{channel}: {e}")),
+            None => self.log(Level::Warn, format!("Not sent to #{channel}: the Discord plugin is not connected")),
+        }
+    }
+
+    /// Keep where the robot refused, in its file when there is one.
+    fn refused(&mut self, r: crate::refusals::Refusal) {
+        const SHOWN: usize = 200;
+        if let Some(path) = &self.refusal_file
+            && let Err(e) = crate::refusals::append(path, &r)
+        {
+            self.log(Level::Warn, format!("Could not add to {}: {e}", path.display()));
+        }
+        self.refusals.push(r.line());
+        if self.refusals.len() > SHOWN {
+            self.refusals.remove(0);
+        }
+    }
+
+    /// Keep refusals in `path`, and show the newest of those already there.
+    pub fn keep_refusals_in(&mut self, path: std::path::PathBuf) {
+        self.refusals = crate::refusals::recent(&path, 200);
+        self.refusal_file = Some(path);
+    }
+
     fn run(&mut self, actions: Vec<Action>) {
         for a in actions {
             match a {
@@ -582,6 +624,7 @@ impl Core {
                 Action::Highlight(b) => self.bridge.iter().for_each(|x| x.highlight(Some(&b))),
                 Action::ClearHighlight => self.bridge.iter().for_each(|x| x.highlight(None)),
                 Action::Log(level, text) => self.log(level, text),
+                Action::Refused(r) => self.refused(r),
             }
         }
     }
@@ -662,6 +705,14 @@ impl Core {
                     }
                 }
             }
+            BridgeEvent::SayResult(error) => {
+                if let Some((channel, text, _)) = self.say_pending.take() {
+                    match error {
+                        None => self.log(Level::Info, format!("You wrote in #{channel}: {text}")),
+                        Some(e) => self.log(Level::Warn, format!("Not sent to #{channel}: {e}")),
+                    }
+                }
+            }
             BridgeEvent::Chat(list) => list.into_iter().for_each(|m| self.chat.add(m)),
             BridgeEvent::ChatDeleted(id) => self.chat.remove(&id),
             BridgeEvent::Clicked(b) => {
@@ -692,6 +743,10 @@ impl Core {
     pub fn tick(&mut self, now: f64) {
         for e in self.bridge.as_ref().map(Bridge::poll).unwrap_or_default() {
             self.bridge_event(e, now);
+        }
+        if let Some((channel, _, _)) = self.say_pending.take_if(|(_, _, t)| now - *t > VOTE_REPLY_TIMEOUT) {
+            let why = "the Discord plugin did not answer. Update the plugin, and turn on sending chat in its settings";
+            self.log(Level::Warn, format!("Not sent to #{channel}: {why}"));
         }
         if self.vote_pending.is_some_and(|(_, t)| now - t > VOTE_REPLY_TIMEOUT) {
             self.vote_pending = None;

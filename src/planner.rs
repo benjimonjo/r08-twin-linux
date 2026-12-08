@@ -268,9 +268,44 @@ pub fn describe_plan(plan: &[Press]) -> String {
     .join("  ›  ")
 }
 
+/// Where the spike's tip goes, pressing these from `from` (WORLD, inches): its first place and where each press that
+/// moves it leaves it, one axis at a time as the presses go. Turns leave the tip where it is. Also the panel's step size
+/// (a level) after them, starting at `level`.
+pub fn tip_path(from: &crate::common::Pose, presses: &[Press], level: usize) -> (Vec<[f64; 3]>, usize) {
+    let mut at = [from[0], from[1], from[2]];
+    let (mut out, mut level) = (vec![at], level);
+    for p in presses {
+        match *p {
+            Press::Step { level: l, .. } => level = l,
+            Press::Jog { axis, positive, level: l } => {
+                level = l;
+                if axis < 3 {
+                    at[axis] += step_value(l, axis) * if positive { 1.0 } else { -1.0 };
+                    out.push(at);
+                }
+            }
+        }
+    }
+    (out, level)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tip_path_follows_the_presses() {
+        let presses = [
+            Press::Step { plus: true, level: 1 },
+            Press::Jog { axis: 0, positive: true, level: 1 },
+            Press::Jog { axis: 4, positive: false, level: 1 },
+            Press::Jog { axis: 2, positive: false, level: 1 },
+        ];
+        let (path, level) = tip_path(&[10.0, 0.0, 5.0, 180.0, 0.0, 0.0], &presses, 2);
+        let s = step_value(1, 0);
+        assert_eq!(path, vec![[10.0, 0.0, 5.0], [10.0 + s, 0.0, 5.0], [10.0 + s, 0.0, 5.0 - s]]);
+        assert_eq!(level, 1);
+    }
 
     #[test]
     fn steps_only_get_smaller() {

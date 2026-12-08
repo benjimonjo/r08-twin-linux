@@ -15,7 +15,7 @@ const message = (id: string, content: string, more = {}) => ({ id, channel_id: "
 
 test("turns messages into plain text", () => {
     assert.deepEqual(toChat(message("175928847299117063", "<@1> go to <#7> <:ok:123> <@2>"), names), {
-        id: "175928847299117063", channel: "robot", author: "Ann", bot: false, streamer: true,
+        id: "175928847299117063", channel: "robot", channel_id: "7", author: "Ann", bot: false, streamer: true,
         time: 1462015105796, text: "@Ann go to #robot :ok: @someone",
     });
     const raw = message("2", "", { author: { id: "9", global_name: "Bot", bot: true }, embeds: [{ title: "Queue", description: "3" }] });

@@ -91,6 +91,8 @@ pub enum BridgeEvent {
     },
     /// The answer to [`Bridge::vote`]: `None` if it was sent.
     VoteResult(Option<String>),
+    /// The answer to [`Bridge::say`]: `None` if it was sent.
+    SayResult(Option<String>),
 }
 
 #[derive(Default)]
@@ -160,6 +162,14 @@ impl Bridge {
         let link = self.link.lock().unwrap();
         let tx = link.to_plugin.as_ref().ok_or("the Discord plugin is not connected")?;
         tx.send(json!({"type": "vote", "stream": stream})).map_err(|_| "the Discord plugin is not connected")
+    }
+
+    /// Send a chat message the user typed in the app to one of the robot's channels, as if typed in Discord.
+    pub fn say(&self, channel_id: &str, text: &str) -> Result<(), &'static str> {
+        let link = self.link.lock().unwrap();
+        let tx = link.to_plugin.as_ref().ok_or("the Discord plugin is not connected")?;
+        tx.send(json!({"type": "say", "channel_id": channel_id, "text": text}))
+            .map_err(|_| "the Discord plugin is not connected")
     }
 
     /// Read a stream's picture, or none. Cheap to call again with the same wishes.
@@ -330,6 +340,7 @@ fn parse(v: &Value, link: &mut Link) -> Option<BridgeEvent> {
         "chat" => Some(BridgeEvent::Chat(Vec::deserialize(&v["messages"]).ok()?)),
         "chat_deleted" => Some(BridgeEvent::ChatDeleted(v["id"].as_str()?.to_owned())),
         "vote_result" => Some(BridgeEvent::VoteResult(v["error"].as_str().map(str::to_owned))),
+        "say_result" => Some(BridgeEvent::SayResult(v["error"].as_str().map(str::to_owned))),
         "press_result" => {
             let button = link.pending.remove(&v["id"].as_u64()?)?;
             Some(BridgeEvent::PressResult { button, error: v["error"].as_str().map(str::to_owned) })

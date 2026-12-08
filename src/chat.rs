@@ -12,6 +12,8 @@ const KEEP: usize = 400;
 pub struct Message {
     pub id: String,
     pub channel: String,
+    /// The channel's id, to write back to it.
+    pub channel_id: String,
     pub author: String,
     pub bot: bool,
     /// Written by somebody who is streaming.

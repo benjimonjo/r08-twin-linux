@@ -7,6 +7,8 @@ import { messageText } from "./panel";
 export interface ChatMessage {
     id: string;
     channel: string;
+    /** The channel's id, for the app to write back to it. */
+    channel_id: string;
     author: string;
     bot: boolean;
     /** Written by somebody who is streaming. */
@@ -38,6 +40,7 @@ export function toChat(message: any, names: Names): ChatMessage | undefined {
     return {
         id,
         channel: names.channel(message.channel_id),
+        channel_id: String(message.channel_id ?? ""),
         author: names.user(author.id) ?? author.globalName ?? author.global_name ?? author.username ?? "",
         bot: !!author.bot,
         streamer: names.streaming(author.id),

@@ -28,9 +28,12 @@ const ARM_FAR: f32 = 6.0;
 /// How far from yellow is measured at all (cells): finding a camera from the pictures alone starts with this much
 /// reach, so that a first guess well off still feels the arm, then narrows to ARM_FAR.
 const FAR_MOST: f32 = 40.0;
-/// Pictures needed to find a camera from them alone, and the share of the arm it must then put on yellow.
+/// Pictures needed to find a camera from them alone, and the share of the arm it must then put near yellow: within
+/// NEAR_CELLS of it. Not all of it can be: the real arm has dark motors and covers where the model is yellow, and things
+/// hang on it.
 pub const AUTO_PICTURES: usize = 6;
-const AUTO_ON_YELLOW: f64 = 0.6;
+const AUTO_NEAR_YELLOW: f64 = 0.5;
+pub const NEAR_CELLS: f32 = 2.0;
 const ARM_ROWS: usize = 144;
 /// Height of the picture in the units the fit works in.
 const UNIT_H: f64 = 1000.0;
@@ -171,8 +174,11 @@ impl Camera {
     }
 
     /// Work the camera out again from its points.
+    /// Without clicks, a camera worked out from pictures of the arm is kept: calibrate again for those.
     pub fn refit(&mut self) {
-        self.fit = solve_with(&self.points, self.aspect, self.fov);
+        if !self.points.is_empty() {
+            self.fit = solve_with(&self.points, self.aspect, self.fov);
+        }
     }
 
     /// Worked out in an older way, or not at all.
@@ -350,6 +356,20 @@ impl Problem<'_> {
     }
 }
 
+/// The stream's cameras: the sensor's height for a 16:9 picture, and the lens's focal length zoomed out (mm).
+const SENSOR_H_MM: f64 = 3.15;
+const WIDEST_MM: f64 = 4.7;
+
+/// How high a stream camera sees, in degrees, at this zoom (1 is zoomed out).
+pub fn fov_of_zoom(zoom: f64) -> f64 {
+    2.0 * (SENSOR_H_MM / 2.0 / (WIDEST_MM * zoom)).atan().to_degrees()
+}
+
+/// The zoom at which a stream camera sees `fov` degrees high.
+pub fn zoom_of_fov(fov: f64) -> f64 {
+    SENSOR_H_MM / 2.0 / (fov.to_radians() / 2.0).tan() / WIDEST_MM
+}
+
 /// The focal length, in the fit's units, of a lens that sees `fov` degrees high.
 pub fn focal_of(fov: f64) -> f64 {
     UNIT_H / 2.0 / (fov.to_radians() / 2.0).tan()
@@ -404,8 +424,9 @@ pub fn refine_with_arm(
     if pictures.is_empty() {
         return ArmTry { fit: None, before, after: before };
     }
-    let covering = with_cover(pictures, aspect);
-    let problem = Problem::new(points, &covering, aspect, fov);
+    // Near the camera already, all the yellow helps; the spots to cover keep the arm from shrinking onto some of it.
+    let whole = whole_with_cover(pictures, &with_cover(pictures, aspect));
+    let problem = Problem::new(points, &whole, aspect, fov);
     // Without the lens bending: the pictures say little about it, and with a narrow lens it runs away.
     let (p, _) = refine(p0, &problem, false, 60);
     let after = (on_yellow(&p, pictures, aspect), arm_off(&p, pictures, aspect));
@@ -428,15 +449,8 @@ pub fn solve_from_pictures(pictures: &[ArmPicture], aspect: f64, fov: Option<f64
     if pictures.len() < AUTO_PICTURES || pictures.iter().any(|p| (p.cols, p.rows) != (first.cols, first.rows)) {
         return none;
     }
-    let n = pictures.len();
     let still = still_yellow(pictures);
-    // The arm's points that move between the poses, by how far they stray from where they are on average.
-    let moving: Vec<bool> = (0..first.arm.len())
-        .map(|j| {
-            let mean = pictures.iter().map(|p| p.arm[j]).sum::<V3>() / n as f64;
-            pictures.iter().map(|p| (p.arm[j] - mean).norm()).sum::<f64>() / n as f64 > 0.08
-        })
-        .collect();
+    let moving = moving_points(pictures);
     let clicks: Vec<(Seen, [f64; 2])> = pictures
         .iter()
         .filter_map(|p| {
@@ -476,12 +490,36 @@ pub fn solve_from_pictures(pictures: &[ArmPicture], aspect: f64, fov: Option<f64
     let covering = with_cover(pictures, aspect);
     let wide = Problem { clicks: vec![], pictures: &covering, aspect, focal, reach: FAR_MOST };
     let near = Problem { clicks: vec![], pictures: &covering, aspect, focal, reach: ARM_FAR };
-    let score = |p: &[f64; 8]| (on_yellow(p, pictures, aspect), arm_off(p, pictures, aspect));
+    // Which camera is best is told by the moving yellow; how good it is, by all the yellow, as the arm also stands
+    // where it was in most pictures.
+    let score = |p: &[f64; 8]| (near_yellow(p, pictures, aspect, NEAR_CELLS), arm_off(p, &covering, aspect));
+    // Also cameras all around, judged by the pictures straight away: the middles can mislead, as when much of the
+    // arm stays put or is hidden. With a narrower lens too, for a camera zoomed in.
+    let mut around: Vec<([f64; 8], f64)> = starts(&guess)
+        .into_iter()
+        .flat_map(|p| {
+            let narrow = [p[0], p[1], p[2], p[3], p[4], p[5], focal.unwrap_or(focal_of(15.0)), p[7]];
+            [p, narrow]
+        })
+        .filter(believable_params)
+        .map(|p| (p, wide.residuals(&p).norm_squared()))
+        .filter(|(_, c)| c.is_finite())
+        .collect();
+    around.sort_by(|a, b| a.1.total_cmp(&b.1));
+    progress(0.25);
+    for (p, _) in around {
+        if picked.len() >= 16 {
+            break;
+        }
+        if picked.iter().all(|q| (V3::new(p[3], p[4], p[5]) - V3::new(q[3], q[4], q[5])).norm() > 0.3) {
+            picked.push(p);
+        }
+    }
     let best = picked
         .iter()
         .enumerate()
         .map(|(i, &p)| {
-            progress(0.2 + 0.8 * i as f32 / picked.len() as f32);
+            progress(0.25 + 0.75 * i as f32 / picked.len() as f32);
             let (p, _) = refine(p, &wide, false, 40);
             let (p, _) = refine(p, &near, false, 60);
             p
@@ -490,10 +528,63 @@ pub fn solve_from_pictures(pictures: &[ArmPicture], aspect: f64, fov: Option<f64
         .min_by(|a, b| score(a).1.total_cmp(&score(b).1));
     let before = picked.first().map_or(none.before, score);
     let Some(p) = best else { return ArmTry { before, ..none } };
+    // Last, all the yellow and the whole arm, from where the moving yellow put it: the parts that hardly move can tell
+    // distance from zoom. Kept only when the arm is then clearly nearer the yellow: a far, narrow camera can slide a
+    // long way along its line of sight for nothing, and the first answer is as good then.
+    let whole = whole_with_cover(pictures, &covering);
+    let all = Problem { clicks: vec![], pictures: &whole, aspect, focal, reach: ARM_FAR };
+    let (polished, _) = refine(p, &all, false, 60);
+    let kept = polished.iter().all(|v| v.is_finite())
+        && believable_params(&polished)
+        && arm_off(&polished, &whole, aspect) <= arm_off(&p, &whole, aspect) * 0.97;
+    let p = if kept { polished } else { p };
     progress(1.0);
     let after = score(&p);
-    let fit = near.fit(p).filter(|_| after.0 >= AUTO_ON_YELLOW);
+    let fit = near.fit(p).filter(|_| after.0 >= AUTO_NEAR_YELLOW).map(|f| Fit { arm: Some(after.0), ..f });
     ArmTry { fit, before, after }
+}
+
+/// What is saved of a camera's pictures: enough to work the camera out from them again.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    aspect: f64,
+    fov: Option<f64>,
+    /// The arm's joints in each picture, `picture-N.png` counting from 1.
+    joints: Vec<Joints>,
+}
+
+/// Save pictures of the arm in `dir`, small, with the arm's joints in each, to look at and to work the camera out from
+/// them again with [`load_pictures`].
+pub fn save_pictures(
+    pictures: &[ArmPicture],
+    aspect: f64,
+    fov: Option<f64>,
+    dir: &std::path::Path,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for (i, p) in pictures.iter().enumerate() {
+        let raw = p.rgb.iter().flatten().copied().collect();
+        let img = image::RgbImage::from_raw(p.cols as u32, p.rows as u32, raw).ok_or("the picture is damaged")?;
+        img.save(dir.join(format!("picture-{}.png", i + 1))).map_err(|e| e.to_string())?;
+    }
+    let saved = Saved { aspect, fov, joints: pictures.iter().map(|p| p.q).collect() };
+    let json = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("pictures.json"), json).map_err(|e| e.to_string())
+}
+
+/// Pictures saved with [`save_pictures`], their aspect and the lens, if it was known.
+pub fn load_pictures(dir: &std::path::Path) -> Result<(Vec<ArmPicture>, f64, Option<f64>), String> {
+    let text = std::fs::read_to_string(dir.join("pictures.json")).map_err(|e| e.to_string())?;
+    let saved: Saved = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (i, q) in saved.joints.iter().enumerate() {
+        let img = image::open(dir.join(format!("picture-{}.png", i + 1))).map_err(|e| e.to_string())?.to_rgb8();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let bgra = img.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        // Too little yellow is left out, as when it was taken.
+        out.extend(ArmPicture::new(&Frame { w, h, bgra }, *q));
+    }
+    Ok((out, saved.aspect, saved.fov))
 }
 
 /// Which cells are yellow in nearly every picture: something standing there, not the arm moving.
@@ -504,6 +595,23 @@ fn still_yellow(pictures: &[ArmPicture]) -> Vec<bool> {
         .collect()
 }
 
+/// The pictures as they are, all their yellow and the whole arm, with the spots to cover of `covering`.
+fn whole_with_cover(pictures: &[ArmPicture], covering: &[ArmPicture]) -> Vec<ArmPicture> {
+    pictures.iter().zip(covering).map(|(p, c)| ArmPicture { cover: c.cover.clone(), ..p.clone() }).collect()
+}
+
+/// The arm's points that move between the poses of these pictures, by how far they stray from where they are on average.
+/// Where the others are, the yellow stands still too, and is left out.
+fn moving_points(pictures: &[ArmPicture]) -> Vec<bool> {
+    let n = pictures.len().max(1) as f64;
+    (0..pictures.first().map_or(0, |p| p.arm.len()))
+        .map(|j| {
+            let mean = pictures.iter().map(|p| p.arm[j]).sum::<V3>() / n;
+            pictures.iter().map(|p| (p.arm[j] - mean).norm()).sum::<f64>() / n > 0.08
+        })
+        .collect()
+}
+
 /// The pictures with the spots the arm must cover, when there are enough of them, all alike, to tell the moving arm
 /// from what stands still.
 fn with_cover(pictures: &[ArmPicture], aspect: f64) -> Vec<ArmPicture> {
@@ -511,8 +619,8 @@ fn with_cover(pictures: &[ArmPicture], aspect: f64) -> Vec<ArmPicture> {
     if pictures.len() < 4 || !alike {
         return pictures.to_vec();
     }
-    let still = still_yellow(pictures);
-    pictures.iter().map(|p| p.covering(&still, aspect)).collect()
+    let (still, moving) = (still_yellow(pictures), moving_points(pictures));
+    pictures.iter().map(|p| p.covering(&still, &moving, aspect)).collect()
 }
 
 /// First guesses: upright cameras all around the points, near and far, high and low, looking at them; and the direct
@@ -725,7 +833,8 @@ pub struct ArmPicture {
     pub q: Joints,
     cols: usize,
     rows: usize,
-    /// Which cells are yellow.
+    /// The small picture's colours, to save it, and which cells are yellow.
+    rgb: Vec<[u8; 3]>,
     yellow: Vec<bool>,
     far: Vec<f32>,
     arm: Vec<V3>,
@@ -781,30 +890,56 @@ impl ArmPicture {
     pub fn new(frame: &Frame, q: Joints) -> Option<ArmPicture> {
         let rows = ARM_ROWS.min(frame.h);
         let cols = (rows * frame.w / frame.h.max(1)).max(1);
-        let mut yellow = vec![false; cols * rows];
+        let mut rgb = Vec::with_capacity(cols * rows);
         for y in 0..rows {
             for x in 0..cols {
                 let px = ((2 * x + 1) * frame.w / (2 * cols)).min(frame.w - 1);
                 let py = ((2 * y + 1) * frame.h / (2 * rows)).min(frame.h - 1);
-                yellow[y * cols + x] = is_yellow(frame.pixel(px, py));
+                rgb.push(frame.pixel(px, py));
             }
         }
+        let yellow: Vec<bool> = rgb.iter().map(|&c| is_yellow(c)).collect();
         if yellow.iter().filter(|&&y| y).count() * 500 < cols * rows {
             return None;
         }
         let far = distances(&yellow, cols, rows);
         let frames = crate::model::part_frames(&forward(&q));
         let arm = ARM.iter().map(|&(k, x)| (frames[k] * x.push(1.0)).xyz()).collect();
-        Some(ArmPicture { q, cols, rows, yellow, far, arm, cover: vec![] })
+        Some(ArmPicture { q, cols, rows, rgb, yellow, far, arm, cover: vec![] })
     }
 
     /// This picture with the spots the arm must cover: some of its yellow cells that are not in `still`.
-    fn covering(&self, still: &[bool], aspect: f64) -> ArmPicture {
+    /// Only its yellow that moves counts then, when there is enough of it: yellow standing still, such as a lit sign
+    /// or the robot's base, must not pull the arm onto it.
+    fn covering(&self, still: &[bool], moving_points: &[bool], aspect: f64) -> ArmPicture {
         const MOST: usize = 60;
-        let cells: Vec<usize> = (0..self.yellow.len()).filter(|&i| self.yellow[i] && !still[i]).collect();
+        let (cols, rows) = (self.cols, self.rows);
+        let around = |i: usize, f: &dyn Fn(usize) -> bool| {
+            let (x, y) = ((i % cols) as i64, (i / cols) as i64);
+            let mut n = 0;
+            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (u, v) = (x + dx, y + dy);
+                if u >= 0 && v >= 0 && u < cols as i64 && v < rows as i64 && f(v as usize * cols + u as usize) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        // Next to yellow standing still is still too: lights and edges wobble by a cell.
+        let near_still: Vec<bool> = (0..still.len()).map(|i| still[i] || around(i, &|j| still[j]) > 0).collect();
+        let loose: Vec<bool> = self.yellow.iter().zip(&near_still).map(|(y, s)| *y && !s).collect();
+        // The arm is solid; a lone yellow cell is a twinkling light or noise.
+        let moving: Vec<bool> = (0..loose.len()).map(|i| loose[i] && around(i, &|j| loose[j]) >= 3).collect();
+        let cells: Vec<usize> = (0..moving.len()).filter(|&i| moving[i]).collect();
         let every = cells.len().div_ceil(MOST).max(1);
         let cover = cells.iter().step_by(every).map(|&i| self.spot(i, aspect)).collect();
-        ArmPicture { cover, ..self.clone() }
+        if cells.len() * 2000 < self.cols * self.rows {
+            return ArmPicture { cover, ..self.clone() };
+        }
+        let far = distances(&moving, self.cols, self.rows);
+        // The arm's points that stay put are where yellow stands still, which is left out: they are left out too.
+        let arm = self.arm.iter().zip(moving_points).filter(|(_, m)| **m).map(|(x, _)| *x).collect();
+        ArmPicture { cover, far, yellow: moving, arm, ..self.clone() }
     }
 
     /// The middle of cell `i`, in the fit's units.
@@ -888,6 +1023,20 @@ fn on_yellow(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64) -> f64 {
     if all == 0 { 0.0 } else { on as f64 / all as f64 }
 }
 
+/// The share of the arm's points, in the picture, that a camera puts within `cells` of yellow.
+fn near_yellow(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64, cells: f32) -> f64 {
+    let (mut on, mut all) = (0usize, 0usize);
+    for pic in pictures {
+        for &x in &pic.arm {
+            if let Some(far) = project_params(p, x, aspect, true).and_then(|q| pic.far_at(q, aspect)) {
+                all += 1;
+                on += (far <= cells) as usize;
+            }
+        }
+    }
+    if all == 0 { 0.0 } else { on as f64 / all as f64 }
+}
+
 /// How far from yellow, on average, a camera puts the arm's points that are in the pictures (cells, at most ARM_FAR).
 fn arm_off(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64) -> f64 {
     let (mut sum, mut all) = (0.0, 0usize);
@@ -900,6 +1049,11 @@ fn arm_off(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64) -> f64 {
         }
     }
     if all == 0 { ARM_FAR as f64 } else { sum / all as f64 }
+}
+
+/// The share of the arm's points that this camera puts near yellow, within [`NEAR_CELLS`], in these pictures.
+pub fn near_yellow_share(fit: &Fit, pictures: &[ArmPicture], aspect: f64) -> f64 {
+    near_yellow(&params(fit), pictures, aspect, NEAR_CELLS)
 }
 
 /// The share of the arm's points that this camera puts on yellow in these pictures.
@@ -1338,5 +1492,110 @@ mod tests {
         }
         // Too few pictures to go by.
         assert!(solve_from_pictures(&pics[..AUTO_PICTURES - 1], aspect, None, &|_| {}).fit.is_none());
+    }
+
+    #[test]
+    fn zoom_is_how_high_the_lens_sees() {
+        assert!((fov_of_zoom(1.0) - 37.05).abs() < 0.01 && (fov_of_zoom(4.0) - 9.58).abs() < 0.01);
+        for z in [1.0, 2.0, 4.0, 12.5] {
+            assert!((zoom_of_fov(fov_of_zoom(z)) - z).abs() < 1e-9);
+        }
+        // Fully zoomed out is within what a camera is believed to see.
+        assert!(fov_of_zoom(1.0) <= FOV_DEG.1);
+    }
+
+    #[test]
+    fn saved_pictures_come_back_the_same() {
+        let truth = true_fit();
+        let pics: Vec<ArmPicture> =
+            POSES.iter().map(|q| ArmPicture::new(&picture_of_arm(&truth, q), *q).expect("yellow")).collect();
+        let dir = std::env::temp_dir().join(format!("r08-saved-pictures-{}", std::process::id()));
+        save_pictures(&pics, 16.0 / 9.0, Some(30.0), &dir).unwrap();
+        let (back, aspect, fov) = load_pictures(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((back.len(), aspect, fov), (pics.len(), 16.0 / 9.0, Some(30.0)));
+        for (a, b) in pics.iter().zip(&back) {
+            assert_eq!((a.q, a.cols, a.rows, &a.yellow, &a.far), (b.q, b.cols, b.rows, &b.yellow, &b.far));
+        }
+    }
+
+    /// Works a camera out again from pictures the app saved: `R08_PICTURES=<folder> cargo test --release --lib
+    /// replay_saved -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn replay_saved_pictures() {
+        let dir = std::env::var("R08_PICTURES").expect("R08_PICTURES names the folder");
+        let (pics, aspect, fov) = load_pictures(std::path::Path::new(&dir)).unwrap();
+        let tried = solve_from_pictures(&pics, aspect, fov, &|_| {});
+        eprintln!("{} pictures: before {:?}, after {:?}", pics.len(), tried.before, tried.after);
+        if let Some(f) = &tried.fit {
+            eprintln!("camera {}", f.describe());
+        }
+    }
+
+    /// Draws what the solver sees in pictures the app saved, into R08_OUT: yellow standing still (dim), yellow that
+    /// moves (bright), the spots to cover (red), and the arm where the found camera puts it (blue).
+    #[test]
+    #[ignore]
+    fn draw_saved_pictures() {
+        let dir = std::env::var("R08_PICTURES").expect("R08_PICTURES names the folder");
+        let out = std::path::PathBuf::from(std::env::var("R08_OUT").expect("R08_OUT names a folder to draw in"));
+        std::fs::create_dir_all(&out).unwrap();
+        let (pics, aspect, fov) = load_pictures(std::path::Path::new(&dir)).unwrap();
+        // R08_FOV: the lens to keep to, degrees high, instead of the saved one.
+        let fov = std::env::var("R08_FOV").ok().and_then(|f| f.parse().ok()).or(fov);
+        let tried = solve_from_pictures(&pics, aspect, fov, &|_| {});
+        eprintln!("before {:?} after {:?}", tried.before, tried.after);
+        if let Some(f) = &tried.fit {
+            let p = params(f);
+            for cells in [0.5, 1.0, 2.0, 3.0] {
+                eprintln!(
+                    "within {cells} cells of any yellow: {:.2}, of moving yellow: {:.2}",
+                    near_yellow(&p, &pics, aspect, cells),
+                    near_yellow(&p, &with_cover(&pics, aspect), aspect, cells)
+                );
+            }
+            eprintln!("camera {}", f.describe());
+        }
+        let covering = with_cover(&pics, aspect);
+        let still = still_yellow(&pics);
+        for (n, p) in covering.iter().enumerate() {
+            let mut img = image::RgbImage::new(p.cols as u32, p.rows as u32);
+            for i in 0..p.yellow.len() {
+                let c = p.rgb[i];
+                let grey = ((c[0] as u32 + c[1] as u32 + c[2] as u32) / 9) as u8;
+                let px = if p.yellow[i] && still[i] {
+                    [120, 110, 0]
+                } else if p.yellow[i] {
+                    [255, 230, 0]
+                } else {
+                    [grey; 3]
+                };
+                img.put_pixel((i % p.cols) as u32, (i / p.cols) as u32, image::Rgb(px));
+            }
+            let mut dot = |u: f64, v: f64, c: [u8; 3]| {
+                let (x, y) = (u / (UNIT_H * aspect) * p.cols as f64, v / UNIT_H * p.rows as f64);
+                if x >= 0.0 && y >= 0.0 && (x as u32) < p.cols as u32 && (y as u32) < p.rows as u32 {
+                    img.put_pixel(x as u32, y as u32, image::Rgb(c));
+                }
+            };
+            if let Some(f) = &tried.fit {
+                for &x in &p.arm {
+                    if let Some([u, v]) = project_params(&params(f), x, aspect, true) {
+                        dot(u, v, [40, 120, 255]);
+                    }
+                }
+            }
+            for c in &p.cover {
+                dot(c[0], c[1], [255, 0, 0]);
+            }
+            let big = image::imageops::resize(
+                &img,
+                p.cols as u32 * 4,
+                p.rows as u32 * 4,
+                image::imageops::FilterType::Nearest,
+            );
+            big.save(out.join(format!("seen-{}.png", n + 1))).unwrap();
+        }
     }
 }

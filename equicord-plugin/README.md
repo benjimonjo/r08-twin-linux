@@ -60,6 +60,11 @@ Chat comes from the robot's channel and the voice channels with streams on the s
 private messages. It is what Discord has loaded, plus new messages as they arrive; open a channel once to get its older
 messages. Turn it off with **shareChat**.
 
+With **allowChat** ("Let R08 Twin send chat messages that you type in it"), off at first, a message you type and send in
+the app's Stream tab is sent to one of those channels with Equicord's `sendMessage`, the way Discord sends what you type.
+Only to the robot's channel and the streams' channels on the robot's server, at most 2000 characters, at most one every
+2 seconds. The app never writes one by itself.
+
 ## Install
 
 Custom plugins need Equicord built from source; the normal installer cannot add them. You need Git, Node.js and pnpm.
@@ -86,13 +91,15 @@ the same computer. A window that shows the jog panel connects to `/?panel=1` and
 |---|---|
 | plugin | `{"type":"hello","protocol":1}` |
 | plugin | `{"type":"status","main":bool,"safe":bool,"can_press":bool,"role":"yes", "no" or "unknown","opens":bool,"text":string,"note":string,"streams":[…],"video_note":string}`; the notes say why the jog panel or the picture cannot be used |
-| plugin | `{"type":"chat","messages":[{"id","channel","author","bot","streamer","time","text"}]}`; new or edited |
+| plugin | `{"type":"chat","messages":[{"id","channel","channel_id","author","bot","streamer","time","text"}]}`; new or edited |
 | plugin | `{"type":"chat_deleted","id":string}` |
 | plugin | binary: parts of the picture, see `picture.ts` |
 | plugin | `{"type":"clicked","custom_id":string}` |
 | plugin | `{"type":"press_result","id":number,"error":string or null}` |
 | plugin | `{"type":"vote_result","error":string or null}` |
+| plugin | `{"type":"say_result","error":string or null}` |
 | app | `{"type":"press","id":number,"custom_id":string}` |
 | app | `{"type":"highlight","custom_id":string or null}` |
 | app | `{"type":"vote","stream":string}`: `/vote` for yourself in that stream's voice channel |
+| app | `{"type":"say","channel_id":string,"text":string}`: a chat message the user typed in the app |
 | app | `{"type":"watch","stream":string or null,"fps":number,"size":[w,h] or null,"regions":[[x,y,w,h]]}`; no regions: everything |

@@ -3,13 +3,15 @@
  *
  * It talks only to 127.0.0.1. It never reads or sends your token. A press is a click on the real button, and only
  * buttons listed in panel.ts can be pressed. The one Discord request of its own is `/vote` for yourself (vote.ts), sent
- * like a command you type, and only after you confirmed it in the app. The stream's picture and the chat are what
- * Discord already has on this computer.
+ * like a command you type, and only after you confirmed it in the app. With "Let R08 Twin send chat" on, a message
+ * you typed and sent in the app is sent to one of the robot's channels the way Discord sends what you type; the app
+ * never writes one by itself. The stream's picture and the chat are what Discord already has on this computer.
  */
 import "./style.css";
 
 import { isPluginEnabled } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
+import { sendMessage } from "@utils/discord";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import {
     ApplicationStreamingStore, AuthenticationStore, ChannelRouter, ChannelStatusStore, ChannelStore, FluxDispatcher, GuildMemberStore, GuildRoleStore,
@@ -32,6 +34,9 @@ const RECONNECT_MS = 3000;
 const STATUS_MS = 500;
 /** A floor against runaway presses. The app keeps the time the bot needs, which it can measure. */
 const COOLDOWN_MS = 250;
+/** Chat messages from the app come at most this often, and are at most this long, as in Discord. */
+const SAY_COOLDOWN_MS = 2000;
+const SAY_MOST = 2000;
 
 const settings = definePluginSettings({
     allowPress: {
@@ -75,6 +80,11 @@ const settings = definePluginSettings({
         default: "",
         hidden: true,
     },
+    allowChat: {
+        type: OptionType.BOOLEAN,
+        description: "Let R08 Twin send chat messages that you type in it, to the robot's channel and the streams' channels. The app never writes one by itself.",
+        default: false,
+    },
     shareChat: {
         type: OptionType.BOOLEAN,
         description: "Show chat from the robot's channel and the streams' channels in R08 Twin. It stays on this computer.",
@@ -89,6 +99,7 @@ let statusTimer: ReturnType<typeof setInterval> | undefined;
 let highlighted: string | undefined;
 let lastPress = 0;
 let lastVote = 0;
+let lastSay = 0;
 /** Counts Aborts, so that a press that is still waiting for its button can tell. */
 let aborts = 0;
 let chat = new ChatLog();
@@ -313,6 +324,22 @@ async function vote(streamKey: string): Promise<string | undefined> {
     }
 }
 
+/** A message the user typed in the app, to one of the channels whose chat the app is shown. */
+async function say(channelId: string, text: string): Promise<string | undefined> {
+    if (!settings.store.allowChat) return "sending chat is turned off in the R08 Twin plugin settings";
+    if (!chatChannels().has(channelId)) return "that is not one of the robot's channels";
+    const content = text.trim();
+    if (!content) return "the message is empty";
+    if (content.length > SAY_MOST) return `the message is longer than ${SAY_MOST} characters`;
+    if (Date.now() - lastSay < SAY_COOLDOWN_MS) return "too soon after the last message";
+    lastSay = Date.now();
+    try {
+        await sendMessage(channelId, { content });
+    } catch (e: any) {
+        return `Discord refused the message: ${e?.body?.message ?? e?.message ?? e?.status ?? "unknown error"}`;
+    }
+}
+
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 async function onMessage(text: string) {
@@ -328,6 +355,9 @@ async function onMessage(text: string) {
     } else if (data.type === "vote") {
         const error = await vote(String(data.stream ?? ""));
         send({ type: "vote_result", error: error ?? null });
+    } else if (data.type === "say") {
+        const error = await say(String(data.channel_id ?? ""), String(data.text ?? ""));
+        send({ type: "say_result", error: error ?? null });
     } else if (data.type === "highlight") {
         highlighted = BUTTON_IDS.has(data.custom_id) ? data.custom_id : undefined;
         drawHighlight();

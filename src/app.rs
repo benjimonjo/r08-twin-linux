@@ -58,6 +58,11 @@ pub struct Options {
 
 /// What a plan depends on.
 type PlanFor = (Pose, Target, usize, Settings);
+/// What the drawn paths are for: the route's stops; the move to the target when none runs (from, to, joints); the
+/// panel's step size; the settings.
+type PathsFor = (Vec<Pose>, Option<(Pose, Pose, Option<Joints>)>, usize, Settings);
+/// The paths the spike's tip takes as planned: between the route's stops, and for the move.
+type Paths = (Vec<Vec<[f64; 3]>>, Vec<[f64; 3]>);
 type PadSets = (Bindings, Vec<Bindings>);
 type V3 = nalgebra::Vector3<f64>;
 /// What the check of a route's legs depends on.
@@ -234,6 +239,8 @@ pub struct App {
     fields: [String; 6],
     relative: bool,
     ghost: Option<(Pose, IkSolution)>,
+    /// The running move's planned path for the spike's tip, while one runs.
+    move_path: Option<Vec<[f64; 3]>>,
 
     ai_prompt: String,
     /// What the AI said about its last suggestion.
@@ -312,6 +319,8 @@ pub struct App {
     auto_cal: Option<String>,
     auto_reset: Option<Instant>,
     auto_job: bool,
+    /// The zoom of a camera that is calibrated before it is set up, if known.
+    new_cam_zoom: Option<f64>,
     /// How far along working it out is, 0 to 1, as the bits of an f32.
     auto_progress: Arc<std::sync::atomic::AtomicU32>,
     texture: Option<egui::TextureHandle>,
@@ -320,12 +329,18 @@ pub struct App {
     teach_result: String,
     /// Show only chat that names a position, or that comes from bots and streamers.
     chat_filter: ChatFilter,
+    /// A chat message being written, and the channel it goes to (its id).
+    say_text: String,
+    say_channel: Option<String>,
 
     pad_view: PadView,
     /// Unrounded target while the controller moves it.
     /// The last plan that was checked against the joint limits, and the one being checked.
     plan: Option<(PlanFor, limits::Plan)>,
     plan_job: Option<Receiver<(PlanFor, limits::Plan)>>,
+    /// The planned paths to draw, what they are for, and the ones being worked out.
+    paths: Option<(PathsFor, Paths)>,
+    paths_job: Option<Receiver<(PathsFor, Paths)>>,
     pad_target: [Option<f64>; 6],
     /// Name in the field for saving bindings.
     pad_name: String,
@@ -392,6 +407,9 @@ impl App {
         };
 
         let mut core = Core::new(cfg.settings.clone(), cfg.level);
+        if let Some(d) = &dir {
+            core.keep_refusals_in(d.join(crate::refusals::FILE));
+        }
         (core.table, core.banner) = (cfg.table, cfg.banner);
         core.pad_cfg = cfg.pad.clone();
         for (l, t) in notes {
@@ -459,6 +477,7 @@ impl App {
             fields: Default::default(),
             relative: false,
             ghost: None,
+            move_path: None,
             ai_prompt: String::new(),
             ai_note: String::new(),
             ai_waits: None,
@@ -508,15 +527,20 @@ impl App {
             auto_cal: None,
             auto_reset: None,
             auto_job: false,
+            new_cam_zoom: None,
             auto_progress: Arc::default(),
             texture: None,
             texture_t: 0.0,
             teach: Default::default(),
             teach_result: String::new(),
             chat_filter: ChatFilter::All,
+            say_text: String::new(),
+            say_channel: None,
             pad_view: PadView::default(),
             plan: None,
             plan_job: None,
+            paths: None,
+            paths_job: None,
             pad_target: [None; 6],
             pad_name: String::new(),
             pad_note: Default::default(),
@@ -584,6 +608,58 @@ impl App {
             self.plan_job = Some(rx);
         }
         None
+    }
+
+    /// The route's stops to draw: the running one's, or the one picked.
+    fn route_stops(&self) -> Vec<Pose> {
+        match &self.run {
+            Some(run) => run.steps.iter().map(|s| s.pose).collect(),
+            None => {
+                let route = self.route_sel.and_then(|i| self.cfg.routes.get(i));
+                let ws = route.and_then(|r| r.resolve(&self.cfg.waypoints).ok()).unwrap_or_default();
+                ws.iter().map(|w| w.pose).collect()
+            }
+        }
+    }
+
+    /// Keep the planned paths in step: between the route's stops, and from the robot to the target. Planning takes
+    /// too long for every frame, so it is done away from the window, and the paths from before are drawn meanwhile.
+    fn update_paths(&mut self, ctx: &egui::Context, core: &Core, pose: Option<Pose>) {
+        let to_target = match (&self.ghost, pose) {
+            (Some((to, _)), Some(from)) if !core.guide.active() => Some((from, *to, core.guide.joints)),
+            _ => None,
+        };
+        let wanted = (self.route_stops(), to_target, core.guide.panel.level, core.settings.clone());
+        if let Some(done) = self.paths_job.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.paths_job = None;
+            self.paths = Some(done);
+        }
+        if self.paths_job.is_some() || self.paths.as_ref().is_some_and(|(of, _)| *of == wanted) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let (stops, to_target, level, s) = &wanted;
+            let mut legs = Vec::new();
+            let mut at = *level;
+            for w in stops.windows(2) {
+                let plan = limits::plan(&w[0], &w[1].map(Some), at, s, None);
+                let (path, after) = crate::planner::tip_path(&w[0], &plan.presses, at);
+                legs.push(path);
+                at = after;
+            }
+            let to = match to_target {
+                Some((from, to, near)) => {
+                    let plan = limits::plan(from, &to.map(Some), *level, s, near.as_ref());
+                    crate::planner::tip_path(from, &plan.presses, *level).0
+                }
+                None => vec![],
+            };
+            _ = tx.send((wanted, (legs, to)));
+            ctx.request_repaint();
+        });
+        self.paths_job = Some(rx);
     }
 
     /// Keep the translucent target arm in step with the fields.
@@ -987,21 +1063,35 @@ impl App {
                 p.text(c + vec2(7.0, 0.0), Align2::LEFT_CENTER, i + 1, small.clone(), YELLOW);
             }
         }
-        // The route loaded, or the one running: its stops at the spike's tip, joined in order, in the target's colour.
+        // The route loaded, or the one running: its stops at the spike's tip, joined by the paths the planner would
+        // take between them, in the target's colour. And the move: from where the robot was to the target.
         let route_color = if self.ghost.is_some() { ghost_color } else { GREEN };
-        let (stops, next): (Vec<[f64; 3]>, Option<usize>) = match &self.run {
-            Some(run) => (run.steps.iter().map(|s| [s.pose[0], s.pose[1], s.pose[2]]).collect(), Some(run.at)),
-            None => {
-                let route = self.route_sel.and_then(|i| self.cfg.routes.get(i));
-                let ws = route.and_then(|r| r.resolve(&self.cfg.waypoints).ok()).unwrap_or_default();
-                (ws.iter().map(|w| [w.pose[0], w.pose[1], w.pose[2]]).collect(), None)
+        let stops: Vec<[f64; 3]> = self.route_stops().iter().map(|s| [s[0], s[1], s[2]]).collect();
+        let next = self.run.as_ref().map(|r| r.at);
+        let spots: Vec<Option<egui::Pos2>> = stops.iter().map(|s| at(&k::world_to_base(*s))).collect();
+        let (legs, to_target) = self.paths.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+        let draw_path = |path: &[[f64; 3]], color: Color32| {
+            let points: Vec<Option<egui::Pos2>> = path.iter().map(|s| at(&k::world_to_base(*s))).collect();
+            for w in points.windows(2) {
+                if let (Some(a), Some(b)) = (w[0], w[1]) {
+                    p.line_segment([a, b], Stroke::new(2.0, color.gamma_multiply(0.8)));
+                }
             }
         };
-        let spots: Vec<Option<egui::Pos2>> = stops.iter().map(|s| at(&k::world_to_base(*s))).collect();
-        for w in spots.windows(2) {
-            if let (Some(a), Some(b)) = (w[0], w[1]) {
-                p.line_segment([a, b], Stroke::new(2.0, route_color.gamma_multiply(0.8)));
+        if legs.len() + 1 == stops.len() {
+            legs.iter().for_each(|leg| draw_path(leg, route_color));
+        } else {
+            // Not worked out yet: straight between the stops.
+            for w in spots.windows(2) {
+                if let (Some(a), Some(b)) = (w[0], w[1]) {
+                    p.line_segment([a, b], Stroke::new(2.0, route_color.gamma_multiply(0.5)));
+                }
             }
+        }
+        let path = self.move_path.clone().unwrap_or(to_target);
+        draw_path(&path, ghost_color);
+        if let Some(start) = path.first().and_then(|s| at(&k::world_to_base(*s))) {
+            p.circle_stroke(start, 4.0, Stroke::new(1.5, ghost_color));
         }
         for (i, c) in spots.iter().enumerate() {
             let Some(c) = *c else { continue };
@@ -2431,7 +2521,41 @@ impl App {
         (color, text, hover)
     }
 
+    /// How far along whatever takes a while is, 0 to 1, and what it is: for the window bar.
+    fn progress(&self, core: &Core) -> Option<(f32, String)> {
+        if self.auto_job {
+            let done = f32::from_bits(self.auto_progress.load(std::sync::atomic::Ordering::Relaxed));
+            return Some((done, "Working out the camera".into()));
+        }
+        // Within a move: the presses made out of all it should take.
+        let (i, n) = core.guide.progress();
+        let pressed = if core.guide.active() && n > 0 { i.min(n) as f32 / n as f32 } else { 0.0 };
+        if let Some(run) = &self.run {
+            let n = run.steps.len().max(1);
+            let done = ((run.at as f32 + pressed) / n as f32).min(1.0);
+            let what = match run.name.as_str() {
+                TOUR if self.auto_cal.is_some() => "Calibrating: pose",
+                TOUR if self.tour_click => "Click tour: stop",
+                TOUR => "Picture tour: pose",
+                _ if run.pick => "Pick-up: step",
+                _ => "Route: stop",
+            };
+            return Some((done, format!("{what} {} of {n}", (run.at + 1).min(n))));
+        }
+        if self.auto_reset.is_some() {
+            return Some((0.0, "Calibrating: resetting the camera".into()));
+        }
+        if let Some(t) = &core.gap_test {
+            return Some((t.progress(), "Measuring press times".into()));
+        }
+        if core.guide.active() && n > 1 {
+            return Some((pressed, format!("Press {} of {n}", (i + 1).min(n))));
+        }
+        None
+    }
+
     fn window_bar(&mut self, ui: &mut Ui, core: &mut Core) {
+        let progress = self.progress(core);
         let (color, text, detail) = self.status(core);
         let title = format!("R08 Twin · {text}");
         if title != self.title {
@@ -2452,6 +2576,15 @@ impl App {
                 ui.painter().circle_filled(dot.center(), 4.5, color);
                 ui.painter().circle_stroke(dot.center(), 4.5, Stroke::new(1.0, Color32::from_black_alpha(90)));
                 // Room is left for the buttons on the right; a long state is cut short, and whole on hover.
+                if let Some((done, what)) = &progress {
+                    ui.add_space(6.0);
+                    let bar = egui::ProgressBar::new(*done)
+                        .text(format!("{what} · {:.0}%", done * 100.0))
+                        .desired_width(230.0)
+                        .desired_height(16.0);
+                    ui.add(bar);
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
                 ui.scope(|ui| {
                     ui.set_max_width((ui.available_width() - 360.0).max(80.0));
                     let hover = if detail.is_empty() { text.clone() } else { detail.clone() };
@@ -3013,6 +3146,53 @@ impl App {
             });
         }
         card(ui, "Chat", |ui| {
+            // Write back: the channels whose messages came, newest first.
+            let mut channels: Vec<(String, String)> = Vec::new();
+            for m in core.chat.newest_first() {
+                if !m.channel_id.is_empty() && !channels.iter().any(|(id, _)| *id == m.channel_id) {
+                    channels.push((m.channel_id.clone(), m.channel.clone()));
+                }
+            }
+            if self.say_channel.as_ref().is_none_or(|c| !channels.iter().any(|(id, _)| id == c)) {
+                self.say_channel = channels.first().map(|(id, _)| id.clone());
+            }
+            if let Some(id) = self.say_channel.clone() {
+                let name = channels.iter().find(|(c, _)| *c == id).map_or(String::new(), |(_, n)| n.clone());
+                let sending = core.say_pending.is_some();
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("say channel").width(110.0).selected_text(format!("#{name}")).show_ui(
+                        ui,
+                        |ui| {
+                            for (c, n) in &channels {
+                                ui.selectable_value(&mut self.say_channel, Some(c.clone()), format!("#{n}"));
+                            }
+                        },
+                    );
+                    let field = ui.add_enabled(
+                        !sending,
+                        egui::TextEdit::singleline(&mut self.say_text)
+                            .hint_text(format!("Message #{name}"))
+                            .char_limit(2000)
+                            .desired_width(ui.available_width() - 60.0),
+                    );
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let send = ui.add_enabled(!sending && !self.say_text.trim().is_empty(), egui::Button::new("Send"));
+                    if (enter || send.clicked()) && !self.say_text.trim().is_empty() {
+                        core.say(&id, &name, &self.say_text, clock());
+                        if core.say_pending.is_some() {
+                            self.say_text.clear();
+                        }
+                        field.request_focus();
+                    }
+                });
+                if sending {
+                    ui.label(RichText::new("Sending…").color(MUTED).size(12.0));
+                }
+            } else if self.cfg.use_discord {
+                ui.label(
+                    RichText::new("Writing back works once a message has come from a channel.").color(MUTED).size(12.0),
+                );
+            }
             ui.horizontal(|ui| {
                 for (f, name) in [
                     (ChatFilter::All, "All"),
@@ -3151,18 +3331,26 @@ impl App {
             let (was, now) = (pct(tried.before), pct(tried.after));
             let cam = self.cfg.cameras.iter_mut().find(|c| &c.name == name);
             let auto = std::mem::take(&mut self.auto_job);
+            // Calibrating: how much of the arm lands near yellow, the same way whichever camera came out best.
+            let pics = self.arm_pics.get(name).map(|p| p.0.as_slice()).unwrap_or_default();
+            let near = |fit: &camera::Fit, aspect: f64| {
+                format!("{:.0}% of the arm near yellow", camera::near_yellow_share(fit, pics, aspect) * 100.0)
+            };
             let text = match (cam, tried.fit) {
                 (Some(cam), Some(fit)) if auto => {
-                    let text = format!("Worked out from {used} pictures of the arm: {now}. It is {}.", fit.describe());
-                    cam.fit = Some(fit);
+                    let near = near(&fit, cam.aspect);
+                    let text = format!("Worked out from {used} pictures of the arm: {near}. It is {}.", fit.describe());
+                    cam.fit = Some(camera::Fit { arm: Some(camera::near_yellow_share(&fit, pics, cam.aspect)), ..fit });
                     core.log(Level::Good, format!("Camera “{name}”: {text}"));
-                    crate::notify::send("Camera calibrated", &format!("Camera “{name}”: {now}."), false);
+                    crate::notify::send("Camera calibrated", &format!("Camera “{name}”: {near}."), false);
                     text
                 }
                 (Some(_), None) if auto => {
                     let text = format!(
-                        "Not worked out: with {used} pictures, the best camera put {now}. Make sure the arm is in \
-                         view and well lit, or try from another place; clicking points by hand works too."
+                        "Not worked out: with {used} pictures, the best camera put only {:.0}% of the arm near \
+                         yellow, and 50% is needed. Make sure the arm is in view and well lit, or try from another \
+                         place; clicking points by hand works too.",
+                        tried.after.0 * 100.0
                     );
                     core.log(Level::Warn, format!("Camera “{name}”: {text}"));
                     text
@@ -3485,6 +3673,7 @@ impl App {
                     name.push('\'');
                 }
                 let mut cam = camera::Camera::new(name, frame);
+                cam.fov = self.new_cam_zoom.map(camera::fov_of_zoom);
                 if let Some(n) = self.panel_cam {
                     for c in self.cfg.cameras.iter_mut().filter(|c| c.number == Some(n)) {
                         c.number = None;
@@ -3503,7 +3692,16 @@ impl App {
         // The view that is worked out is the one Reset Camera comes back to.
         core.manual_press("Reset Camera");
         self.auto_reset = Some(Instant::now());
-        core.log(Level::Info, format!("Calibrating camera “{name}”: Reset Camera pressed; the arm moves in a moment."));
+        let lens = match self.cfg.cameras[ci].fov {
+            Some(fov) => format!("at {:.2}× zoom", camera::zoom_of_fov(fov)),
+            None => "with its zoom worked out too (set it next to Calibrate camera, if you know it, for a surer \
+                     distance)"
+                .to_owned(),
+        };
+        core.log(
+            Level::Info,
+            format!("Calibrating camera “{name}” {lens}: Reset Camera pressed; the arm moves in a moment."),
+        );
     }
 
     /// Work camera `name` out from the tour's pictures, away from the window; and, if it was worked out before, make
@@ -3532,7 +3730,14 @@ impl App {
         let progress = self.auto_progress.clone();
         let tell = move |f: f32| progress.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed);
         tell(0.0);
+        // The pictures are kept, to see what the camera was worked out from, and to work it out again elsewhere.
+        let saved = saved_pictures_dir(name);
+        core.log(Level::Info, format!("Camera “{name}”: its pictures are saved in {}", saved.display()));
         std::thread::spawn(move || {
+            if let Err(e) = camera::save_pictures(&pics, aspect, fov, &saved) {
+                eprintln!("Could not save the camera's pictures in {}: {e}", saved.display());
+            }
+            forget_old_pictures(saved.parent());
             // With a camera from before to make better too, that is the last tenth of the work.
             let share = if had.is_some() { 0.9 } else { 1.0 };
             let found = camera::solve_from_pictures(&pics, aspect, fov, &|f| tell(f * share));
@@ -3692,26 +3897,27 @@ impl App {
             let cam = &mut self.cfg.cameras[i];
             ui.label("Lens:");
             match cam.fov {
-                Some(mut fov) => {
-                    let edit = ui.add(egui::DragValue::new(&mut fov).range(5.0..=38.5).speed(0.1).suffix("° high"));
+                Some(fov) => {
+                    // Set as the camera's zoom, which is what the stream's cameras show; kept as how high it sees.
+                    let mut zoom = (camera::zoom_of_fov(fov) * 100.0).round() / 100.0;
+                    let edit = ui.add(egui::DragValue::new(&mut zoom).range(1.0..=20.0).speed(0.05).suffix("× zoom"));
                     if edit.changed() {
-                        cam.fov = Some(fov);
+                        cam.fov = Some(camera::fov_of_zoom(zoom));
                     }
                     if edit.drag_stopped() || edit.lost_focus() {
                         cam.refit();
                     }
-                    if ui.small_button("×").on_hover_text("Forget it: work the lens out from the clicks").clicked() {
+                    ui.label(RichText::new(format!("{fov:.1}° high")).color(MUTED));
+                    if ui.small_button("×").on_hover_text("Forget it: work the lens out").clicked() {
                         cam.fov = None;
                         cam.refit();
                     }
                 }
                 None => {
-                    ui.label(RichText::new("worked out from the clicks").color(MUTED));
-                    let hint = "Type in how high the lens sees, if you know it; the fit then keeps to it";
-                    if ui.small_button("Type it in").on_hover_text(hint).clicked() {
-                        // Start from what the clicks say, if anything.
-                        let now = cam.fit.as_ref().map(camera::Fit::fov_deg);
-                        cam.fov = Some(now.map_or(40.0, |f| (f * 10.0).round() / 10.0));
+                    ui.label(RichText::new("worked out").color(MUTED));
+                    let hint = "Set the camera's zoom, if you know it (1× is zoomed out); the fit then keeps to it";
+                    if ui.small_button("Set the zoom").on_hover_text(hint).clicked() {
+                        cam.fov = Some(camera::fov_of_zoom(1.0));
                         cam.refit();
                     }
                 }
@@ -3811,19 +4017,6 @@ impl App {
                         format!("Calibrating “{name}”: moving to pose {at} of {n}…")
                     };
                     ui.colored_label(YELLOW, text);
-                    if self.auto_job {
-                        let done = f32::from_bits(self.auto_progress.load(std::sync::atomic::Ordering::Relaxed));
-                        ui.add(egui::ProgressBar::new(done).show_percentage().desired_width(220.0));
-                        ui.ctx().request_repaint_after(Duration::from_millis(250));
-                    } else if let Some(run) = &self.run {
-                        // The tour: how many of its poses are done.
-                        let done = run.at as f32 / run.steps.len().max(1) as f32;
-                        ui.add(
-                            egui::ProgressBar::new(done)
-                                .text(format!("pose {} of {}", run.at, run.steps.len()))
-                                .desired_width(220.0),
-                        );
-                    }
                     if !self.auto_job && ui.button("Stop").clicked() {
                         if self.auto_reset.take().is_some() {
                             self.auto_cal = None;
@@ -3856,6 +4049,24 @@ impl App {
                     }
                 }
             });
+            // The lens of the camera on the stream, which calibrating keeps to: its zoom tells its distance.
+            if self.auto_cal.is_none() {
+                match self.shown_camera(&self.view_thumb) {
+                    Some(i) => self.lens_ui(ui, i),
+                    None => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Zoom of the camera on the stream:");
+                            let mut known = self.new_cam_zoom.is_some();
+                            if ui.checkbox(&mut known, "known").changed() {
+                                self.new_cam_zoom = known.then_some(1.0);
+                            }
+                            if let Some(z) = &mut self.new_cam_zoom {
+                                ui.add(egui::DragValue::new(z).range(1.0..=20.0).speed(0.05).suffix("× zoom"));
+                            }
+                        });
+                    }
+                }
+            }
             let px = frame.h as f64 / 1000.0;
             let shown = self.shown_camera(&self.view_thumb);
             let linked = self.cfg.cameras.iter().any(|c| c.number.is_some());
@@ -3888,7 +4099,7 @@ impl App {
                     }
                     let text = match &c.fit {
                         Some(f) if c.points.is_empty() && camera::believable(f) => match f.arm {
-                            Some(on) => format!("from pictures of the arm, {:.0}% of it on yellow", on * 100.0),
+                            Some(on) => format!("from pictures of the arm, {:.0}% of it near yellow", on * 100.0),
                             None => "from pictures of the arm".to_owned(),
                         },
                         None if c.points.is_empty() => "not worked out yet".to_owned(),
@@ -4078,6 +4289,22 @@ impl App {
 
     fn log_tab(&mut self, ui: &mut Ui, core: &Core) {
         self.copy_diagnostics(ui, core);
+        let title = format!("Where the robot refused ({})", core.refusals.len());
+        egui::CollapsingHeader::new(title).id_salt("refusals").show(ui, |ui| {
+            let file =
+                core.refusal_file.as_ref().map_or("not kept: the settings' folder is not usable".to_owned(), |p| {
+                    format!("Every one is kept in {}", p.display())
+                });
+            ui.label(RichText::new(file).color(MUTED).size(12.0));
+            if core.refusals.is_empty() {
+                ui.label(RichText::new("None yet.").color(MUTED));
+            } else if ui.button("Copy them all").clicked() {
+                ui.ctx().copy_text(core.refusals.join("\n"));
+            }
+            for line in core.refusals.iter().rev() {
+                ui.label(RichText::new(line).monospace().size(11.5));
+            }
+        });
         ui.separator();
         for l in core.log.iter().rev() {
             let color = match l.level {
@@ -4276,6 +4503,12 @@ impl eframe::App for App {
         self.run_tick(&mut core);
         let target = self.target(pose);
         self.update_ghost(pose, &target);
+        self.update_paths(&ui.ctx().clone(), &core, pose);
+        // While a move runs, its path is its plan, from where the robot was when it was made.
+        self.move_path = core
+            .guide
+            .planned()
+            .map(|(from, presses)| crate::planner::tip_path(&from, presses, core.guide.panel.level).0);
         match core.pad.go.take() {
             Some(t) if recent(Some(t)) => {
                 if let Ok(t) = &target {
@@ -4518,6 +4751,25 @@ impl eframe::App for AlreadyOpen {
 
 pub fn default_options() -> Options {
     Options { config_dir: config::dir(), ..Default::default() }
+}
+
+/// A new folder for the pictures a camera is calibrated from: in the cache, by the time and the camera's name.
+fn saved_pictures_dir(name: &str) -> std::path::PathBuf {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let name: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    update::cache_dir().join("calibration").join(format!("{secs}-{name}"))
+}
+
+/// Keep only the newest few calibrations' pictures.
+fn forget_old_pictures(dir: Option<&std::path::Path>) {
+    const KEEP: usize = 5;
+    let Some(Ok(entries)) = dir.map(std::fs::read_dir) else { return };
+    let mut all: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    // Named by the time, so newest last.
+    all.sort();
+    for old in all.iter().rev().skip(KEEP) {
+        let _ = std::fs::remove_dir_all(old);
+    }
 }
 
 #[cfg(test)]

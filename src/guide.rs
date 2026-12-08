@@ -63,6 +63,8 @@ pub enum Action {
     Press(String),
     ClearHighlight,
     Log(Level, String),
+    /// The robot refused this press here, or it had no effect: to be kept.
+    Refused(crate::refusals::Refusal),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +153,8 @@ pub struct Guide {
     seq_before: u64,
     /// The pose and reading last looked at, for `before` when a press is asked for.
     latest: (Pose, u64),
+    /// Where the robot was when the plan was made.
+    plan_from: Pose,
     /// The step size the panel text showed just before the press.
     step_seen: Option<usize>,
     /// The step size a late text for an earlier step press would show. That is not this press's doing.
@@ -205,6 +209,7 @@ impl Guide {
             before: [0.0; 6],
             seq_before: 0,
             latest: ([0.0; 6], 0),
+            plan_from: [0.0; 6],
             step_seen: None,
             step_late: None,
             step_unconfirmed: None,
@@ -270,6 +275,11 @@ impl Guide {
     }
 
     /// (presses done, presses planned) of the current plan.
+    /// While a job runs: where the robot was when its plan was made, and the plan.
+    pub fn planned(&self) -> Option<(Pose, &[Press])> {
+        self.active().then_some((self.plan_from, self.plan.as_slice()))
+    }
+
     pub fn progress(&self) -> (usize, usize) {
         (self.index.min(self.plan.len()), self.plan.len())
     }
@@ -331,7 +341,7 @@ impl Guide {
             let jogs = plan.presses.iter().filter(|p| matches!(p, Press::Jog { .. })).count();
             self.ahead = mode == Mode::Auto && s.press_ahead && jogs > 1 && plan.warning(s).is_none();
             self.moves = joint_moves(&pose, self.joints.as_ref(), &plan.presses);
-            self.plan = plan.presses;
+            (self.plan, self.plan_from) = (plan.presses, pose);
             (self.target, self.mode, self.t_start) = (target, mode, now);
             (self.axis_done, self.all_done) = ([f64::NEG_INFINITY; 6], f64::NEG_INFINITY);
             (self.index, self.rounds, self.presses, self.retries) = (0, 0, 0, 0);
@@ -693,7 +703,16 @@ impl Guide {
     /// A jog had no effect. A turn the robot refuses is left for later, then tried in smaller steps.
     /// `seen`: the banner showed the robot take the press and stop again, so no late move can follow.
     fn refused(&mut self, now: f64, pose: &Pose, s: &Settings, seen: bool) {
-        let Press::Jog { axis, .. } = self.plan[self.index] else { return self.no_effect() };
+        let Press::Jog { axis, level, .. } = self.plan[self.index] else { return self.no_effect() };
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.out.push(Action::Refused(crate::refusals::Refusal {
+            when,
+            button: self.plan[self.index].button(),
+            pose: *pose,
+            level,
+            joints: self.joints.map(|q| limits::angles(&q)),
+            seen,
+        }));
         // A user may simply have missed the button; let them try once more. Not if the robot was seen to refuse it.
         if axis < 3 || self.mode == Mode::Assist && self.retries == 0 && !seen {
             return self.no_effect();
@@ -864,7 +883,7 @@ impl Guide {
         // Corrections go one press at a time, so that each is checked.
         self.ahead = false;
         self.moves = joint_moves(pose, self.joints.as_ref(), &plan.presses);
-        self.plan = plan.presses;
+        (self.plan, self.plan_from) = (plan.presses, *pose);
         (self.index, self.retries) = (0, 0);
         let text = format!("Re-planned ({why}): {} presses   {}", self.plan.len(), describe_plan(&self.plan));
         self.log(Level::Warn, text);

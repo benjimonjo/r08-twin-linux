@@ -80,6 +80,11 @@ pub struct GapTest {
 }
 
 impl GapTest {
+    /// How far along the test is, 0 to 1: the times tried out of all it may try. It may end sooner.
+    pub fn progress(&self) -> f32 {
+        if self.done.is_some() { 1.0 } else { self.at as f32 / GAPS.len() as f32 }
+    }
+
     /// Start, with the panel at step size `level`. `plus_larger`: Step+ makes the step bigger.
     pub fn start(level: usize, plus_larger: bool) -> Self {
         let want = if level >= LEVELS[1] { LEVELS[1] } else { LEVELS[0] };

@@ -182,12 +182,12 @@ impl Install {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("r08-twin")
 }
 
 #[cfg(target_os = "linux")]
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache");
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)

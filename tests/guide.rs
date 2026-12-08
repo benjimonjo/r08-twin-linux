@@ -92,6 +92,7 @@ impl Rig {
                     self.events.push(Event::PressResult { button: b, error: None });
                 }
                 Action::Log(_, t) => self.log += &format!("{:.1} {t}\n", self.now),
+                Action::Refused(r) => self.log += &format!("{:.1} KEPT {}\n", self.now, r.line()),
                 _ => {}
             }
         }
@@ -652,6 +653,11 @@ fn a_refusal_is_seen_at_once_from_the_banner() {
                 line.split(' ').next().unwrap().parse().unwrap()
             };
             let took = time("was refused") - time("Started");
+            // Kept with the whole position, and how it showed.
+            let kept = r.log.lines().find(|l| l.contains("KEPT")).unwrap_or_else(|| panic!("kept: {case}"));
+            assert!(kept.contains("Za+ refused at step") && kept.contains("Xa ") && kept.contains("Za "), "{kept}");
+            let how = if banner { "showed MOVING" } else { "had no effect" };
+            assert!(r.log.lines().filter(|l| l.contains("KEPT")).any(|l| l.contains(how)), "{how}: {case}");
             // Without the banner it can only wait for the error timeout (10 s here), twice: once more, then refused.
             if banner {
                 assert!(took < 12.0, "{took:.1} s: {case}");

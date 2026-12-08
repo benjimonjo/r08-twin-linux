@@ -186,13 +186,15 @@ the settings and the buttons to minimise, maximise and close. Drag the bar to mo
 and drag an edge to resize. The settings open in a window of their own.
 
 Next to the name, the bar says what the robot and the app are doing, and the whole bar takes its colour. It shows the
-most pressing of these: a move that needs attention (red); the robot's panel in some other state than IDLE or MOVING
-(red); a paused move (amber); a move going on, with the route or tour and which press of how many (yellow); a vote or a
-second press of Go (amber); calibrating a camera, taking the tour's pictures or making a camera better (yellow); the robot
-moving without a move of the app's (yellow); a route waiting for its next move (green); the robot idle (green); the
-read-out lost (red); nothing read yet (grey). Hover to see all that apply, in that order. Without the banner marked,
-moving is told from the numbers changing. The desktop's window title says the same, so it shows in the taskbar. **Colour
-the window bar** in the settings turns the colour off, leaving the dot and the words.
+most pressing of these (and, for anything that takes a while, a progress bar: calibrating a camera and working it out, a
+picture or click tour, a route, a pick-up, the presses of a move, measuring the time between presses): a move that needs
+attention (red); the robot's panel in some other state than IDLE or MOVING (red); a paused move (amber); a move going
+on, with the route or tour and which press of how many (yellow); a vote or a second press of Go (amber); calibrating a
+camera, taking the tour's pictures or making a camera better (yellow); the robot moving without a move of the app's
+(yellow); a route waiting for its next move (green); the robot idle (green); the read-out lost (red); nothing read yet
+(grey). Hover to see all that apply, in that order. Without the banner marked, moving is told from the numbers changing.
+The desktop's window title says the same, so it shows in the taskbar. **Colour the window bar** in the settings turns
+the colour off, leaving the dot and the words.
 
 To switch between Discord accounts, e.g. your main and an alt, give each account's R08Twin plugin its own port (42808 and
 42809, say) and type the port of the one you want under **Discord plugin** in the settings, then press Enter or **Use**. The app
@@ -254,8 +256,11 @@ at its stop, to try again or **Skip this stop**. **End the route** stops followi
 waypoint that is deleted has to be removed from the route too.
 
 The route picked under **Route** is drawn in the 3D view, and on the picture with **On camera**: a numbered dot at the
-spike's tip for each stop, joined in order, in the target arm's colour (green, or amber when the model cannot reach the
-target). While a route, a picture tour or a pick-up runs, its own stops are drawn, with a ring round the one it is going to.
+spike's tip for each stop, joined by the path the planner would take between them, one axis at a time as it presses, in
+the target arm's colour (green, or amber when the model cannot reach the target). While a route, a picture tour or a
+pick-up runs, its own stops are drawn, with a ring round the one it is going to. The move to the target is drawn the same
+way, from a small ring where it starts: from the robot to the target fields, or, while a move runs, its plan from where
+the robot was when it was made. The paths are worked out away from the window, so a new one shows a moment later.
 
 **Export…** saves all waypoints, routes and mapped objects in one file. **Import…**, or dropping such a file on the window
 while the Move tab is open, reads one. If it has routes, choose which one (when there are several) and where it goes:
@@ -308,13 +313,23 @@ under **4. Cameras**. It needs nothing else from you:
 2. It moves the arm by itself, pressing for you, to up to 12 poses within about 14 in of where it is now, never lower.
    Only the joint limits are checked, not other things in the cell, so start it where the arm has room.
 3. At each pose it waits for the arm to stand still and keeps where the robot's yellow paint is in the picture.
-4. From at least 6 such pictures it works the camera out: where the yellow is in each picture gives a first guess, and
-   then the camera is moved until the model's arm lands on the yellow in all of them. Yellow that stays put in nearly
-   every picture, such as a sign, is not taken for the arm. If the camera was worked out before, the better of the old
-   and the new is kept.
+4. From at least 6 such pictures it works the camera out. Only yellow that moves between the pictures counts at first:
+   yellow that stays put, such as a lit sign, the robot's base or a machine, and lone dots of twinkling lights, are left
+   out, and so are the parts of the model's arm that hardly move. Where that yellow is in each picture gives first
+   guesses, as do cameras all around, judged by the pictures; the best are moved until the model's arm lands on the
+   moving yellow, and covers it, in all the pictures. Last, all the yellow is used to settle it, when that clearly fits
+   better. If the camera was worked out before, the better of the old and the new is kept. This takes a minute or two;
+   the window bar shows how far along it is.
 
-The Log and a notification say how much of the arm lands on yellow. Under 60% it is not taken: move the arm where the
-camera sees more of it, make sure it is lit, and try again. **Stop** ends it at any time.
+The Log and a notification say how much of the model's arm lands within 2 cells of the small picture (about 1.4% of its
+height) of yellow. Not all of it can: the real arm has dark motors and covers where the model is yellow, and things may
+hang on the spikes. Under 50% the camera is not taken: move the arm where the camera sees more of it, make sure it is
+lit, and try again. **Stop** ends it at any time. A camera far away and zoomed in looks much like one nearer and wider,
+so its distance may be some way off; what it draws near the arm is what counts.
+
+Its pictures, small, are saved with the arm's joints in each, in `calibration` in the app's cache folder (on Linux
+`~/.cache/r08-twin/calibration`), the newest 5 calibrations. The Log names the folder. They show what the camera was worked
+out from, and a developer can work it out again from them with the ignored test `replay_saved_pictures`.
 
 Clicking points by hand still works, for a camera that sees too little of the arm: open **By hand: click points on the
 picture** under the camera. Type a name and press **New camera** first for a camera that is not in the list. Then, again
@@ -324,13 +339,13 @@ camera is worked out; from 8 on, its lens bending is too. Each point says how ma
 camera puts the tip, and the picture shows that as a red line. Remove a point that is far off, or click again at the same
 pose to move it. Do the same for the other camera.
 
-**Lens** says how high the camera's lens sees. Normally the fit works it out from the clicks, which tell it well only
-when they are spread out: near and far from the camera, high and low. If you know it, **Type it in** and the fit keeps
-to it; × forgets it again. The stream's cameras have a 1/2.8" sensor behind a 4.7–94 mm zoom lens, so they see at most
-37° high, fully zoomed out; the fit never goes wider than that. How far Reset Camera zooms in is not known, so the lens
-still comes from the clicks. The stream's camera buttons cannot measure it: a narrow view barely changes shape when
-turned a few degrees, so the pictures cannot tell one lens from another. For the same reason, far away and zoomed in,
-clicks and arm pictures tell distance from zoom only when they are spread out near and far from the camera.
+**Lens** is the camera's zoom, which is how high it sees. The stream's cameras have a 1/2.8" sensor (3.15 mm high for a
+16:9 picture) behind a 4.7–94 mm zoom lens: at 1× they see 37° high, at 2× 19°, at 4× 9.6°. After Reset Camera, the
+front camera is at 1× and the side camera at 4×. Set it next to **Calibrate camera** for the camera on the stream (for
+one that is not set up yet, tick **known** and type it), or under the camera; the fit then keeps to it, and × forgets it.
+It matters: a camera far away and zoomed in looks much like one nearer and wider, so without the zoom the camera's
+distance comes from small differences and may be some way off. Unknown, it is worked out, never wider than 1×. A camera
+worked out from pictures keeps its fit when the zoom is changed: calibrate it again.
 
 Clicks can also go on the round cover in the middle of the shoulder (J2), elbow (J3) or wrist (J5): pick which above the
 points before clicking. Such a click only says that the joint's axis passes there, so it counts for half a tip; at least
@@ -405,11 +420,24 @@ instead, and its Log says so; where the desktop does not let a window take the f
 attention. When the open copy is from before 0.1.8 or keeps its settings elsewhere, only a small window opens to say
 that it is open: **Close** leaves it alone; **Open anyway** opens a second copy all the same.
 
+## Where the robot refuses
+
+When the robot refuses a press, or a press has no effect, while the app moves it, a line is added to `refusals.txt` in
+the settings' folder (on Linux `~/.config/r08-twin/refusals.txt`). It has the time (UTC), the button, the panel's step
+size, the whole position (X, Y and Z in inches, Xa, Ya and Za in degrees), the model's joint angles there, and whether the
+robot showed MOVING and stopped (a refusal) or nothing happened at all (which may also be a lost press). The file is only
+ever added to. The Log tab shows the newest 200 under **Where the robot refused**, with **Copy them all**.
+
 ## Stream tab
 
 Shows what the plugin knows about the streams on the robot's server (who, where, channel status, viewers, picture size), the
 control panel's text, and chat from the robot's channel and the streams' channels. If a message names a position, such as
 `X 62.5 Y -10 Z -20`, a button puts it into the target fields. Chat never moves the robot, and it is not saved.
+
+To write back, pick the channel above the chat, type, and press **Send** or Enter. The message goes out from your Discord
+account the way Discord sends what you type there, and the Log says whether it was sent. It only works with **Let R08 Twin
+send chat** turned on in the plugin's settings, which is off at first, and only to the channels whose chat the app shows.
+Only what you type and send goes: the app, its AI tools and its moves never write to the chat by themselves.
 
 ## Local AI
 
@@ -525,6 +553,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `guide.rs` | Carries out a plan and verifies it. No I/O |
 | `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |
 | `chat.rs` | Chat from Discord, and positions named in it |
+| `refusals.rs` | Where the robot refused to move, kept in a file with the whole position |
 | `core.rs` | Background threads that tie these together |
 | `capture.rs`, `x11.rs` | Screen share through the portal and PipeWire, or from the X server |
 | `cloth.rs` | The tarp over the turntable, as a cloth simulation that sleeps while the arm stands still |

@@ -8,6 +8,7 @@ const stubs: Record<string, string> = {
     "@api/Settings": `export const definePluginSettings = d => ({
         store: globalThis.store = Object.fromEntries(Object.entries(d).map(([k, v]) => [k, v.default])) });`,
     "@api/PluginManager": "export const isPluginEnabled = () => globalThis.sidebar;",
+    "@utils/discord": "export const sendMessage = async (channel, data) => void globalThis.said.push([channel, data.content]);",
     "@utils/types": "export default p => p; export const OptionType = {};",
     "@webpack/common": `export const MessageStore = { getMessages: id => ({ toArray: () => globalThis.messages[id] ?? [] }) };
         export const ChannelStore = { getChannel: id => globalThis.channels[id] };
@@ -108,6 +109,7 @@ Object.assign(g, {
     }] },
     openChannel: () => (visible = true),
     requests: [],
+    said: [],
     // In the stream's voice channel: me (3), a viewer (11), another controller (12) and a bot with the role (13).
     voice: { 2: { 3: {}, 11: {}, 12: {}, 13: {} } },
     memberRoles: { 11: ["1"], 12: ["70"], 13: ["70"] },
@@ -168,7 +170,7 @@ test("plugin behaviour", async t => {
             },
             {
                 type: "chat", messages: [{
-                    id: "10", channel: "robot", author: "user9", bot: true, streamer: false, time: 1420070400000,
+                    id: "10", channel: "robot", channel_id: "5", author: "user9", bot: true, streamer: false, time: 1420070400000,
                     text: "Step: 5 in",
                 }],
             },
@@ -402,6 +404,24 @@ test("plugin behaviour", async t => {
         assert.match(await vote(`guild:${GUILD}:2:3`), /turned off/);
         g.store.allowPress = true;
         g.myRoles = ["1", "70"];
+    });
+    await t.test("sends chat the user typed in the app, only when allowed and only to the robot's channels", async () => {
+        const say = async (channel_id: string, text: string) => {
+            sent.length = 0;
+            deliver([JSON.stringify({ type: "say", channel_id, text })]);
+            for (let i = 0; i < 100 && !sent.some(m => m.type === "say_result"); i++) await tick();
+            return sent.find(m => m.type === "say_result").error;
+        };
+        assert.match(await say("5", "hello"), /turned off/);
+        g.store.allowChat = true;
+        assert.match(await say("99", "hello"), /not one of the robot's channels/);
+        assert.match(await say("2", "   "), /empty/);
+        assert.match(await say("2", "x".repeat(2001)), /longer than 2000/);
+        assert.deepEqual(g.said, []);
+        assert.equal(await say("2", " hello robot "), null);
+        assert.match(await say("2", "again"), /too soon/);
+        assert.deepEqual(g.said.splice(0), [["2", "hello robot"]]);
+        g.store.allowChat = false;
     });
     plugin.stop();
     assert.equal(closed, 1);
