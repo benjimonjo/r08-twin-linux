@@ -1,10 +1,6 @@
 //! Files that the user chooses in the desktop's file dialog: controller bindings, and waypoints with objects.
 use anyhow::{Context, Result, bail};
-use ashpd::desktop::ResponseError;
-use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
-use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// What kind of file, as the dialog names it.
@@ -44,22 +40,43 @@ pub fn local_path(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    Some(OsString::from_vec(out).into())
+    path_from_bytes(out)
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    Some(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes).into())
+}
+
+/// `/C:/Users/a` is `C:\Users\a`.
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    let text = String::from_utf8(bytes).ok()?;
+    let drive = text.as_bytes().get(2) == Some(&b':');
+    Some(PathBuf::from(if drive { &text[1..] } else { &text }))
 }
 
 /// The chosen file; `None` if the user cancelled.
-fn chosen(answer: ashpd::Result<SelectedFiles>) -> Result<Option<PathBuf>> {
+#[cfg(target_os = "linux")]
+fn chosen(answer: ashpd::Result<ashpd::desktop::file_chooser::SelectedFiles>) -> Result<Option<PathBuf>> {
     match answer {
         Ok(files) => {
             let uri = files.uris().first().context("no file was chosen")?;
             Ok(Some(local_path(uri.as_str()).context("only files on this computer can be used")?))
         }
-        Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(None),
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => Ok(None),
         Err(e) => Err(e).context("the desktop's file dialog did not work"),
     }
 }
 
+/// The user's documents folder.
+#[cfg(not(target_os = "linux"))]
+pub fn documents_dir() -> Option<PathBuf> {
+    [dirs::document_dir(), dirs::home_dir()].into_iter().flatten().find(|d| d.is_dir())
+}
+
 /// The user's documents folder, as the desktop names it in `user-dirs.dirs`; else `~/Documents`, else home.
+#[cfg(target_os = "linux")]
 pub fn documents_dir() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
@@ -68,6 +85,7 @@ pub fn documents_dir() -> Option<PathBuf> {
 }
 
 /// `XDG_DOCUMENTS_DIR` in the text of a `user-dirs.dirs` file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn documents_in(text: &str, home: &Path) -> Option<PathBuf> {
     let line = text.lines().find_map(|l| l.trim().strip_prefix("XDG_DOCUMENTS_DIR="))?;
     let value = line.trim().trim_matches('"');
@@ -79,20 +97,60 @@ fn documents_in(text: &str, home: &Path) -> Option<PathBuf> {
     .filter(|p| p != home)
 }
 
-fn filter(kind: &Kind) -> FileFilter {
-    FileFilter::new(kind.what).glob(&format!("*.{}", kind.ext))
+#[cfg(target_os = "linux")]
+fn filter(kind: &Kind) -> ashpd::desktop::file_chooser::FileFilter {
+    ashpd::desktop::file_chooser::FileFilter::new(kind.what).glob(&format!("*.{}", kind.ext))
+}
+
+/// Ask the desktop's portal where to save. `Ok(None)` if the user cancelled, `Err` if there is no dialog.
+#[cfg(target_os = "linux")]
+fn ask_save(kind: &Kind, offered: &str) -> Result<Option<PathBuf>> {
+    use ashpd::desktop::file_chooser::SelectedFiles;
+    chosen(pollster::block_on(async {
+        let ask = SelectedFiles::save_file().title(format!("Export {}", kind.what.to_lowercase()).as_str());
+        let ask = ask.current_name(offered).filter(filter(kind)).current_folder::<PathBuf>(documents_dir())?;
+        ask.send().await?.response()
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn ask_open(kind: &Kind) -> Result<Option<PathBuf>> {
+    use ashpd::desktop::file_chooser::SelectedFiles;
+    chosen(pollster::block_on(async {
+        let ask = SelectedFiles::open_file().title(format!("Import {}", kind.what.to_lowercase()).as_str());
+        ask.multiple(false).filter(filter(kind)).current_folder::<PathBuf>(documents_dir())?.send().await?.response()
+    }))
+}
+
+/// The system's own dialog. The asynchronous kind, so that it may be asked from any thread: on macOS it runs on the
+/// main thread by itself.
+#[cfg(not(target_os = "linux"))]
+fn dialog(kind: &Kind, verb: &str) -> rfd::AsyncFileDialog {
+    let d = rfd::AsyncFileDialog::new()
+        .set_title(format!("{verb} {}", kind.what.to_lowercase()))
+        .add_filter(kind.what, &[kind.ext]);
+    match documents_dir() {
+        Some(dir) => d.set_directory(dir),
+        None => d,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ask_save(kind: &Kind, offered: &str) -> Result<Option<PathBuf>> {
+    let file = pollster::block_on(dialog(kind, "Export").set_file_name(offered).save_file());
+    Ok(file.map(|f| f.path().to_path_buf()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ask_open(kind: &Kind) -> Result<Option<PathBuf>> {
+    Ok(pollster::block_on(dialog(kind, "Import").pick_file()).map(|f| f.path().to_path_buf()))
 }
 
 /// Ask where to save `data`, offering `name`. Without a file dialog it goes into a new file in `fallback`. Blocks
 /// until the user has answered.
 pub fn save<T>(kind: &Kind, name: &str, data: &[u8], fallback: &Path) -> Result<Done<T>> {
     let offered = file_name(name, kind.fallback_name, kind.ext);
-    let answer = pollster::block_on(async {
-        let ask = SelectedFiles::save_file().title(format!("Export {}", kind.what.to_lowercase()).as_str());
-        let ask = ask.current_name(offered.as_str()).filter(filter(kind)).current_folder::<PathBuf>(documents_dir())?;
-        ask.send().await?.response()
-    });
-    let path = match chosen(answer) {
+    let path = match ask_save(kind, &offered) {
         Ok(Some(path)) => path,
         Ok(None) => return Ok(Done::Cancelled),
         Err(_) => return save_in(kind, name, data, fallback).map(Done::Saved),
@@ -121,11 +179,7 @@ pub fn save_in(kind: &Kind, name: &str, data: &[u8], dir: &Path) -> Result<PathB
 
 /// Ask for a file to open. `None` if the user cancelled. Blocks until the user has answered.
 pub fn open(kind: &Kind) -> Result<Option<PathBuf>> {
-    let answer = pollster::block_on(async {
-        let ask = SelectedFiles::open_file().title(format!("Import {}", kind.what.to_lowercase()).as_str());
-        ask.multiple(false).filter(filter(kind)).current_folder::<PathBuf>(documents_dir())?.send().await?.response()
-    });
-    chosen(answer).context("drop the file onto this window instead")
+    ask_open(kind).context("drop the file onto this window instead")
 }
 
 /// The bytes of a file that should be small. A larger one is refused rather than read whole.
@@ -158,6 +212,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_windows_address_has_its_drive() {
+        assert_eq!(local_path("file:///C:/Users/a/x%20y.json"), Some(r"C:\Users\a\x y.json".into()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn the_documents_folder_comes_from_user_dirs() {
         let home = Path::new("/home/a");
         let text = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n";

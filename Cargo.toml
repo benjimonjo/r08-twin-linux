@@ -9,16 +9,16 @@ description = "Live 3D twin and jog-panel guide for the R08 robot stream"
 # without an SDL 3 package. Needs cmake and a C compiler.
 # SDL is only used for game controllers, so it may be built without X11 or Wayland.
 static-sdl = ["sdl3/build-from-source-static", "dep:sdl3-sys", "sdl3-sys/sdl-unix-console-build"]
+# The same for the Windows and macOS builds, which have no SDL 3 to link against either.
+bundled-sdl = ["sdl3/build-from-source-static"]
 
 [dependencies]
 ab_glyph = "0.2.32"
 anyhow = "1.0.105"
-ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "screencast"] }
 base64 = "0.23.1"
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "links"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 nalgebra = "0.35.0"
-pipewire = "0.10.1"
 pollster = "1.0.3"
 sdl3 = "0.23.0"
 sdl3-sys = { version = "0.7.4", optional = true }
@@ -27,8 +27,20 @@ sha2 = "0.11"
 serde_json = "1.0.154"
 tungstenite = "0.30.0"
 ureq = "3.5.2"
-x11rb = { version = "0.13.2", default-features = false, features = ["randr", "composite"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+# Linux: screen sharing through the desktop's portal and PipeWire, or straight from the X server, and the portal's
+# file dialog.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "screencast"] }
+pipewire = "0.10.1"
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "composite"] }
+
+# Windows and macOS: the system's own screen capture, file dialogs and folders.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+dirs = "7.0.0"
+rfd = "0.18.0"
+xcap = "0.9.11"
 
 # The digit reader and IK are too slow to test or use unoptimised.
 [profile.dev]

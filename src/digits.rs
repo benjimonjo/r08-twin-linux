@@ -209,6 +209,17 @@ fn render_seeds() -> Vec<Template> {
         fonts.extend(bundled.and_then(|p| load(&p)));
     }
     if fonts.is_empty() {
+        // Windows and macOS have Arial, which is drawn like Liberation Sans.
+        let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let others = [
+            format!(r"{windows}\Fonts\arial.ttf"),
+            format!(r"{windows}\Fonts\segoeui.ttf"),
+            "/System/Library/Fonts/Supplemental/Arial.ttf".into(),
+            "/Library/Fonts/Arial.ttf".into(),
+        ];
+        fonts.extend(others.iter().filter_map(|p| load(p)));
+    }
+    if fonts.is_empty() {
         // The GUI toolkit always ships Hack, a relative of DejaVu Sans Mono.
         let defs = eframe::egui::FontDefinitions::default();
         fonts.extend(defs.font_data.get("Hack").and_then(|d| FontVec::try_from_vec((*d.font).as_ref().to_vec()).ok()));

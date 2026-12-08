@@ -5,6 +5,7 @@
 //! * A distribution package is installed with the distribution's own tool, through `pkexec`, which asks for the
 //!   password. A package of the same name from anywhere else is left alone.
 //! * A program built from source is only told about.
+//! * On Windows and macOS the new version is only told about, with a link to download it.
 //!
 //! Every download is checked against the release's `SHA256SUMS` before it is used. Nothing restarts by itself: the new
 //! version runs from the next start, or when the user presses Restart.
@@ -74,15 +75,24 @@ pub enum Install {
     Package(Manager, String),
     /// Built from source, or somewhere this does not know.
     Other(PathBuf),
+    /// Windows or macOS: the user downloads new versions.
+    Manual(PathBuf),
 }
 
 impl Install {
+    #[cfg(not(target_os = "linux"))]
+    pub fn detect() -> Self {
+        Install::Manual(std::env::current_exe().unwrap_or_default())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn detect() -> Self {
         let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
         let exe = std::env::current_exe().unwrap_or_default();
         Self::detect_from(appimage, &exe, &crate::desktop::data_dir(), package_of)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn detect_from(
         appimage: Option<PathBuf>,
         exe: &Path,
@@ -110,6 +120,7 @@ impl Install {
             Install::User(p) => format!("installed for this user in {}", p.display()),
             Install::Package(m, name) => format!("{m:?} package {name}").to_lowercase(),
             Install::Other(p) => format!("built from source, {}", p.display()),
+            Install::Manual(p) => format!("{} app, {}", std::env::consts::OS, p.display()),
         }
     }
 
@@ -128,6 +139,11 @@ impl Install {
             Install::Other(_) => {
                 Some("This copy was built from source: pull the new version and build it again.".into())
             }
+            Install::Manual(_) => Some(
+                "Download the new version from the releases page and put it in place of this one, with the app \
+                 closed."
+                    .into(),
+            ),
             _ => None,
         }
     }
@@ -142,14 +158,14 @@ impl Install {
             Install::AppImage(_) => Some("-x86_64.AppImage"),
             Install::User(_) => Some("-x86_64.tar.gz"),
             Install::Package(m, _) => Some(m.suffix()),
-            Install::Other(_) => None,
+            Install::Other(_) | Install::Manual(_) => None,
         }
     }
 
     /// The program to start after an update.
     pub fn program(&self) -> PathBuf {
         match self {
-            Install::AppImage(p) | Install::Other(p) => p.clone(),
+            Install::AppImage(p) | Install::Other(p) | Install::Manual(p) => p.clone(),
             Install::User(dir) => dir.join("r08-twin"),
             Install::Package(..) => SYSTEM_PROGRAM.into(),
         }
@@ -165,6 +181,12 @@ impl Install {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn cache_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("r08-twin")
+}
+
+#[cfg(target_os = "linux")]
 fn cache_dir() -> PathBuf {
     let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache");
     std::env::var_os("XDG_CACHE_HOME")
@@ -174,12 +196,14 @@ fn cache_dir() -> PathBuf {
         .join("r08-twin")
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn which(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(program)).find(|p| p.is_file())
 }
 
 /// The package that owns `file`, asking each package manager that is there.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn package_of(file: &Path) -> Option<(Manager, String)> {
     let ask = |program: &str, args: &[&str]| {
         which(program)?;
@@ -336,14 +360,15 @@ pub fn install(install: &Install, file: &Path) -> Result<()> {
         Install::User(dir) => replace_folder(file, dir),
         Install::Package(m, _) => install_package(*m, file),
         Install::Other(_) => bail!("this copy was built from source"),
+        Install::Manual(_) => bail!("download the new version from the releases page"),
     };
     _ = std::fs::remove_file(file);
     result
 }
 
 fn replace_appimage(file: &Path, path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
+    #[cfg(unix)]
+    std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     // Running copies keep the old file: it stays until they end.
     std::fs::rename(file, path).with_context(|| format!("could not replace {}", path.display()))
 }
@@ -406,11 +431,20 @@ pub fn restart_after_exit(program: PathBuf) {
 }
 
 /// If a restart was asked for, become the new program, with the same options. Returns only if that failed.
+#[cfg(unix)]
 pub fn restart_if_asked() -> Result<()> {
     use std::os::unix::process::CommandExt;
     let Some(program) = RESTART.lock().unwrap().take() else { return Ok(()) };
     let err = Command::new(&program).args(std::env::args_os().skip(1)).exec();
     Err(err).with_context(|| format!("could not start {}", program.display()))
+}
+
+/// If a restart was asked for, start the new program, with the same options, and let this one end.
+#[cfg(not(unix))]
+pub fn restart_if_asked() -> Result<()> {
+    let Some(program) = RESTART.lock().unwrap().take() else { return Ok(()) };
+    Command::new(&program).args(std::env::args_os().skip(1)).spawn()?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------ in the background
@@ -671,8 +705,11 @@ mod tests {
         assert_eq!(done.load(Ordering::Relaxed), new.len() as u64);
         install(&i, &file).unwrap();
         assert_eq!(std::fs::read(&app).unwrap(), new);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&app).unwrap().permissions().mode() & 0o777, 0o755);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&app).unwrap().permissions().mode() & 0o777, 0o755);
+        }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing left behind");
 
         // A download that does not match its checksum changes nothing.
@@ -686,6 +723,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_user_install_gets_the_new_folder() {
         let root = std::env::temp_dir().join(format!("r08-update-u-{}", std::process::id()));
         let dir = root.join("data/r08-twin-rust");

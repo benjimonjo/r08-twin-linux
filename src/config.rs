@@ -5,7 +5,7 @@ use crate::gamepad::PadConfig;
 use crate::objects::Object;
 use crate::reader::Region;
 use crate::routes::Route;
-use crate::x11;
+use crate::screens;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,7 +45,8 @@ pub struct Config {
     /// Lets the desktop reopen the same screen share without asking.
     pub capture_token: Option<String>,
     /// What was last captured in an X11 session.
-    pub x11_target: Option<x11::Target>,
+    /// The screen or window chosen in the app's own menu. Named for X11, where it began.
+    pub x11_target: Option<screens::Target>,
     /// The stream last read through Discord.
     pub discord: Option<DiscordStream>,
     /// Read that one instead of the shared screen.
@@ -80,6 +81,14 @@ impl Default for Config {
     }
 }
 
+/// Where the settings live: `~/.config/r08-twin` on Linux, `~/Library/Application Support/r08-twin` on macOS,
+/// `%APPDATA%\r08-twin` on Windows.
+#[cfg(not(target_os = "linux"))]
+pub fn dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_default().join("r08-twin")
+}
+
+#[cfg(target_os = "linux")]
 pub fn dir() -> PathBuf {
     let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config");
     std::env::var_os("XDG_CONFIG_HOME")
@@ -109,11 +118,14 @@ impl Config {
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join("config.json.tmp");
-        // Owner-only: the capture token reopens a screen share.
-        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        // Owner-only: the capture token reopens a screen share. On Windows the user's own folder already is.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let file = open.open(&tmp)?;
         serde_json::to_writer_pretty(file, self)?;
         std::fs::rename(tmp, dir.join("config.json"))?;
         Ok(())

@@ -42,6 +42,31 @@ keep the settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.1` installs t
 The Discord plugin is built separately, see `equicord-plugin/README.md`. The packages put a copy of it into
 `/usr/share/r08-twin/equicord-plugin`.
 
+### Windows and macOS
+
+The same code builds for Windows 10/11 and macOS 11 or newer. The target you compile for chooses the platform's parts, so
+there's no separate branch or switch. Each release has:
+
+| System | Download | Install |
+|---|---|---|
+| Windows (x86-64) | `R08_Twin-VERSION-windows-x86_64.zip` | Unpack it anywhere and start `r08-twin.exe`; `r08-twin.exe --install` adds it to the Start menu |
+| macOS (Apple silicon and Intel) | `R08_Twin-VERSION-macos.zip` | Unpack it and drag `R08 Twin.app` into Applications |
+
+What is different there:
+
+* **Screen capture.** "Share a window…" opens the app's own list of monitors and windows, as on X11. On macOS, allow R08
+  Twin under System Settings › Privacy & Security › Screen & System Audio Recording the first time, then open it again.
+  Pictures from the Discord plugin work as on Linux.
+* **Settings** are in `%APPDATA%\r08-twin` on Windows and in `~/Library/Application Support/r08-twin` on macOS.
+* **Updates.** The app tells you when a new release is out and links to it, but does not install it itself.
+* The macOS app is signed ad hoc only, so the first start needs a right-click › Open, or an allow in Privacy & Security.
+
+To build it yourself on either system, with SDL 3 built into the program (needs cmake and a C compiler):
+
+```bash
+cargo build --release --features bundled-sdl
+```
+
 ## Try it without installing
 
 ```bash

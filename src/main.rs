@@ -1,3 +1,5 @@
+// A release build on Windows opens no console window next to its own.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use r08_twin::{app, desktop, update};
 use std::path::PathBuf;
 
@@ -7,8 +9,9 @@ Usage: r08-twin [OPTIONS]
 
   --sim            Use a pretend robot; nothing is sent anywhere
   --image FILE     Read the number table from a picture instead of the screen
-  --config DIR     Keep settings in DIR (default: ~/.config/r08-twin)
-  --install        Add the app and its icon to your desktop's menu, then quit
+  --config DIR     Keep settings in DIR (default: ~/.config/r08-twin; on macOS
+                   ~/Library/Application Support/r08-twin, on Windows %APPDATA%\\r08-twin)
+  --install        Add the app and its icon to your desktop's menu (Windows: the Start menu), then quit
   -h, --help       Show this help";
 
 fn main() -> anyhow::Result<()> {
