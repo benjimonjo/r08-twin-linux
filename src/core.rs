@@ -1,5 +1,5 @@
 //! The part that keeps running when the window is hidden: reads the table, talks to the plugin, drives the guide.
-use crate::bridge::{Bridge, BridgeEvent, Status, Watch, parse_step_level};
+use crate::bridge::{Bridge, BridgeEvent, Status, Watch, parse_camera_number, parse_step_level};
 use crate::capture::{Capture, Feed};
 use crate::chat::Chat;
 use crate::common::{Pose, Settings, Target, clock};
@@ -70,6 +70,8 @@ pub struct Core {
     unanswered: Option<f64>,
     events: Vec<Event>,
     last_step_text: Option<usize>,
+    /// The camera number the jog panel shows, if it can be read.
+    pub panel_camera: Option<u32>,
     /// When a Go was answered with "press again to vote".
     vote_ask: Option<f64>,
     /// A vote was sent then; this move starts once it went through.
@@ -109,6 +111,7 @@ impl Core {
             unanswered: None,
             events: Vec::new(),
             last_step_text: None,
+            panel_camera: None,
             vote_ask: None,
             vote_pending: None,
             vote_start: None,
@@ -566,6 +569,7 @@ impl Core {
                 self.pad_stop = true;
                 self.obs.step = None;
                 self.last_step_text = None;
+                self.panel_camera = None;
                 self.log(Level::Warn, "The Discord plugin disconnected.");
                 if self.guide.active() && self.guide.mode() == Mode::Auto {
                     let a = self.guide.cancel("The Discord plugin disconnected");
@@ -574,6 +578,7 @@ impl Core {
             }
             BridgeEvent::Status(s) => {
                 let level = parse_step_level(&s.text);
+                self.panel_camera = parse_camera_number(&s.text);
                 self.last_step_text = level;
                 // Between jobs the panel text is what counts. A job checks it itself.
                 if let Some(l) = level.filter(|_| !self.guide.active()) {

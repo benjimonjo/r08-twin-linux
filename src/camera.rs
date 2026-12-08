@@ -133,6 +133,9 @@ pub struct Camera {
     /// How high its lens sees (degrees), when measured: the fit keeps to it.
     #[serde(default)]
     pub fov: Option<f64>,
+    /// The camera number the jog panel shows while this camera's view is on the stream.
+    #[serde(default)]
+    pub number: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -767,6 +770,15 @@ pub fn alike(a: &[u8], b: &[u8]) -> f64 {
     if aa * bb <= 0.0 { 0.0 } else { ab / (aa * bb).sqrt() }
 }
 
+/// The camera on the stream: by the number the panel shows, once cameras are linked to numbers. The view can change with
+/// the time of day and the weather, so it only tells while the panel's number cannot be read or no camera has one yet.
+pub fn shown(cameras: &[Camera], panel: Option<u32>, view: &[u8]) -> Option<usize> {
+    match panel {
+        Some(n) if cameras.iter().any(|c| c.number.is_some()) => cameras.iter().position(|c| c.number == Some(n)),
+        _ => which(cameras, view),
+    }
+}
+
 /// The camera whose view this is, if any.
 pub fn which(cameras: &[Camera], view: &[u8]) -> Option<usize> {
     cameras
@@ -954,6 +966,23 @@ mod tests {
         assert!(alike(&a.thumb, &thumb(&other)) < SAME_VIEW);
         assert_eq!(which(std::slice::from_ref(&a), &thumb(&frame(0))), Some(0));
         assert_eq!(which(&[a], &thumb(&other)), None);
+    }
+
+    #[test]
+    fn the_panels_camera_number_tells_once_cameras_have_one() {
+        let frame =
+            |v: u8| Frame { w: 320, h: 180, bgra: (0..320 * 180).flat_map(|i| [(i % 199) as u8 ^ v; 4]).collect() };
+        let mut cams = vec![Camera::new("front".into(), &frame(0)), Camera::new("side".into(), &frame(90))];
+        // No numbers yet: the view tells.
+        assert_eq!(shown(&cams, Some(2), &thumb(&frame(90))), Some(1));
+        (cams[0].number, cams[1].number) = (Some(1), Some(2));
+        // The number tells, whatever the view looks like now.
+        let night = Frame { w: 320, h: 180, bgra: vec![10; 320 * 180 * 4] };
+        assert_eq!(shown(&cams, Some(1), &thumb(&night)), Some(0));
+        assert_eq!(shown(&cams, Some(2), &thumb(&frame(0))), Some(1));
+        assert_eq!(shown(&cams, Some(3), &thumb(&frame(0))), None, "a camera that is not set up");
+        // Without the panel's number, the view.
+        assert_eq!(shown(&cams, None, &thumb(&frame(0))), Some(0));
     }
 
     const POSES: [Joints; 6] = [

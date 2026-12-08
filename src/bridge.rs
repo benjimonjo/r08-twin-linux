@@ -351,6 +351,26 @@ pub fn parse_step_level(text: &str) -> Option<usize> {
     })
 }
 
+/// Find the camera the panel shows, e.g. `Camera: 2` or `Camera` with `2` on the line below. Not the camera's step or
+/// zoom.
+pub fn parse_camera_number(text: &str) -> Option<u32> {
+    let first =
+        |line: &str| -> Option<u32> { line.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?.parse().ok() };
+    let lines: Vec<&str> = text.lines().collect();
+    (0..lines.len()).find_map(|i| {
+        let l = lines[i].to_lowercase();
+        let at = l.find("cam")?;
+        if l.contains("step") || l.contains("zoom") {
+            return None;
+        }
+        // The value may be on the line below its heading.
+        first(&l[at..]).or_else(|| {
+            let next = lines.get(i + 1)?.to_lowercase();
+            if next.contains("step") || next.contains("zoom") || next.contains("cam") { None } else { first(&next) }
+        })
+    })
+}
+
 fn level_of(line: &str) -> Option<usize> {
     let line = line.replace(',', ".");
     let numbers: Vec<f64> = line
@@ -368,6 +388,28 @@ fn level_of(line: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_camera_number_from_the_real_panel() {
+        // As the panel shows it, under the robot's own controls.
+        let text = "Robot Jog controls\nStep size: **5 in / 22.5°**\nCamera controls — Camera 2\nCamera Jog controls\n\
+                    Step size: **2**";
+        assert_eq!(parse_camera_number(text), Some(2));
+        assert_eq!(parse_step_level(text), Some(2), "the robot's step, not the camera's");
+        assert_eq!(parse_camera_number("**Camera controls — Camera 1**"), Some(1));
+    }
+
+    #[test]
+    fn reads_the_camera_number_from_panel_text() {
+        assert_eq!(parse_camera_number("Camera: 2\nCamera step: 5\nStep size: 5 in / 22.5°"), Some(2));
+        assert_eq!(parse_camera_number("Camera step: 5\nCurrent camera: 1"), Some(1));
+        assert_eq!(parse_camera_number("📷 Camera\n**3**\nRobot step\n**0.25 in, 0.5 deg**"), Some(3));
+        assert_eq!(parse_camera_number("Cam 2 of 3"), Some(2));
+        assert_eq!(parse_camera_number("Camera step: 5\nZoom: 4"), None);
+        assert_eq!(parse_camera_number("Robot\nStep size: 5 in / 22.5°"), None);
+        assert_eq!(parse_camera_number("Camera\nCamera step: 5"), None);
+        assert_eq!(parse_camera_number(""), None);
+    }
 
     #[test]
     fn reads_the_step_size_from_panel_text() {

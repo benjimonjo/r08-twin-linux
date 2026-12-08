@@ -290,6 +290,8 @@ pub struct App {
     /// The tour waits at each stop for a click on the spike's tip instead of an arm picture; the click came; skip the
     /// stop without one.
     tour_click: bool,
+    /// The camera number the jog panel shows, as of this frame.
+    panel_cam: Option<u32>,
     tour_clicked: bool,
     tour_skip: bool,
     /// The window's title as last set, to set it only when it changes.
@@ -474,6 +476,7 @@ impl App {
             tour_wait: None,
             tour_kept: false,
             tour_click: false,
+            panel_cam: None,
             tour_clicked: false,
             tour_skip: false,
             title: String::new(),
@@ -832,12 +835,13 @@ impl App {
                     Align2::CENTER_CENTER.align_size_within_rect(vec2(frame.w as f32, frame.h as f32) * scale, rect);
                 let full = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 p.image(texture, vrect, full, Color32::WHITE);
-                let fit = camera::which(&self.cfg.cameras, &self.view_thumb)
+                let fit = self
+                    .shown_camera(&self.view_thumb)
                     .and_then(|i| self.cfg.cameras[i].fit.as_ref())
                     .filter(|f| camera::believable(f));
                 if fit.is_none() {
                     note = Some(if self.cfg.cameras.iter().any(|c| c.fit.is_some()) {
-                        "This view is not one of the cameras that are set up. Press Reset camera on the panel."
+                        "The camera on the stream is not one that is set up: see 4. Cameras on the Setup tab."
                     } else {
                         "No camera is set up yet: see 4. Cameras on the Setup tab."
                     });
@@ -3041,8 +3045,8 @@ impl App {
             warn(core, "no whole picture since the arm stopped yet; try again in a moment.");
             return;
         };
-        let Some(ci) = camera::which(&self.cfg.cameras, &camera::thumb(&frame)) else {
-            warn(core, "the picture does not look like any camera's view. Press Reset camera.");
+        let Some(ci) = self.shown_camera(&camera::thumb(&frame)) else {
+            warn(core, "the camera on the stream is not one that is set up.");
             return;
         };
         if self.cfg.cameras[ci].fit.as_ref().is_none_or(|f| !camera::believable(f)) {
@@ -3094,6 +3098,11 @@ impl App {
 
     fn tour_name(&self) -> &'static str {
         if self.tour_click { "Click tour" } else { "Picture tour" }
+    }
+
+    /// The camera on the stream: by the panel's camera number, or by `view` while that cannot tell.
+    fn shown_camera(&self, view: &[u8]) -> Option<usize> {
+        camera::shown(&self.cfg.cameras, self.panel_cam, view)
     }
 
     /// The picture tour is the run going on.
@@ -3296,7 +3305,7 @@ impl App {
     fn twin_on_picture(&mut self, p: &egui::Painter, rect: egui::Rect) {
         let n = self.cfg.cameras.len();
         let working = self.cam_sel.filter(|&i| self.cam_clicking && i < n);
-        let Some(ci) = working.or_else(|| camera::which(&self.cfg.cameras, &self.view_thumb)) else { return };
+        let Some(ci) = working.or_else(|| self.shown_camera(&self.view_thumb)) else { return };
         if self.cam_dots.is_empty() {
             self.cam_dots = model::robot_parts()
                 .iter()
@@ -3487,8 +3496,27 @@ impl App {
                 .size(12.0),
             );
             let px = frame.h as f64 / 1000.0;
-            let shown = camera::which(&self.cfg.cameras, &self.view_thumb);
+            let shown = self.shown_camera(&self.view_thumb);
+            let linked = self.cfg.cameras.iter().any(|c| c.number.is_some());
+            let (color, read) = match self.panel_cam {
+                Some(n) if linked => (MUTED, format!("The panel shows camera {n}: that is the camera on the stream.")),
+                Some(n) => (
+                    AMBER,
+                    format!(
+                        "The panel shows camera {n}. Link each camera below to its number; until then, cameras are \
+                         known by their view, which changes with the light and the weather."
+                    ),
+                ),
+                None => (
+                    AMBER,
+                    "The panel's camera number cannot be read, so cameras are known by their view, which changes \
+                     with the light and the weather."
+                        .to_owned(),
+                ),
+            };
+            ui.label(RichText::new(read).color(color).size(12.0));
             let mut delete = None;
+            let mut link = None;
             for (i, c) in self.cfg.cameras.iter().enumerate() {
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("×").on_hover_text("Delete").clicked() {
@@ -3508,10 +3536,26 @@ impl App {
                         },
                     };
                     ui.label(RichText::new(text).color(MUTED).size(12.0));
+                    let number =
+                        |n: Option<u32>| n.map_or("no panel number".to_owned(), |n| format!("panel camera {n}"));
+                    egui::ComboBox::from_id_salt(("cam number", i)).selected_text(number(c.number)).show_ui(ui, |ui| {
+                        for n in [None, Some(1), Some(2), Some(3), Some(4)] {
+                            if ui.selectable_label(c.number == n, number(n)).clicked() {
+                                link = Some((i, n));
+                            }
+                        }
+                    });
                     if shown == Some(i) {
                         ui.colored_label(GREEN, "showing now");
                     }
                 });
+            }
+            if let Some((i, n)) = link {
+                // A number belongs to one camera.
+                for c in self.cfg.cameras.iter_mut().filter(|c| c.number == n && n.is_some()) {
+                    c.number = None;
+                }
+                self.cfg.cameras[i].number = n;
             }
             if let Some(i) = delete {
                 self.cfg.cameras.remove(i);
@@ -3523,7 +3567,15 @@ impl App {
                 let name = self.cam_name.trim().to_owned();
                 let free = !name.is_empty() && !self.cfg.cameras.iter().any(|c| c.name == name);
                 if ui.add_enabled(free, egui::Button::new("New camera")).clicked() {
-                    self.cfg.cameras.push(camera::Camera::new(name, frame));
+                    let mut cam = camera::Camera::new(name, frame);
+                    // The camera on the stream now; another camera with that number gives it up.
+                    if let Some(n) = self.panel_cam {
+                        for c in self.cfg.cameras.iter_mut().filter(|c| c.number == Some(n)) {
+                            c.number = None;
+                        }
+                        cam.number = Some(n);
+                    }
+                    self.cfg.cameras.push(cam);
                     self.cam_name.clear();
                     self.cam_sel = Some(self.cfg.cameras.len() - 1);
                     self.cam_clicking = true;
@@ -3558,7 +3610,7 @@ impl App {
                 if !c.points.is_empty() && shown != Some(i) {
                     ui.colored_label(
                         AMBER,
-                        "The picture does not look like this camera's view. Press Reset camera, or switch to it.",
+                        "This camera is not the one on the stream. Switch Camera on the panel until it is.",
                     );
                 }
                 let mut remove = None;
@@ -3804,6 +3856,7 @@ impl eframe::App for App {
         self.last_t = now;
         let shared = self.core.clone();
         let mut core = shared.lock().unwrap();
+        self.panel_cam = core.panel_camera;
 
         if SHOW_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             let ctx = ui.ctx();

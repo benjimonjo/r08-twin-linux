@@ -295,8 +295,12 @@ it sees the tip are used. At each stop the app shows the Setup tab and waits for
 picture; **Skip this stop** goes on without a click, for instance where the tip is hidden. The camera is worked out again
 with every click, as usual.
 
-The app knows which camera the picture shows by comparing it with each one's view, so the twin is drawn only in the view
-that **Reset camera** brings back. After zooming or turning the camera, press **Reset camera** again.
+The app knows which camera is on the stream by the camera number on the jog panel: a new camera is linked to the number
+shown when it is made, and the list under **4. Cameras** can link each one to another number. The picture is not used
+for this, as the robot is outside and its views change with the time of day and the weather. Only while the panel's
+number cannot be read, or no camera is linked yet, is the camera known by comparing the picture with its view. The
+number does not say whether the camera was zoomed or turned, so after doing that, press **Reset camera** again before
+trusting the twin on the picture.
 
 **On camera**, above the 3D view, shows the stream's picture there instead, with the 3D twin see-through over it as that
 camera sees it: the arm, the target's arm when a target is filled in, mapped objects, items and the axes. Use it to check
