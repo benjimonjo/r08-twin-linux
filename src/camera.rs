@@ -50,6 +50,16 @@ const FOV_DEG: (f64, f64) = (5.0, 38.5);
 const NEAREST_M: f64 = 1.5;
 /// A camera is above the floor, which is the base frame's z = 0, by at least this much (m).
 const LOWEST_M: f64 = 0.3;
+/// Nor further than this from the robot's base, or higher than this (m): the stream's cameras are on poles and buildings
+/// round the yard.
+const FURTHEST_M: f64 = 60.0;
+const HIGHEST_M: f64 = 25.0;
+/// A camera is mounted near level: tipped sideways no more than this, and looking no more than this up or down (°).
+const MOST_ROLL_DEG: f64 = 25.0;
+const LOOK_DEG: (f64, f64) = (-30.0, 80.0);
+/// The robot's base is in its picture, give or take this much of the picture's size beyond its edges: every camera
+/// that is worked out is one that shows the robot.
+const BASE_BEYOND: f64 = 0.5;
 /// The stream's cameras, a little zoomed in, see about 30° high. A few points cannot tell a wide camera close by from a
 /// narrow one far away, so the fit leans towards this, by this many pixels per factor e of focal length; more points
 /// outweigh it.
@@ -669,8 +679,8 @@ fn turn_of(r: &Matrix3<f64>) -> Vector3<f64> {
     UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix(r)).scaled_axis()
 }
 
-/// Whether a camera like this can be real: not seeing wider or narrower than cameras do, not on top of the robot, and
-/// not under the floor.
+/// Whether a camera like this can be real: not seeing wider or narrower than cameras do, not on top of the robot nor
+/// far off, above the floor and not too high, near level and the right way up, and with the robot's base in view.
 pub fn believable(f: &Fit) -> bool {
     believable_params(&params(f))
 }
@@ -678,7 +688,28 @@ pub fn believable(f: &Fit) -> bool {
 fn believable_params(p: &[f64; 8]) -> bool {
     let fov = 2.0 * (UNIT_H / 2.0 / p[6]).atan().to_degrees();
     let away = (V3::new(p[3], p[4], p[5]) - crate::kinematics::world_origin()).norm();
-    p[6] > 0.0 && (FOV_DEG.0..=FOV_DEG.1).contains(&fov) && away >= NEAREST_M && p[7].abs() < 0.5 && p[5] >= LOWEST_M
+    let r = Rotation3::new(V3::new(p[0], p[1], p[2]));
+    // Up is up in the picture: a camera upside down, behind the arm, can see much the same outline of it.
+    let up = r * V3::z();
+    // Which way the picture's across and ahead are, in the base frame.
+    let (across, ahead) = (r.inverse() * V3::x(), r.inverse() * V3::z());
+    let roll = across.z.clamp(-1.0, 1.0).asin().to_degrees();
+    let down = (-ahead.z).clamp(-1.0, 1.0).asin().to_degrees();
+    // The base, as the camera sees it: in front, and in the picture or not far outside it.
+    let base = r * (crate::kinematics::world_origin() - V3::new(p[3], p[4], p[5]));
+    let half_h = UNIT_H / 2.0 / p[6].max(1e-9);
+    let shown = base.z > 0.0
+        && (base.y / base.z).abs() <= half_h * (1.0 + 2.0 * BASE_BEYOND)
+        && (base.x / base.z).abs() <= half_h * 16.0 / 9.0 * (1.0 + 2.0 * BASE_BEYOND);
+    p[6] > 0.0
+        && (FOV_DEG.0..=FOV_DEG.1).contains(&fov)
+        && (NEAREST_M..=FURTHEST_M).contains(&away)
+        && p[7].abs() < 0.5
+        && (LOWEST_M..=HIGHEST_M).contains(&p[5])
+        && up.y < 0.0
+        && roll.abs() <= MOST_ROLL_DEG
+        && (LOOK_DEG.0..=LOOK_DEG.1).contains(&down)
+        && shown
 }
 
 /// A first guess from the direct linear transform, taken apart into a pinhole camera.
@@ -1492,6 +1523,25 @@ mod tests {
         }
         // Too few pictures to go by.
         assert!(solve_from_pictures(&pics[..AUTO_PICTURES - 1], aspect, None, &|_| {}).fit.is_none());
+    }
+
+    #[test]
+    fn a_camera_that_cannot_be_real_is_not_believed() {
+        let f = true_fit();
+        assert!(believable(&f));
+        // The same camera rolled half a turn about the way it looks.
+        let rolled = Rotation3::from_axis_angle(&V3::z_axis(), std::f64::consts::PI) * f.rotation();
+        let upside_down = Fit { turn: turn_of(rolled.matrix()).into(), ..f.clone() };
+        assert!(!believable(&upside_down));
+        // Tipped well over sideways.
+        let tipped = Rotation3::from_axis_angle(&V3::z_axis(), 40f64.to_radians()) * f.rotation();
+        assert!(!believable(&Fit { turn: turn_of(tipped.matrix()).into(), ..f.clone() }));
+        // Turned away from the robot.
+        let away = Rotation3::from_axis_angle(&V3::y_axis(), 90f64.to_radians()) * f.rotation();
+        assert!(!believable(&Fit { turn: turn_of(away.matrix()).into(), ..f.clone() }));
+        // Far off, or high up.
+        assert!(!believable(&Fit { at: [70.0, 0.0, 3.0], ..f.clone() }));
+        assert!(!believable(&Fit { at: [7.0, -5.5, 30.0], ..f.clone() }));
     }
 
     #[test]

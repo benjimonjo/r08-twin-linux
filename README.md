@@ -255,6 +255,11 @@ it is checked again then. When a move reaches its target, the next stop is fille
 at its stop, to try again or **Skip this stop**. **End the route** stops following it. A route names its waypoints, so a
 waypoint that is deleted has to be removed from the route too.
 
+**Reach**, above the 3D view, draws where the robot can reach as a wireframe. Green is where the spike's tip can go
+pointing straight down within the joint limits: its outline every 10° round J1, from one limit to the other, joined by
+circles round J1. Orange is the box the robot's controller keeps the tip in. The tip can go where it is inside both. It
+is off at first, and is worked out the first time it is shown.
+
 The route picked under **Route** is drawn in the 3D view, and on the picture with **On camera**: a numbered dot at the
 spike's tip for each stop, joined by the path the planner would take between them, one axis at a time as it presses, in
 the target arm's colour (green, or amber when the model cannot reach the target). While a route, a picture tour or a
@@ -310,8 +315,10 @@ under **4. Cameras**. It needs nothing else from you:
 
 1. It presses **Reset Camera** on the panel, as the view it comes back to is the one that is worked out, and makes an
    entry for the camera on the stream if there is none yet, linked to the panel's camera number.
-2. It moves the arm by itself, pressing for you, to up to 12 poses within about 14 in of where it is now, never lower.
-   Only the joint limits are checked, not other things in the cell, so start it where the arm has room.
+2. It moves the arm by itself, pressing for you, to up to 14 poses swung round the base to 42° each side (as far as
+   J1's limits allow with room to spare) and in and out of where it is now, never lower, so the camera is worked out
+   over the whole of where the arm goes. Only the joint limits are checked, not other things in the cell, so start it
+   where the arm has room all round.
 3. At each pose it waits for the arm to stand still and keeps where the robot's yellow paint is in the picture.
 4. From at least 6 such pictures it works the camera out. Only yellow that moves between the pictures counts at first:
    yellow that stays put, such as a lit sign, the robot's base or a machine, and lone dots of twinkling lights, are left
@@ -324,7 +331,10 @@ under **4. Cameras**. It needs nothing else from you:
 The Log and a notification say how much of the model's arm lands within 2 cells of the small picture (about 1.4% of its
 height) of yellow. Not all of it can: the real arm has dark motors and covers where the model is yellow, and things may
 hang on the spikes. Under 50% the camera is not taken: move the arm where the camera sees more of it, make sure it is
-lit, and try again. **Stop** ends it at any time. A camera far away and zoomed in looks much like one nearer and wider,
+lit, and try again. **Stop** ends it at any time. Only a camera that could be real is taken, from pictures or clicks:
+right way up and tipped no more than 25° sideways, looking between 30° up and 80° down, 1.5–60 m from the robot's base
+and 0.3–25 m above the floor, seeing 5–38.5° high, with the robot's base in its picture or not far outside it. A camera
+upside down behind the robot can see much the same outline of the arm, so without this it can be picked. A camera far away and zoomed in looks much like one nearer and wider,
 so its distance may be some way off; what it draws near the arm is what counts.
 
 Its pictures, small, are saved with the arm's joints in each, in `calibration` in the app's cache folder (on Linux
@@ -362,11 +372,13 @@ To give it a picture yourself, stand the arm still and press **Take arm picture*
 pose it already has (pressed again at the same pose, it replaces that picture), and from 3 pictures the camera is made
 better straight away. The Log says why when no picture could be taken.
 
-**Move and take pictures** does the moving too. Pick where the poses come from: **Around the arm now** (up to 12 poses
-within about 14 in of where the arm is, never lower, some with the wrist tipped, all clear of the joint limits) or one
+**Move and take pictures** does the moving too. Pick where the poses come from: **Around the arm now** (up to 14 poses
+swung 42° each side of the base and in and out, never lower, some with the wrist tipped, all clear of the joint limits) or one
 of your routes. The app switches to the Move tab with the first pose as the target; start that move as usual, and the
 rest follow by themselves. At each stop it waits for the arm to stand still, takes a picture, then goes on; a stop where
-no picture comes within 12 s is passed. At the end the camera is made better. Only the joint limits are checked, not
+no picture comes within 12 s is passed. When a move of the tour stops short (refused, stopped or gone wrong),
+the heights of its stops from there on are counted again from the arm's Z as read then, and that stop is the target
+again: start it to go on. At the end the camera is made better. Only the joint limits are checked, not
 things in the cell, so where something is close to the arm, use a route of your own. **Stop the tour** (Setup tab) or
 **End** (Move tab) stops it; after a move is stopped or aborted, the tour waits at that stop until you start it again or
 end it.
@@ -553,6 +565,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `guide.rs` | Carries out a plan and verifies it. No I/O |
 | `panel.rs`, `bridge.rs` | Panel buttons, and the local socket for the plugin |
 | `chat.rs` | Chat from Discord, and positions named in it |
+| `reach.rs` | Where the robot can reach, drawn as a wireframe |
 | `refusals.rs` | Where the robot refused to move, kept in a file with the whole position |
 | `core.rs` | Background threads that tie these together |
 | `capture.rs`, `x11.rs` | Screen share through the portal and PipeWire, or from the X server |

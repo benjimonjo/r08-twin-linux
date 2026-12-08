@@ -297,6 +297,10 @@ pub struct App {
     /// The picture tour: where its poses come from (none: around the arm), a press of Start or Stop, the camera it is
     /// for, and the next step, held back until the picture at this stop is taken (or given up on) since then.
     tour_from: Option<String>,
+    /// The picture tour's own stops: the arm's Z their heights are counted from, and that a move of it stopped short,
+    /// so they are counted again from the arm's Z once it is read.
+    tour_base_z: Option<f64>,
+    tour_rebase: bool,
     tour_press: Option<bool>,
     tour_cam: String,
     tour_wait: Option<(Next, Instant)>,
@@ -513,6 +517,8 @@ impl App {
             still: None,
             arm_take: false,
             tour_from: None,
+            tour_base_z: None,
+            tour_rebase: false,
             tour_press: None,
             tour_cam: String::new(),
             tour_wait: None,
@@ -1006,6 +1012,7 @@ impl App {
             objects,
             sheet: self.sheet.clone(),
             axes: self.cfg.settings.show_axes,
+            reach: self.cfg.settings.show_reach,
             see_through: picture.is_some(),
         };
         if let Some(r) = self.renderer.clone() {
@@ -1146,6 +1153,11 @@ impl App {
                 ui.toggle_value(&mut self.follow, "Follow tool");
                 ui.toggle_value(&mut self.cfg.settings.show_trail, "Trail");
                 ui.toggle_value(&mut self.cfg.settings.show_axes, "Axes");
+                ui.toggle_value(&mut self.cfg.settings.show_reach, "Reach").on_hover_text(
+                    "Where the robot can reach. Green: where the spike's tip can go pointing straight down, within the \
+                     joint limits, outlined every 10° round J1. Orange: the box the robot's controller keeps the tip \
+                     in. The tip can go where it is inside both.",
+                );
             });
         });
     }
@@ -1681,6 +1693,10 @@ impl App {
     /// After a move of the running route or pick-up reached its target, the next step.
     fn run_tick(&mut self, core: &mut Core) {
         let active = core.guide.active().then(|| core.guide.mode());
+        let short = self.run.as_ref().is_some_and(|r| r.stopped_short(active, &core.guide.banner.0));
+        self.tour_rebase =
+            (self.tour_rebase || short && self.touring() && self.tour_base_z.is_some()) && active.is_none();
+        self.rebase_tour(core);
         if let Some(next) = self.run.as_mut().and_then(|r| r.tick(active, &core.guide.banner.0)) {
             if self.touring() && self.tour_click {
                 // At a stop of the click tour: the click first, on the picture, which is on the Setup tab.
@@ -1696,6 +1712,35 @@ impl App {
             } else {
                 self.follow_run(core, next);
             }
+        }
+    }
+
+    /// After a move of the picture tour stopped short, its stops from there on are counted again from the arm's height
+    /// as read now, so that started again, the tour goes on from where the arm is rather than where it began.
+    fn rebase_tour(&mut self, core: &mut Core) {
+        if !self.tour_rebase || !self.touring() {
+            return;
+        }
+        let Some(z) = core.obs.pose.filter(|_| core.obs.fresh(clock())).map(|p| p[2]) else { return };
+        let (Some(base), Some(run)) = (self.tour_base_z, self.run.as_mut()) else { return };
+        self.tour_rebase = false;
+        let at = run.at;
+        for step in run.steps.iter_mut().skip(at) {
+            step.pose[2] += z - base;
+        }
+        self.tour_base_z = Some(z);
+        if let Some(step) = run.steps.get(at) {
+            let (pose, n) = (step.pose, run.steps.len());
+            self.relative = false;
+            self.set_fields(&pose.map(Some));
+            core.log(
+                Level::Info,
+                format!(
+                    "Picture tour: the move stopped short; the stops' heights are counted again from the arm's Z now,                      {z:+.1} in ({:+.1} in). Start the move to stop {} of {n} again to go on.",
+                    z - base,
+                    at + 1
+                ),
+            );
         }
     }
 
@@ -3449,6 +3494,10 @@ impl App {
         *new += 1;
         let count = pics.len();
         self.tour_kept |= touring;
+        if touring {
+            // The camera the tour's pictures are of, made better at its end: not whichever is picked.
+            self.tour_cam = name.clone();
+        }
         if touring && let Some(run) = &self.run {
             // The run has moved on to the next step already, so the stop just reached is its number.
             let (at, n) = (run.at, run.steps.len());
@@ -3485,8 +3534,8 @@ impl App {
         self.run.as_ref().is_some_and(|r| r.name == TOUR)
     }
 
-    /// The picture tour's stops: a route's waypoints, or poses around the arm now, never lower, that the model can
-    /// reach clear of the joint limits.
+    /// The picture tour's stops: a route's waypoints, or poses swung to 42° each side of the base, in and out and
+    /// never lower than the arm now, each reached from the one before clear of the joint limits.
     fn tour_steps(&self, core: &Core) -> Result<Vec<Step>, String> {
         if self.tour_click && self.tour_from.is_none() {
             return self.click_steps(core);
@@ -3501,29 +3550,8 @@ impl App {
                 .collect());
         }
         let p = core.obs.pose.filter(|_| core.obs.fresh(clock())).ok_or("the arm's numbers are not read")?;
-        // Inches across, along and up; degrees of pitch.
-        const AROUND: [[f64; 4]; 12] = [
-            [14.0, 0.0, 0.0, 0.0],
-            [10.0, 10.0, 8.0, 0.0],
-            [0.0, 14.0, 0.0, 0.0],
-            [-10.0, 10.0, 4.0, 0.0],
-            [-14.0, 0.0, 0.0, 0.0],
-            [-10.0, -10.0, 8.0, 0.0],
-            [0.0, -14.0, 0.0, 0.0],
-            [10.0, -10.0, 4.0, 0.0],
-            [0.0, 0.0, 12.0, 0.0],
-            [0.0, 0.0, 6.0, 25.0],
-            [0.0, 0.0, 6.0, -25.0],
-            [0.0, 0.0, 0.0, 0.0],
-        ];
-        let s = &core.settings;
-        let steps: Vec<Step> = AROUND
-            .iter()
-            .map(|d| [p[0] + d[0], p[1] + d[1], p[2] + d[2], p[3], p[4] + d[3], p[5]])
-            .filter(|to| {
-                let leg = routes::check_legs(Some(p), &[*to], core.guide.panel.level, s);
-                matches!(leg.first(), Some(Some(Leg::Clear | Leg::Close(_) | Leg::There)))
-            })
+        let steps: Vec<Step> = routes::sweep_stops(p, core.guide.panel.level, &core.settings)
+            .into_iter()
             .enumerate()
             .map(|(i, pose)| Step { label: format!("pose {}", i + 1), pose, follows: i > 0 })
             .collect();
@@ -3534,7 +3562,7 @@ impl App {
         }
     }
 
-    /// The click tour's stops around the arm now: wider apart than the picture tour's, never lower, so that the
+    /// The click tour's stops around the arm now: up to 18 in apart, never lower, so that the
     /// clicks are spread near and far from the camera, which is what tells its distance from its zoom. Each is
     /// reached from the one before, nearest first, and the joint limits are checked on every leg. Once the camera is
     /// worked out, only stops where it sees the tip are kept.
@@ -3579,12 +3607,16 @@ impl App {
                         self.cam_sel.and_then(|i| self.cfg.cameras.get(i)).map_or(String::new(), |c| c.name.clone());
                     self.tour_wait = None;
                     self.cam_clicking |= self.tour_click;
+                    // The swept stops' heights are counted from the arm's Z now; a route's are its own.
+                    let own = self.tour_from.is_none() && !self.tour_click;
+                    self.tour_base_z = core.obs.pose.map(|p| p[2]).filter(|_| own);
+                    self.tour_rebase = false;
                     self.start_run(core, TOUR.into(), false, steps);
                     if let Some(name) = self.auto_cal.clone() {
                         core.log(
                             Level::Info,
                             format!(
-                                "Calibrating camera “{name}”: moving the arm to {n} poses around where it is, with a \
+                                "Calibrating camera “{name}”: swinging the arm to {n} poses round the base, with a \
                                  picture at each."
                             ),
                         );
@@ -3778,6 +3810,15 @@ impl App {
     /// the same pose moves that point.
     fn add_camera_point(&mut self, core: &mut Core, frame: &Frame, at: [f64; 2]) {
         let Some(i) = self.cam_sel.filter(|&i| i < self.cfg.cameras.len()) else { return };
+        // A click on another camera's picture is not a point of this one.
+        if let Some(shown) = self.shown_camera(&camera::thumb(frame)).filter(|&s| s != i) {
+            let (this, that) = (&self.cfg.cameras[i].name, &self.cfg.cameras[shown].name);
+            core.log(
+                Level::Warn,
+                format!("No point added to camera “{this}”: the stream shows camera “{that}”. Pick that one to click for it."),
+            );
+            return;
+        }
         let Some(p) = core.obs.pose.filter(|_| core.obs.fresh(clock()) && !core.guide.active()) else {
             core.log(Level::Warn, "No point added: wait until the robot stands still and its numbers are read.");
             return;
@@ -3810,7 +3851,11 @@ impl App {
     fn twin_on_picture(&mut self, p: &egui::Painter, rect: egui::Rect) {
         let n = self.cfg.cameras.len();
         let working = self.cam_sel.filter(|&i| self.cam_clicking && i < n);
-        let Some(ci) = working.or_else(|| self.shown_camera(&self.view_thumb)) else { return };
+        // By the camera on the stream: the one being worked out only when it is that one, or the stream's is not known.
+        let shown = self.shown_camera(&self.view_thumb);
+        let Some(ci) = shown.or(working) else { return };
+        // Its clicks and where it puts them, only on its own picture.
+        let working = working.filter(|&w| w == ci);
         if self.cam_dots.is_empty() {
             self.cam_dots = model::robot_parts()
                 .iter()
@@ -3965,8 +4010,8 @@ impl App {
                 .add_enabled(free, egui::Button::new("Move and take pictures"))
                 .on_hover_text(
                     "Moves the arm from pose to pose and takes an arm picture at each, then makes the camera better. \
-                     Around the arm now: up to 12 poses within about 14 in of where it is, never lower, that are clear \
-                     of the joint limits; nothing else in the cell is checked, so use a route of your own where \
+                     Around the arm now: up to 14 poses swung to 42° each side of the base and in and out of where it \
+                     is, never lower, clear of the joint limits; nothing else in the cell is checked, so use a route of your own where \
                      things are close. You start the first move; the rest follow by themselves.",
                 )
                 .clicked()
@@ -3996,8 +4041,8 @@ impl App {
             ui.label(
                 RichText::new(
                     "Work out where each camera is, to draw the twin on the picture. Calibrate camera does it for the \
-                     camera on the stream: it presses Reset Camera, moves the arm to about a dozen poses within about \
-                     14 in of where it is now (never lower, clear of the joint limits; nothing else in the cell is \
+                     camera on the stream: it presses Reset Camera, swings the arm to up to 14 poses, 42° each side of \
+                     the base and in and out of where it is now (never lower, clear of the joint limits; nothing else in the cell is \
                      checked), takes a picture at each, and works the camera out from where the yellow arm is in them.",
                 )
                 .color(MUTED)

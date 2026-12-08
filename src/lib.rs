@@ -33,6 +33,7 @@ pub mod panel;
 pub mod planner;
 #[cfg(target_os = "linux")]
 pub mod portal;
+pub mod reach;
 pub mod reader;
 pub mod refusals;
 pub mod render;

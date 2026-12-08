@@ -75,6 +75,12 @@ impl Run {
         }
     }
 
+    /// Whether a move of this run has just ended without reaching its target: stopped, refused, or gone wrong. Asked
+    /// before [`Run::tick`], with the same.
+    pub fn stopped_short(&self, active: Option<Mode>, banner: &str) -> bool {
+        self.job_seen && active.is_none() && banner != "Target reached"
+    }
+
     /// Once per frame: whether a move is going on, how, and the guide's banner title. Something to do comes back when
     /// a move of this run has just reached its target.
     pub fn tick(&mut self, active: Option<Mode>, banner: &str) -> Option<Next> {
@@ -124,7 +130,9 @@ mod tests {
         r.tick(Some(Mode::Auto), "Moving");
         assert!(matches!(r.tick(None, "Target reached"), Some(Next::Target(..))));
         r.tick(Some(Mode::Auto), "Moving");
+        assert!(r.stopped_short(None, "Stopped") && !r.stopped_short(Some(Mode::Auto), "Moving"));
         assert_eq!(r.tick(None, "Stopped"), None, "a cancelled move does not go on");
+        assert!(!r.stopped_short(None, "Stopped"), "told once");
         assert_eq!(r.at, 1);
         assert_eq!(r.tick(None, "Target reached"), None, "and the banner left over from before does not count");
         // Started again, it goes on, and the next step follows.

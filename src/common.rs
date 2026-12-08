@@ -101,6 +101,8 @@ pub struct Settings {
     /// Add confident new glyph samples to the digit bank.
     pub self_learn: bool,
     pub show_axes: bool,
+    /// Draw where the robot can reach in the 3D view.
+    pub show_reach: bool,
     pub show_trail: bool,
     /// The whole window bar in the colour of what the robot and the app are doing.
     pub color_bar: bool,
@@ -143,6 +145,7 @@ impl Default for Settings {
             pose_smoothing: 0.28,
             self_learn: true,
             show_axes: true,
+            show_reach: false,
             show_trail: true,
             color_bar: true,
             ai_look: true,

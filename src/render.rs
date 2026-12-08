@@ -14,6 +14,8 @@ pub struct Scene {
     /// The sheet over the turntable, in its frame, and a number that changes with it.
     pub sheet: (Arc<Vec<Vertex>>, u64),
     pub axes: bool,
+    /// Where the robot can reach, as a wireframe.
+    pub reach: bool,
     /// Over a camera's picture: no floor, and the robot, objects and tarp see-through in one colour.
     pub see_through: bool,
 }
@@ -58,6 +60,8 @@ pub struct Renderer {
     links: Vec<Mesh>,
     floor: Mesh,
     axes: Mesh,
+    /// Made the first time it is shown: working it out takes a moment.
+    reach: Option<Mesh>,
     objects: Mesh,
     sheet: Mesh,
     sheet_version: Option<u64>,
@@ -105,6 +109,7 @@ impl Renderer {
                 links: model::robot_parts().iter().map(|p| upload(gl, p)).collect::<Result<_, _>>()?,
                 floor: upload(gl, &model::floor_lines())?,
                 axes: upload(gl, &model::axis_lines())?,
+                reach: None,
                 objects: upload(gl, &[])?,
                 sheet: upload(gl, &[])?,
                 sheet_version: None,
@@ -144,6 +149,14 @@ impl Renderer {
                 gl.uniform_1_f32(at("lit").as_ref(), 0.0);
                 set_model(&Matrix4::identity());
                 draw(&self.floor, glow::LINES);
+                if scene.reach {
+                    if self.reach.is_none() {
+                        self.reach = upload(gl, &crate::reach::lines()).ok();
+                    }
+                    if let Some(reach) = &self.reach {
+                        draw(reach, glow::LINES);
+                    }
+                }
             }
 
             gl.uniform_1_f32(at("lit").as_ref(), 1.0);

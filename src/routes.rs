@@ -269,9 +269,81 @@ pub fn spread_stops(p: Pose, keep: impl Fn(&Pose) -> bool, level: usize, s: &Set
     stops
 }
 
+/// Stops swung round the base to 42° each side, as far as J1's limits allow with room to spare, in and out of where `p` is and never lower, with the
+/// tool held as it is but for a little pitch: so that a camera's pictures of the arm cover the whole of where it goes.
+/// They sweep from the end nearer `p`, each reached from the one before clear of the joint limits; any that cannot be
+/// are left out.
+pub fn sweep_stops(p: Pose, level: usize, s: &Settings) -> Vec<Pose> {
+    // Degrees round the base, inches out from where `p` is, inches up, degrees of pitch.
+    const SWEEP: [[f64; 4]; 14] = [
+        [-42.0, 0.0, 0.0, 0.0],
+        [-42.0, -12.0, 10.0, 0.0],
+        [-28.0, 10.0, 4.0, 0.0],
+        [-28.0, -8.0, 16.0, 0.0],
+        [-14.0, 0.0, 8.0, 25.0],
+        [-14.0, -12.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0, 0.0],
+        [0.0, 0.0, 14.0, -25.0],
+        [14.0, -10.0, 6.0, 0.0],
+        [14.0, 8.0, 0.0, 0.0],
+        [28.0, 0.0, 12.0, 0.0],
+        [28.0, -12.0, 0.0, 0.0],
+        [42.0, 6.0, 6.0, 0.0],
+        [42.0, -6.0, 18.0, 0.0],
+    ];
+    let out = p[0].hypot(p[1]);
+    let mut sweep: Vec<Pose> = SWEEP
+        .iter()
+        .map(|d| {
+            let (r, round) = (out + d[1], d[0].to_radians());
+            [r * round.cos(), r * round.sin(), p[2] + d[2], p[3], p[4] + d[3], p[5]]
+        })
+        .collect();
+    if p[1].atan2(p[0]) > 0.0 {
+        sweep.reverse();
+    }
+    let mut from = p;
+    sweep
+        .into_iter()
+        .filter(|to| {
+            let leg = check_legs(Some(from), &[*to], level, s);
+            let ok = matches!(leg.first(), Some(Some(Leg::Clear | Leg::Close(_) | Leg::There)));
+            if ok {
+                from = *to;
+            }
+            ok
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_goes_well_round_the_base_never_lower() {
+        let s = Settings::default();
+        for p in [
+            [55.0, -10.0, 0.0, 180.0, 0.0, 0.0],
+            [60.0, 0.0, 16.0, 180.0, 0.0, 0.0],
+            [45.2, -45.8, -14.6, 180.0, 12.0, 0.0],
+        ] {
+            let stops = sweep_stops(p, 1, &s);
+            let round: Vec<f64> = stops.iter().map(|q| q[1].atan2(q[0]).to_degrees()).collect();
+            eprintln!("{} stops from {p:?}, round {round:.0?}", stops.len());
+            assert!(stops.len() >= 12, "only {} of 14 stops", stops.len());
+            let (lo, hi) =
+                (round.iter().copied().fold(f64::MAX, f64::min), round.iter().copied().fold(f64::MIN, f64::max));
+            assert!(lo <= -40.0 && hi >= 40.0, "round {lo:.0}° to {hi:.0}°");
+            assert!(stops.iter().all(|q| q[2] >= p[2] && q[3] == p[3] && q[5] == p[5]), "never lower");
+            let mut from = p;
+            for q in &stops {
+                let leg = check_legs(Some(from), &[*q], 1, &s);
+                assert!(matches!(leg[0], Some(Leg::Clear | Leg::Close(_) | Leg::There)), "{leg:?}");
+                from = *q;
+            }
+        }
+    }
 
     #[test]
     fn spread_stops_go_wide_never_lower_and_every_leg_is_clear() {
