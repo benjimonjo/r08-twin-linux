@@ -24,7 +24,7 @@ use crate::render::{Renderer, Scene};
 use crate::routes::{self, Leg, Route, Setup};
 use crate::sequence::{Next, Run, Step};
 use crate::update::{self, Install, Stage, Updater};
-use crate::{ai, desktop, diagnostics, sim::Sim, x11};
+use crate::{ai, desktop, diagnostics, screens, sim::Sim};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
 use eframe::egui_glow;
 use std::path::PathBuf;
@@ -150,7 +150,7 @@ fn show_socket(dir: &std::path::Path) -> PathBuf {
 /// Ask the copy that holds the lock to come forward. True if it answered; copies from before 0.1.8 do not listen.
 fn ask_open_copy_to_show(dir: &std::path::Path) -> bool {
     use std::io::{Read, Write};
-    let Ok(mut s) = std::os::unix::net::UnixStream::connect(show_socket(dir)) else { return false };
+    let Ok(mut s) = crate::ipc::UnixStream::connect(show_socket(dir)) else { return false };
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
     let mut reply = [0u8; 2];
@@ -163,7 +163,7 @@ fn listen_for_show(dir: &std::path::Path, ctx: egui::Context) -> std::io::Result
     use std::io::{Read, Write};
     let path = show_socket(dir);
     let _ = std::fs::remove_file(&path);
-    let listener = std::os::unix::net::UnixListener::bind(&path)?;
+    let listener = crate::ipc::UnixListener::bind(&path)?;
     std::thread::Builder::new().name("show".into()).spawn(move || {
         for mut s in listener.incoming().flatten() {
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
@@ -179,6 +179,13 @@ fn listen_for_show(dir: &std::path::Path, ctx: egui::Context) -> std::io::Result
 }
 
 /// Another process of this app runs for this user, of any version. Linux only; elsewhere, none is found.
+#[cfg(not(target_os = "linux"))]
+fn other_copy_running() -> bool {
+    false
+}
+
+/// Another process of this app runs for this user, of any version. Linux only; elsewhere, none is found.
+#[cfg(target_os = "linux")]
 fn other_copy_running() -> bool {
     let me = std::process::id().to_string();
     let Ok(uid) = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)) else {
@@ -260,7 +267,7 @@ pub struct App {
     map_error: String,
 
     pick: Pick,
-    x11_targets: Vec<x11::Target>,
+    x11_targets: Vec<screens::Target>,
     drag_from: Option<egui::Pos2>,
     /// The camera being worked out, the name typed for a new one, and whether clicks on the picture add its points.
     cam_sel: Option<usize>,
@@ -393,8 +400,8 @@ impl App {
                 core.capture = Some(Capture::still(crate::capture::load_still(path)?));
             } else if let Some(s) = cfg.discord.as_ref().filter(|_| cfg.use_discord) {
                 core.use_discord(s);
-            } else if x11::session() {
-                core.capture = cfg.x11_target.clone().map(|t| Capture::start(Source::X11(t)));
+            } else if screens::session() {
+                core.capture = cfg.x11_target.clone().map(|t| Capture::start(Source::Screen(t)));
             } else if let Some(token) = &cfg.capture_token {
                 core.capture = Some(Capture::start(Source::Portal(Some(token.clone()))));
             }
@@ -2111,10 +2118,10 @@ impl App {
                 let busy = state == CaptureState::Asking || core.sim.is_some();
                 let label = if live && !self.cfg.use_discord { "Share something else" } else { "Share a window…" };
                 let button = ui.add_enabled(!busy, egui::Button::new(label));
-                if x11::session() {
-                    // X11 has no dialog of its own for this.
+                if screens::session() {
+                    // X11, Windows and macOS have no dialog of their own for this.
                     if button.clicked() {
-                        self.x11_targets = x11::targets().unwrap_or_else(|e| {
+                        self.x11_targets = screens::targets().unwrap_or_else(|e| {
                             core.log(Level::Bad, format!("{e:#}"));
                             vec![]
                         });
@@ -2125,7 +2132,7 @@ impl App {
                                 let name = egui::Button::selectable(false, t.label()).truncate();
                                 if ui.add_sized([360.0, 22.0], name).clicked() {
                                     self.cfg.x11_target = Some(t.clone());
-                                    self.share(core, Some(Source::X11(t.clone())));
+                                    self.share(core, Some(Source::Screen(t.clone())));
                                 }
                             }
                         });

@@ -1,6 +1,7 @@
 //! Screens and windows of an X11 session, read straight from the X server.
 use crate::capture::copy_frame;
 use crate::reader::Frame;
+use crate::screens::find_window;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -92,20 +93,6 @@ pub fn targets() -> Result<Vec<Target>> {
     v.extend(monitors(&c, root).unwrap_or_default().into_iter().map(|(name, _)| Target::Monitor(name)));
     v.extend(windows(&c, root)?);
     Ok(v)
-}
-
-/// The remembered window: the same one, or else the one with the same title, or the program's only window.
-fn find_window(all: &[Target], title: &str, class: &str, id: u32) -> Option<u32> {
-    let matching = |f: &dyn Fn(&str, &str, u32) -> bool| {
-        let mut hits = all.iter().filter_map(|t| match t {
-            Target::Window { title, class, id } if f(title, class, *id) => Some(*id),
-            _ => None,
-        });
-        hits.next().filter(|_| hits.next().is_none())
-    };
-    matching(&|_, c, i| i == id && c == class)
-        .or_else(|| matching(&|t, c, _| t == title && c == class))
-        .or_else(|| matching(&|_, c, _| c == class))
 }
 
 /// The `[x, y, w, h]` part of a window or pixmap.

@@ -9,11 +9,11 @@ use crate::common::*;
 use crate::config::Waypoint;
 use crate::core::{Core, SharedCore};
 use crate::guide::{Level, Mode};
+use crate::ipc::{UnixListener, UnixStream};
 use crate::limits;
 use crate::planner::describe_plan;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -210,7 +210,7 @@ pub fn listen(dir: &Path, core: SharedCore, waypoints: Arc<Mutex<Vec<Waypoint>>>
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     // Only this user may move the robot.
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    crate::ipc::owner_only(&path)?;
     std::thread::Builder::new().name("mcp".into()).spawn(move || {
         for s in listener.incoming().flatten() {
             let (core, waypoints) = (core.clone(), waypoints.clone());

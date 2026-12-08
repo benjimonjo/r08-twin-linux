@@ -18,6 +18,7 @@ pub mod files;
 pub mod gamepad;
 pub mod guide;
 pub mod imgproc;
+pub mod ipc;
 pub mod items;
 pub mod kinematics;
 pub mod latency;
@@ -28,12 +29,16 @@ pub mod objects;
 pub mod pad_view;
 pub mod panel;
 pub mod planner;
+#[cfg(target_os = "linux")]
+pub mod portal;
 pub mod reader;
 pub mod render;
 pub mod routes;
+pub mod screens;
 pub mod sequence;
 pub mod sim;
 pub mod timing;
 pub mod update;
 pub mod votes;
+#[cfg(target_os = "linux")]
 pub mod x11;

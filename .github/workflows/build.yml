@@ -67,6 +67,7 @@ jobs:
           sh -n equicord-plugin/install.sh
           sh -n install.sh
           sh -n packaging/package.sh
+          sh -n packaging/package-macos.sh
           desktop-file-validate packaging/r08-twin-rust.desktop
           cargo fmt --check
           cargo clippy --all-targets --locked --features static-sdl -- -D warnings
@@ -251,9 +252,77 @@ jobs:
           sh install.sh --uninstall
           test -z "$(find data ~/.local/bin -name 'r08-twin*')"
 
+  # Windows: the same program, with the system's own screen capture and file dialogs. A zip to unpack anywhere.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-windows-${{ hashFiles('Cargo.lock') }}
+      - name: Check and test
+        run: |
+          rustup component add clippy
+          cargo clippy --all-targets --locked --features bundled-sdl -- -D warnings
+          cargo test --locked --features bundled-sdl
+      - name: Build and package
+        shell: pwsh
+        run: |
+          cargo build --release --locked --features bundled-sdl
+          if ("$env:GITHUB_REF_TYPE" -eq "tag") { $label = "$env:GITHUB_REF_NAME" } else { $label = "$env:GITHUB_SHA".Substring(0, 7) }
+          $dir = "R08_Twin-$label-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "dist/$dir" | Out-Null
+          Copy-Item target/release/r08-twin.exe, README.md, LICENSE "dist/$dir/"
+          Copy-Item -Recurse equicord-plugin "dist/$dir/"
+          Compress-Archive -Path "dist/$dir" -DestinationPath "dist/$dir.zip"
+          Remove-Item -Recurse "dist/$dir"
+          ./target/release/r08-twin.exe --help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: r08-twin-windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # macOS: one app for Apple silicon and Intel.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-macos-${{ hashFiles('Cargo.lock') }}
+      - name: Check and test
+        run: |
+          rustup component add clippy
+          rustup target add x86_64-apple-darwin
+          cargo clippy --all-targets --locked --features bundled-sdl -- -D warnings
+          cargo test --locked --features bundled-sdl
+      - name: Build and package
+        run: |
+          cargo build --release --locked --features bundled-sdl --target aarch64-apple-darwin
+          cargo build --release --locked --features bundled-sdl --target x86_64-apple-darwin
+          if [ "$GITHUB_REF_TYPE" = tag ]; then label="$GITHUB_REF_NAME"; else label="$(echo "$GITHUB_SHA" | cut -c 1-7)"; fi
+          packaging/package-macos.sh "$label"
+          target/aarch64-apple-darwin/release/r08-twin --help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: r08-twin-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
   release:
     if: github.ref_type == 'tag'
-    needs: [build, arch, plugin, distros]
+    needs: [build, arch, plugin, distros, windows, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

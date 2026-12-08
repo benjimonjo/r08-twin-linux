@@ -8,6 +8,12 @@ use std::fmt::Write;
 /// How many of the newest log lines go in.
 const LOG_LINES: usize = 40;
 
+#[cfg(not(target_os = "linux"))]
+fn os_name() -> String {
+    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[cfg(target_os = "linux")]
 fn os_name() -> String {
     let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let field = |key: &str| {

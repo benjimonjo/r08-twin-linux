@@ -375,6 +375,7 @@ mod tests {
         // Nothing listens on port 1.
         let start = |program| ensure_running("http://127.0.0.1:1/api/chat", program).unwrap_err().to_string();
         assert!(start("no-such-program").contains("installed"));
+        #[cfg(unix)]
         assert!(start("false").contains("stopped right after"));
     }
 

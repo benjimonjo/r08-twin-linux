@@ -1,7 +1,8 @@
 //! The app's icon and its entry in the desktop's menu.
 //!
 //! On Wayland a window has no icon of its own: the desktop looks for a menu entry named like the window's [`APP_ID`] and
-//! shows the Wayland logo if there is none. X11 gets the icon from the window.
+//! shows the Wayland logo if there is none. X11 and Windows get the icon from the window, and on Windows `--install` adds a
+//! Start menu shortcut. On macOS the icon and the menu entry come from the app bundle.
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -18,12 +19,20 @@ pub fn icon() -> std::sync::Arc<eframe::egui::IconData> {
     ICON.clone()
 }
 
+/// `~/Library/Application Support` on macOS, `%APPDATA%` on Windows.
+#[cfg(not(target_os = "linux"))]
+pub fn data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
 pub fn data_dir() -> PathBuf {
     let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share");
     std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(home)
 }
 
 /// A program path for the `Exec` line: quoted, and with the signs escaped that mean something there.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn exec(program: &Path) -> Result<String> {
     let path = program.to_str().context("the program's path is not valid text")?;
     let mut out = String::from("\"");
@@ -39,6 +48,7 @@ fn exec(program: &Path) -> Result<String> {
     Ok(out + "\"")
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn install_to(data: &Path, program: &Path) -> Result<Vec<PathBuf>> {
     let entry = format!(
         "[Desktop Entry]\nType=Application\nName=R08 Twin\nComment=Live 3D twin and jog-panel guide for the R08 robot stream\n\
@@ -61,8 +71,41 @@ fn install_to(data: &Path, program: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Add this program to the desktop's menu, for this user only. Returns the files it wrote.
+#[cfg(target_os = "linux")]
 pub fn install() -> Result<Vec<PathBuf>> {
     install_to(&data_dir(), &program()?)
+}
+
+/// Add this program to the Start menu, for this user only. Returns the shortcut.
+#[cfg(windows)]
+pub fn install() -> Result<Vec<PathBuf>> {
+    let menu = dirs::data_dir().context("there is no AppData folder")?.join(r"Microsoft\Windows\Start Menu\Programs");
+    let link = menu.join("R08 Twin.lnk");
+    let program = program()?;
+    let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+    let script = format!(
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({}); $s.TargetPath = {}; \
+         $s.WorkingDirectory = {}; $s.Description = 'Live 3D twin and jog-panel guide'; $s.Save()",
+        quote(&link),
+        quote(&program),
+        quote(program.parent().unwrap_or(Path::new("."))),
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .context("could not run PowerShell")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "could not make the shortcut: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(vec![link])
+}
+
+/// On macOS the app bundle is the menu entry: drag R08 Twin.app into Applications.
+#[cfg(target_os = "macos")]
+pub fn install() -> Result<Vec<PathBuf>> {
+    anyhow::bail!("on macOS, drag R08 Twin.app into the Applications folder instead")
 }
 
 /// The file to start. In an AppImage that is the AppImage itself: the running program is inside a mount that goes
