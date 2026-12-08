@@ -138,11 +138,11 @@ whole plan. Once the stream has caught up, the pose is checked, and whatever is 
 Near a joint limit, and with **Press ahead** turned off in the settings, every press is checked before the next.
 
 The bot leaves out a press that comes too soon after the last one. The app keeps presses at least **Least time between
-presses** apart, 1.1 s unless measured. **Measure**, next to it in the settings, finds the real time from what the robot does:
+presses** apart, 1.1 s unless measured. **Measure**, next to it on the Setup tab, finds the real time from what the robot does:
 it presses X+, then Y+ a set time later, waits for the stream to show both, and takes the robot back with X− and Y−. Each try
 has less time between the two presses (3 s down to 0.3 s), until the bot leaves the second one out. The shortest time that
-worked becomes the setting. It needs the panel's step size at 1 in or 0.25 in and room for one step in +X and +Y, and stops
-if you press a panel button or ABORT. The Discord plugin only refuses presses less than 0.25 s apart, so update it to measure
+worked becomes the setting. It sets the panel's step size to 1 in first (0.25 in if it is that or smaller) and back to what
+it was at the end, needs room for one step in +X and +Y, and stops if you press a panel button or ABORT. The Discord plugin only refuses presses less than 0.25 s apart, so update it to measure
 below 1 s.
 
 Xa, Ya and Za only give the tool's direction together: turning one on the panel changes the read-out of the others too. So
@@ -188,7 +188,7 @@ and drag an edge to resize. The settings open in a window of their own.
 Next to the name, the bar says what the robot and the app are doing, and the whole bar takes its colour. It shows the
 most pressing of these: a move that needs attention (red); the robot's panel in some other state than IDLE or MOVING
 (red); a paused move (amber); a move going on, with the route or tour and which press of how many (yellow); a vote or a
-second press of Go (amber); taking the tour's pictures or making a camera better (yellow); the robot
+second press of Go (amber); calibrating a camera, taking the tour's pictures or making a camera better (yellow); the robot
 moving without a move of the app's (yellow); a route waiting for its next move (green); the robot idle (green); the
 read-out lost (red); nothing read yet (grey). Hover to see all that apply, in that order. Without the banner marked,
 moving is told from the numbers changing. The desktop's window title says the same, so it shows in the taskbar. **Colour
@@ -253,6 +253,10 @@ it is checked again then. When a move reaches its target, the next stop is fille
 at its stop, to try again or **Skip this stop**. **End the route** stops following it. A route names its waypoints, so a
 waypoint that is deleted has to be removed from the route too.
 
+The route picked under **Route** is drawn in the 3D view, and on the picture with **On camera**: a numbered dot at the
+spike's tip for each stop, joined in order, in the target arm's colour (green, or amber when the model cannot reach the
+target). While a route, a picture tour or a pick-up runs, its own stops are drawn, with a ring round the one it is going to.
+
 **Export…** saves all waypoints, routes and mapped objects in one file. **Import…**, or dropping such a file on the window
 while the Move tab is open, reads one. If it has routes, choose which one (when there are several) and where it goes:
 **Add its stops to** the route chosen next to **Route**, after the stops it has, or **Make a new route** under the name
@@ -296,8 +300,25 @@ The app can work out where each of the stream's cameras is, and then draw the tw
 surface, its joints as a blue line, the panel's X, Y and Z at the spike's tip, and taught items. It shows how well the
 model and the tool fit the real robot.
 
-On the **Setup** tab, with the picture shared, press **Reset camera** on the panel, type a name under **4. Cameras** and
-press **New camera**. Then, again and again: jog the spike somewhere, wait until it stands still, and click the tip of the
+On the **Setup** tab, with the picture shared and the arm somewhere the camera sees it well, press **Calibrate camera**
+under **4. Cameras**. It needs nothing else from you:
+
+1. It presses **Reset Camera** on the panel, as the view it comes back to is the one that is worked out, and makes an
+   entry for the camera on the stream if there is none yet, linked to the panel's camera number.
+2. It moves the arm by itself, pressing for you, to up to 12 poses within about 14 in of where it is now, never lower.
+   Only the joint limits are checked, not other things in the cell, so start it where the arm has room.
+3. At each pose it waits for the arm to stand still and keeps where the robot's yellow paint is in the picture.
+4. From at least 6 such pictures it works the camera out: where the yellow is in each picture gives a first guess, and
+   then the camera is moved until the model's arm lands on the yellow in all of them. Yellow that stays put in nearly
+   every picture, such as a sign, is not taken for the arm. If the camera was worked out before, the better of the old
+   and the new is kept.
+
+The Log and a notification say how much of the arm lands on yellow. Under 60% it is not taken: move the arm where the
+camera sees more of it, make sure it is lit, and try again. **Stop** ends it at any time.
+
+Clicking points by hand still works, for a camera that sees too little of the arm: open **By hand: click points on the
+picture** under the camera. Type a name and press **New camera** first for a camera that is not in the list. Then, again
+and again: jog the spike somewhere, wait until it stands still, and click the tip of the
 longest spike in the picture. Spread the points out, near and far, left and right, high and low. After 6 points the
 camera is worked out; from 8 on, its lens bending is too. Each point says how many pixels its click is from where the
 camera puts the tip, and the picture shows that as a red line. Remove a point that is far off, or click again at the same
@@ -509,7 +530,7 @@ has its own regions, which stay valid when Discord changes the quality.
 | `cloth.rs` | The tarp over the turntable, as a cloth simulation that sleeps while the arm stands still |
 | `model.rs`, `render.rs`, `app.rs` | 3D geometry, OpenGL drawing, window |
 | `bindings.rs` | Saved sets of controller bindings, and their files |
-| `camera.rs` | Where the stream's cameras are, from the spike's tip clicked in the picture |
+| `camera.rs` | Where the stream's cameras are, from pictures of the yellow arm or from clicks on the picture |
 | `items.rs`, `sequence.rs` | Items taught with the spike and the moves that pick them up; routes and pick-ups run step by step |
 | `backup.rs` | Backups of all settings and learned digits, and restoring them |
 | `routes.rs`, `files.rs` | Routes through waypoints, and the files that carry waypoints, routes, objects and bindings |

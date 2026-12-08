@@ -34,6 +34,8 @@ struct Rig {
     drop: Option<&'static str>,
     /// The robot refuses a press when this says so: (button, panel step level, pose on the stream).
     refuse: Option<Box<Refuse>>,
+    /// The robot goes the other way on this axis.
+    reverse: Option<&'static str>,
 }
 
 impl Rig {
@@ -57,6 +59,7 @@ impl Rig {
             steps: VecDeque::new(),
             drop: None,
             refuse: None,
+            reverse: None,
         };
         // Most tests are about checking each press; pressing ahead has tests of its own.
         rig.s.press_ahead = false;
@@ -73,6 +76,8 @@ impl Rig {
             self.drop = None;
         } else if self.refuse.as_ref().is_some_and(|f| f(b, self.sim.level, &pose)) {
             self.sim.refuse();
+        } else if let Some(axis) = self.reverse.filter(|a| b.len() == a.len() + 1 && b.starts_with(a)) {
+            self.sim.press(&format!("{axis}{}", if b.ends_with('+') { '-' } else { '+' }));
         } else {
             self.sim.press(b);
         }
@@ -718,4 +723,16 @@ fn assist_and_moves_near_a_limit_wait_for_each_press() {
     r.run();
     assert_eq!(r.guide.banner.0, "Target reached", "{}", r.log);
     assert!(!r.log.contains("without waiting"), "{}", r.log);
+}
+
+#[test]
+fn a_robot_that_goes_the_other_way_is_looked_at_again_then_stopped() {
+    let mut r = Rig::new();
+    r.reverse = Some("X");
+    r.start(target(), Mode::Auto);
+    r.run();
+    assert!(r.guide.holding(), "{}", r.log);
+    assert!(r.log.contains("checking again") && r.log.contains("Needs attention: The robot moved the opposite way"));
+    // Once to look again, once more to be sure.
+    assert_eq!(r.pressed.iter().filter(|b| b.starts_with("X")).count(), 2, "{}", r.log);
 }

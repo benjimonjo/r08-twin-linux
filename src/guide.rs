@@ -9,7 +9,7 @@
 //! last press on the same axis, by [`crate::timing`]. The final check then plans the rest, one press at a time.
 //!
 //! No I/O here: [`Guide::tick`] gets observations and panel events and returns [`Action`]s.
-use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis, whole_orientation};
+use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis, near_orientation, whole_orientation};
 use crate::kinematics::Joints;
 use crate::latency::{UNMEASURED, visible};
 use crate::limits;
@@ -122,6 +122,8 @@ pub struct Guide {
     /// Axes whose refused turn was simply tried again once, in case the press got lost.
     tried_again: [bool; 6],
     refusals: u32,
+    /// Moves that read as going the opposite way in this job: the first is looked at again, the next one stops it.
+    opposites: u32,
     /// Where to go first, in order, to do a refused turn elsewhere: there, then the turn there. Then on to the target.
     detour: std::collections::VecDeque<Target>,
     /// Where turns were refused in this job, so that a place to turn is looked for elsewhere.
@@ -147,6 +149,8 @@ pub struct Guide {
     resumed: bool,
     before: Pose,
     seq_before: u64,
+    /// The pose and reading last looked at, for `before` when a press is asked for.
+    latest: (Pose, u64),
     /// The step size the panel text showed just before the press.
     step_seen: Option<usize>,
     /// The step size a late text for an earlier step press would show. That is not this press's doing.
@@ -181,6 +185,7 @@ impl Guide {
             was_postponed: [false; 6],
             tried_again: [false; 6],
             refusals: 0,
+            opposites: 0,
             detour: Default::default(),
             refused_at: Vec::new(),
             banner: ("Idle".into(), String::new()),
@@ -199,6 +204,7 @@ impl Guide {
             resumed: false,
             before: [0.0; 6],
             seq_before: 0,
+            latest: ([0.0; 6], 0),
             step_seen: None,
             step_late: None,
             step_unconfirmed: None,
@@ -330,12 +336,13 @@ impl Guide {
             (self.axis_done, self.all_done) = ([f64::NEG_INFINITY; 6], f64::NEG_INFINITY);
             (self.index, self.rounds, self.presses, self.retries) = (0, 0, 0, 0);
             (self.lost, self.blind, self.paused, self.resumed) = (None, 0.0, false, false);
-            (self.postponed, self.was_postponed, self.refusals) = (None, [false; 6], 0);
+            (self.postponed, self.was_postponed, self.refusals, self.opposites) = (None, [false; 6], 0, 0);
             self.tried_again = [false; 6];
             self.detour.clear();
             self.refused_at.clear();
             // The first click can come before the next look at the numbers.
             (self.before, self.seq_before) = (pose, obs.seq);
+            self.latest = (pose, obs.seq);
             let how = if self.ahead { ", sent without waiting for each," } else { "" };
             let text = format!(
                 "Started: {} presses{how} about {:.0} s of moving   {}",
@@ -503,6 +510,7 @@ impl Guide {
     // ---------------------------------------------------------------- states
 
     fn poll(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
+        self.latest = (*pose, obs.seq);
         match self.state {
             State::Idle => {}
             State::Aim if self.paused => {}
@@ -603,11 +611,12 @@ impl Guide {
             }
             return;
         }
-        if !self.settled(now, obs, s) && dt <= SETTLE_MAX {
+        // Not before the robot can have finished: numbers that stand still for a moment mid-move are not its end.
+        if (!self.settled(now, obs, s) || dt < self.estimate(self.index)) && dt <= SETTLE_MAX {
             return;
         }
         let name = self.plan[self.index].button();
-        let moved = axis_delta(axis, self.before[axis], pose[axis]);
+        let moved = axis_delta(axis, self.before[axis], near_orientation(&self.before, *pose)[axis]);
         if (moved - expect).abs() <= (expect.abs() * 0.3).max(res * 1.6) {
             self.log(Level::Good, format!("{name}  {moved:+.1}{}", UNITS[axis]));
             return self.advance(now);
@@ -617,7 +626,18 @@ impl Guide {
         }
         self.log(Level::Warn, format!("{name} moved {moved:+.1}{}, expected {expect:+.1}", UNITS[axis]));
         if moved * expect < 0.0 && self.mode == Mode::Auto {
-            return self.fail("The robot moved the opposite way.");
+            self.opposites += 1;
+            if self.opposites > 1 {
+                return self.fail("The robot moved the opposite way.");
+            }
+            // Most likely the numbers were read before an earlier move was over: look again once the robot stands
+            // still, and plan from there. A robot that does go the other way shows it again on the next press.
+            self.log(Level::Warn, "That reads as the opposite way; checking again once the robot stands still.");
+            (self.state, self.wrong_moves, self.wrong_why) = (State::Wrong, true, "a move read as the opposite way");
+            (self.wait, self.t_press, self.blind) = (self.motion_wait, now, 0.0);
+            self.out.push(Action::ClearHighlight);
+            self.banner = ("Checking…".into(), format!("{name} read as the opposite way"));
+            return;
         }
         // Does the move fit another step size? Then the panel was not where we thought.
         let off = |l: usize| (moved.abs() - step_value(l, axis)).abs();
@@ -877,6 +897,8 @@ impl Guide {
     fn aim(&mut self) {
         let p = self.plan[self.index];
         self.state = State::Aim;
+        // A press can come before the next look at the numbers: it starts from here.
+        (self.before, self.seq_before) = self.latest;
         if self.paused {
             let next = format!("next: {}  ·  {} of {}", p.label(), self.index + 1, self.plan.len());
             self.banner = ("Paused".into(), next);

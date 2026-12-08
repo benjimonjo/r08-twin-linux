@@ -49,6 +49,18 @@ pub fn whole_orientation(mut t: Target, pose: Option<&Pose>) -> Target {
     t
 }
 
+/// `p` with its angles written the way nearest to `near`'s. The read-out keeps Ya within ±90°, so a turn that takes Ya
+/// past 90° shows as Ya coming back with Xa and Za half a turn round: the same direction, written the other way.
+pub fn near_orientation(near: &Pose, mut p: Pose) -> Pose {
+    let ya = wrap180(p[4]);
+    let other = [wrap180(p[3] + 180.0), 180.0f64.copysign(ya) - ya, wrap180(p[5] + 180.0)];
+    let off = |a: &[f64]| (0..3).map(|i| axis_delta(3 + i, near[3 + i], a[i]).abs()).sum::<f64>();
+    if off(&other) < off(&p[3..]) {
+        p[3..].copy_from_slice(&other);
+    }
+    p
+}
+
 /// Signed change from `from` to `to` on one axis, taking the short way round for angles.
 pub fn axis_delta(axis: usize, from: f64, to: f64) -> f64 {
     if axis < 3 { to - from } else { wrap180(to - from) }
@@ -166,5 +178,19 @@ mod tests {
         // Positions alone stay as they are.
         let only_x = [Some(1.0), None, None, None, None, None];
         assert_eq!(whole_orientation(only_x, Some(&pose)), only_x);
+    }
+
+    #[test]
+    fn ya_past_90_reads_as_the_turn_it_is() {
+        // Ya+ by 5° from 88°: the read-out shows Ya 87° with Xa and Za half a turn round.
+        let before = [0.0, 0.0, 0.0, 10.0, 88.0, -20.0];
+        let shown = [0.0, 0.0, 0.0, -170.0, 87.0, 160.0];
+        assert!(rot(-170.0, 87.0, 160.0).angle_to(&rot(10.0, 93.0, -20.0)) < 1e-6);
+        let p = near_orientation(&before, shown);
+        assert!((axis_delta(4, before[4], p[4]) - 5.0).abs() < 1e-9, "{p:?}");
+        assert!(axis_delta(3, before[3], p[3]).abs() < 1e-9 && axis_delta(5, before[5], p[5]).abs() < 1e-9, "{p:?}");
+        // An ordinary move is left as it is.
+        let moved = [0.0, 0.0, 0.0, 12.0, 80.0, -20.0];
+        assert_eq!(near_orientation(&before, moved), moved);
     }
 }

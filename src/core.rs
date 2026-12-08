@@ -678,8 +678,9 @@ impl Core {
                         self.log(Level::Info, format!("Pressed {button}"));
                     }
                 }
-                // With no job running this only keeps the step size up to date.
-                self.events.push(if error.is_none() && !self.guide.active() {
+                // With no job running this only keeps the step size up to date. The time measurement tells its own
+                // presses from the user's.
+                self.events.push(if error.is_none() && !self.guide.active() && self.gap_test.is_none() {
                     Event::UserClick(button)
                 } else {
                     Event::PressResult { button, error }
@@ -737,12 +738,14 @@ impl Core {
         if let Some(t) = &mut self.gap_test {
             t.motion_wait = self.latency.wait().max(self.guide.motion_wait);
             let actions = t.tick(now, &self.obs, &events, &self.settings);
-            let done = t.done.clone();
+            let (done, level) = (t.done.clone(), t.level);
             self.run(actions);
             if let Some(done) = done {
                 self.gap_test = None;
                 self.measured_gap = done.ok();
             }
+            // Its step presses do not reach the guide as clicks.
+            self.guide.panel.level = level;
         }
         let actions = self.guide.tick(now, &self.obs, &events, &self.settings);
         self.run(actions);
@@ -761,13 +764,8 @@ impl Core {
         if let Some(why) = why {
             return self.log(Level::Warn, format!("Not measured: {why}"));
         }
-        match GapTest::start(self.guide.panel.level) {
-            Ok(t) => {
-                self.gap_test = Some(t);
-                self.log(Level::Info, "Measuring the time between presses: X+ and Y+, then back, closer each time.");
-            }
-            Err(e) => self.log(Level::Warn, format!("Not measured: {e}")),
-        }
+        self.gap_test = Some(GapTest::start(self.guide.panel.level, self.settings.step_plus_larger));
+        self.log(Level::Info, "Measuring the time between presses: X+ and Y+, then back, closer each time.");
     }
 
     pub fn stop_gap_test(&mut self) {
@@ -871,4 +869,23 @@ pub fn spawn(core: &SharedCore, bank: &Arc<Mutex<DigitBank>>, repaint: impl Fn()
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no job running, the app's own presses count as clicks, which keeps the step size up to date. Not while the
+    /// time between presses is measured: that would stop it, as if the user had pressed.
+    #[test]
+    fn the_time_measurement_knows_its_own_presses() {
+        let mut core = Core::new(Settings::default(), 3);
+        let answer = || BridgeEvent::PressResult { button: "X+".into(), error: None };
+        core.bridge_event(answer(), 1.0);
+        assert_eq!(core.events, [Event::UserClick("X+".into())]);
+        core.events.clear();
+        core.gap_test = Some(GapTest::start(3, true));
+        core.bridge_event(answer(), 2.0);
+        assert_eq!(core.events, [Event::PressResult { button: "X+".into(), error: None }]);
+    }
 }
