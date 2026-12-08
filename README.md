@@ -305,7 +305,7 @@ trusting the twin on the picture.
 **On camera**, above the 3D view, shows the stream's picture there instead, with the 3D twin see-through over it as that
 camera sees it: the arm, the target's arm when a target is filled in, mapped objects, items and the axes. Use it to check
 a move on the real picture before starting it. While it is on, the reader gets the whole picture from Discord, which comes
-at most 5 times a second.
+as often as **Scans per second** says, at most 15 times a second.
 
 ## Updates
 

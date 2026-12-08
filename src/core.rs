@@ -183,12 +183,15 @@ impl Core {
     }
 
     fn watch(&self) -> Option<(Watch, Feed)> {
+        /// The most whole pictures a second.
+        const WHOLE_FPS: f64 = 15.0;
         let (s, feed) = self.discord.as_ref()?;
         let whole = self.whole_picture || s.table.is_none();
         let parts = s.table.iter().chain(&s.banner);
         let watch = Watch {
             stream: s.key.clone(),
-            fps: self.settings.ocr_fps.clamp(1.0, if whole { 5.0 } else { 30.0 }),
+            // The whole picture comes uncompressed, about 3.7 MB at 720p, and is copied out inside Discord.
+            fps: self.settings.ocr_fps.clamp(1.0, if whole { WHOLE_FPS } else { 30.0 }),
             size: s.size,
             regions: parts
                 .filter(|_| !whole)
