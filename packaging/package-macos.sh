@@ -52,6 +52,7 @@ cat >"$app/Contents/Info.plist" <<EOF
 EOF
 
 cp README.md LICENSE "$app/Contents/Resources/"
+cp assets/fonts/LICENSE "$app/Contents/Resources/LICENSE-DejaVu-font"
 cp -R equicord-plugin "$app/Contents/Resources/"
 codesign --force --deep --sign - "$app"
 ditto -c -k --keepParent "$app" "dist/R08_Twin-$label-macos.zip"

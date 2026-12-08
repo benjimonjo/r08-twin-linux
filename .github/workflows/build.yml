@@ -278,6 +278,7 @@ jobs:
           $dir = "R08_Twin-$label-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$dir" | Out-Null
           Copy-Item target/release/r08-twin.exe, README.md, LICENSE "dist/$dir/"
+          Copy-Item assets/fonts/LICENSE "dist/$dir/LICENSE-DejaVu-font"
           Copy-Item -Recurse equicord-plugin "dist/$dir/"
           Compress-Archive -Path "dist/$dir" -DestinationPath "dist/$dir.zip"
           Remove-Item -Recurse "dist/$dir"
