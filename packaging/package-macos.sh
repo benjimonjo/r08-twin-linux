@@ -51,7 +51,9 @@ cat >"$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-cp README.md LICENSE "$app/Contents/Resources/"
+cp README.md "$app/Contents/Resources/"
+# Not every branch has a license file of its own yet.
+[ ! -f LICENSE ] || cp LICENSE "$app/Contents/Resources/"
 cp assets/fonts/LICENSE "$app/Contents/Resources/LICENSE-DejaVu-font"
 cp -R equicord-plugin "$app/Contents/Resources/"
 codesign --force --deep --sign - "$app"

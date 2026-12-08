@@ -277,7 +277,8 @@ jobs:
           if ("$env:GITHUB_REF_TYPE" -eq "tag") { $label = "$env:GITHUB_REF_NAME" } else { $label = "$env:GITHUB_SHA".Substring(0, 7) }
           $dir = "R08_Twin-$label-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$dir" | Out-Null
-          Copy-Item target/release/r08-twin.exe, README.md, LICENSE "dist/$dir/"
+          Copy-Item target/release/r08-twin.exe, README.md "dist/$dir/"
+          if (Test-Path LICENSE) { Copy-Item LICENSE "dist/$dir/" }
           Copy-Item assets/fonts/LICENSE "dist/$dir/LICENSE-DejaVu-font"
           Copy-Item -Recurse equicord-plugin "dist/$dir/"
           Compress-Archive -Path "dist/$dir" -DestinationPath "dist/$dir.zip"
