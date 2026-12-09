@@ -123,6 +123,15 @@ pub fn pose_to_target(pose: &Pose) -> ToolTarget {
     }
 }
 
+/// The panel's pose of the tool tip with the arm at joints `q`: what X, Y, Z (inches) and Xa, Ya, Za (degrees) would
+/// show there. The inverse of [`pose_to_target`] with [`forward`].
+pub fn pose_of(q: &Joints) -> Pose {
+    let fk = forward(q);
+    let at = (fk.tip - world_origin()) / INCH;
+    let (roll, pitch, yaw) = Rotation3::from_matrix_unchecked(fk.flange_rotation()).euler_angles();
+    [at.x, at.y, at.z, roll.to_degrees(), pitch.to_degrees(), yaw.to_degrees()]
+}
+
 fn rotation_error(cur: &Matrix3<f64>, target: &Matrix3<f64>) -> V3 {
     let r = target * cur.transpose();
     let angle = ((r.trace() - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
@@ -267,4 +276,23 @@ pub fn solve_ik(target: &ToolTarget, previous: Option<&Joints>) -> IkSolution {
         }
     }
     best.expect("at least one seed was tried")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pose_of_some_joints_is_where_they_put_the_tip() {
+        let q: Joints = [0.3, 0.2, -0.1, 0.5, 0.9, -0.4].map(f64::to_radians).map(|v| v * 40.0);
+        let pose = pose_of(&q);
+        let t = pose_to_target(&pose);
+        let fk = forward(&q);
+        assert!((t.position - fk.tip).norm() < 1e-9);
+        assert!(rotation_error(&fk.flange_rotation(), &t.rotation).norm() < 1e-9);
+        // And the model, asked for that pose from near those joints, comes back to them.
+        let back = solve_ik(&t, Some(&q));
+        assert!(back.reachable());
+        assert!((0..6).all(|i| (back.q[i] - q[i]).abs() < 1e-3), "{:?} vs {q:?}", back.q);
+    }
 }

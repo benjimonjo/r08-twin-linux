@@ -42,6 +42,7 @@ const TEXT: Color32 = Color32::from_rgb(0xe8, 0xe9, 0xed);
 const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa2, 0xaf);
 const YELLOW: Color32 = Color32::from_rgb(0xf2, 0xc2, 0x30);
 const GREEN: Color32 = Color32::from_rgb(0x4f, 0xbf, 0x7a);
+type V3 = nalgebra::Vector3<f64>;
 const AMBER: Color32 = Color32::from_rgb(0xf0, 0xa0, 0x20);
 const RED: Color32 = Color32::from_rgb(0xe5, 0x53, 0x4b);
 
@@ -87,6 +88,30 @@ fn counted(what: &[(usize, &str)]) -> String {
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
+
+/// A handle on the 3D view being dragged.
+#[derive(Clone, Copy)]
+enum Grab {
+    /// Joint `i`'s ring: its angle when grabbed (degrees), and where round the ring it was grabbed (radians), if the
+    /// ring is not seen edge on.
+    Joint { i: usize, start_deg: f64, start_round: Option<f64>, start_x: f32 },
+    /// The tip: where it was when the drag started or last switched between across and up and down (Shift), where the
+    /// mouse was then, on the floor's level through the tip if it meets it, and whether it moves up and down.
+    Tip { start: V3, from: Option<V3>, from_px: [f64; 2], up: bool },
+}
+
+/// How far back along the forearm from the wrist J4's ring is drawn (m).
+const J4_BEFORE_WRIST_M: f64 = 0.35;
+/// How big the joint rings are drawn (m), and their colours.
+const RING_M: [f64; 6] = [0.55, 0.42, 0.36, 0.26, 0.21, 0.17];
+const RING_COLORS: [Color32; 6] = [
+    Color32::from_rgb(0xe8, 0x6a, 0x6a),
+    Color32::from_rgb(0x6a, 0xd0, 0x8a),
+    Color32::from_rgb(0x6a, 0xa8, 0xf0),
+    Color32::from_rgb(0xe8, 0xc0, 0x50),
+    Color32::from_rgb(0xc0, 0x80, 0xe8),
+    Color32::from_rgb(0x60, 0xd8, 0xd8),
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -191,6 +216,17 @@ pub struct App {
 
     fields: [String; 6],
     relative: bool,
+    /// The target is typed as joint angles (degrees), which the pose they give is worked out from; and what to say
+    /// about it.
+    by_joints: bool,
+    /// The tip of the target can be dragged on the 3D view; the handle being dragged; typed joints changed by a drag.
+    drag_tip: bool,
+    grab: Option<Grab>,
+    joints_dirty: bool,
+    joint_fields: [f64; 6],
+    joint_note: (String, bool),
+    /// The target fields as the typed joints last filled them in: once they are otherwise, the joints follow them.
+    joints_for: [String; 6],
     ghost: Option<(Pose, IkSolution)>,
 
     ai_prompt: String,
@@ -357,6 +393,13 @@ impl App {
             follow: false,
             fields: Default::default(),
             relative: false,
+            by_joints: false,
+            drag_tip: false,
+            grab: None,
+            joints_dirty: false,
+            joint_fields: [0.0; 6],
+            joint_note: (String::new(), true),
+            joints_for: Default::default(),
             ghost: None,
             ai_prompt: String::new(),
             ai_note: String::new(),
@@ -420,6 +463,291 @@ impl App {
         Ok(t)
     }
 
+    /// The rings of the typed joints, while By joints is on: joint, middle, axis and size, in the base frame.
+    fn rings(&self) -> Vec<(usize, V3, V3, f64)> {
+        if !self.by_joints {
+            return vec![];
+        }
+        let fk = k::forward(&self.joint_fields.map(f64::to_radians));
+        // J4 turns the wrist about the forearm: its ring is on the forearm just short of the wrist, which is what it
+        // turns. J6 turns the tool plate at the end of the wrist. Their axes cross the others elsewhere.
+        let flange = fk.frames[6].fixed_view::<3, 1>(0, 3).into_owned();
+        let wrist = fk.joint_pos[4] - fk.joint_axis[3] * J4_BEFORE_WRIST_M;
+        let at = |i: usize| match i {
+            3 => wrist,
+            5 => flange,
+            _ => fk.joint_pos[i],
+        };
+        (0..6).map(|i| (i, at(i), fk.joint_axis[i], RING_M[i])).collect()
+    }
+
+    /// The target's tip, while Drag tip is on: the typed X, Y and Z, the robot's where one is empty, base frame.
+    fn tip_handle(&self, pose: Option<Pose>) -> Option<V3> {
+        if !self.drag_tip {
+            return None;
+        }
+        let pose = pose?;
+        let at: [f64; 3] = std::array::from_fn(|i| match self.fields[i].trim().parse::<f64>() {
+            Ok(v) if self.relative => pose[i] + v,
+            Ok(v) => v,
+            Err(_) => pose[i],
+        });
+        Some(k::world_to_base(at))
+    }
+
+    /// A press on a handle starts dragging it. True if one was grabbed.
+    fn grab_handle(
+        &mut self,
+        ui: &Ui,
+        resp: &egui::Response,
+        core: &Core,
+        pose: Option<Pose>,
+        view: &model::View,
+        vrect: egui::Rect,
+    ) -> bool {
+        if !resp.drag_started_by(egui::PointerButton::Primary) || core.guide.active() {
+            return false;
+        }
+        let Some(o) = ui.input(|i| i.pointer.press_origin()) else { return false };
+        let (x, y) = ((o.x - vrect.min.x) as f64, (o.y - vrect.min.y) as f64);
+        let near = |v: &V3| view.project(v).map(|[a, b]| (a as f64 - x).hypot(b as f64 - y));
+        // The tip first: it is small, and may be inside a ring.
+        if let Some(tip) = self.tip_handle(pose).filter(|t| near(t).is_some_and(|d| d < 14.0)) {
+            let up = ui.input(|i| i.modifiers.shift);
+            let from = view.on_plane(x, y, &tip, &V3::z());
+            if self.relative {
+                // Absolute from here on: the drag says where, not how far.
+                let p = pose.expect("the tip needs a pose");
+                for i in 0..6 {
+                    if let Ok(v) = self.fields[i].trim().parse::<f64>() {
+                        self.fields[i] = fmt_axis(i, p[i] + v);
+                    }
+                }
+                self.relative = false;
+            }
+            self.grab = Some(Grab::Tip { start: tip, from, from_px: [x, y], up });
+            return true;
+        }
+        let hit = self
+            .rings()
+            .into_iter()
+            .filter_map(|(i, c, axis, r)| {
+                let pts = ring_points(&c, &axis, r);
+                let d = pts.windows(2).map(|w| (w[0], w[1])).filter_map(|(a, b)| {
+                    let (a, b) = (view.project(&a)?, view.project(&b)?);
+                    Some(point_to_segment([x, y], a, b))
+                });
+                d.fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.min(v)))).map(|d| (d, i, c, axis))
+            })
+            .filter(|(d, ..)| *d < 9.0)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, i, c, axis)) = hit else { return false };
+        self.grab = Some(Grab::Joint {
+            i,
+            start_deg: self.joint_fields[i],
+            start_round: ring_round(view, x, y, &c, &axis),
+            start_x: o.x,
+        });
+        true
+    }
+
+    /// While a handle is dragged, move what it holds; let go, drop it.
+    fn drag_handle(&mut self, ui: &Ui, core: &Core, pose: Option<Pose>, view: &model::View, vrect: egui::Rect) {
+        let Some(grab) = self.grab else { return };
+        let (down, at) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        if !down || core.guide.active() {
+            self.grab = None;
+            return;
+        }
+        let Some(at) = at else { return };
+        let (x, y) = ((at.x - vrect.min.x) as f64, (at.y - vrect.min.y) as f64);
+        match grab {
+            Grab::Joint { i, start_deg, start_round, start_x } => {
+                let rings = self.rings();
+                let Some(&(_, c, axis, _)) = rings.get(i) else { return self.grab = None };
+                let turn = match (start_round, ring_round(view, x, y, &c, &axis)) {
+                    (Some(a), Some(b)) => wrap180((b - a).to_degrees()),
+                    // Seen edge on: by how far across the mouse went.
+                    _ => (at.x - start_x) as f64 * 0.4,
+                };
+                let (lo, hi) = k::joint_limits_deg();
+                let deg = ((start_deg + turn) * 2.0).round() / 2.0;
+                let deg = deg.clamp(lo[i], hi[i]);
+                if deg != self.joint_fields[i] {
+                    self.joint_fields[i] = deg;
+                    self.joints_dirty = true;
+                }
+            }
+            Grab::Tip { start, from, from_px, up } => {
+                let shift = ui.input(|i| i.modifiers.shift);
+                if shift != up {
+                    // Shift pressed or let go during the drag: on from where the tip is now, the other way.
+                    let Some(now) = self.tip_handle(pose) else { return };
+                    let from = view.on_plane(x, y, &now, &V3::z());
+                    self.grab = Some(Grab::Tip { start: now, from, from_px: [x, y], up: shift });
+                    return;
+                }
+                let to = if up {
+                    // Up and down by how far the mouse went up the picture, at the tip's distance: this works from any
+                    // side, unlike a plane, which a view from above sees edge on.
+                    let dz = (from_px[1] - y) * view.metres_per_pixel(&start);
+                    V3::new(start.x, start.y, start.z + dz)
+                } else {
+                    let (Some(from), Some(p)) = (from, view.on_plane(x, y, &start, &V3::z())) else { return };
+                    V3::new(start.x + p.x - from.x, start.y + p.y - from.y, start.z)
+                };
+                let panel = (to - k::world_origin()) / crate::common::INCH;
+                for i in 0..3 {
+                    self.fields[i] = fmt_axis(i, panel[i]);
+                }
+            }
+        }
+    }
+
+    /// The handles: the typed joints' rings and the target's tip.
+    fn draw_handles(&self, p: &egui::Painter, view: &model::View, vrect: egui::Rect, pose: Option<Pose>, busy: bool) {
+        let at = |v: &V3| view.project(v).map(|[x, y]| vrect.min + vec2(x, y));
+        let held = |j: usize| matches!(self.grab, Some(Grab::Joint { i, .. }) if i == j);
+        // Labels kept clear of each other and of the tip's handle: each moved down until it is clear.
+        let mut taken: Vec<egui::Rect> = Vec::new();
+        let tip_at = self.tip_handle(pose).and_then(|t| at(&t));
+        if let Some(t) = tip_at {
+            taken.push(egui::Rect::from_center_size(t, vec2(24.0, 24.0)));
+        }
+        let mut label = |text: String, want: egui::Pos2, color: Color32| {
+            let galley = p.layout_no_wrap(text, FontId::proportional(12.0), color);
+            let mut r = egui::Rect::from_min_size(want, galley.size()).expand(2.0);
+            for _ in 0..30 {
+                if !taken.iter().any(|t| t.intersects(r)) {
+                    break;
+                }
+                r = r.translate(vec2(0.0, galley.size().y + 2.0));
+            }
+            taken.push(r);
+            p.rect_filled(r, 3.0, Color32::from_black_alpha(140));
+            p.galley(r.min + vec2(2.0, 2.0), galley, color);
+        };
+        // The tip's own words first: they are next to where the mouse is.
+        if let (Some(t), Some(Grab::Tip { up, .. })) = (tip_at, self.grab) {
+            let text = if up { "up and down" } else { "across (Shift: up and down)" };
+            label(text.into(), t + vec2(14.0, 10.0), if busy { MUTED } else { Color32::WHITE });
+        }
+        for (i, c, axis, r) in self.rings() {
+            let color = if busy { MUTED } else { RING_COLORS[i] };
+            let width = if held(i) { 3.5 } else { 2.0 };
+            let pts: Vec<_> = ring_points(&c, &axis, r).iter().map(at).collect();
+            for w in pts.windows(2) {
+                if let (Some(a), Some(b)) = (w[0], w[1]) {
+                    p.line_segment([a, b], Stroke::new(width, color));
+                }
+            }
+            // At the top of its ring, as seen.
+            if let Some(top) = pts.iter().flatten().min_by(|a, b| a.y.total_cmp(&b.y)) {
+                label(format!("J{} {:+.1}°", i + 1, self.joint_fields[i]), *top + vec2(4.0, -18.0), color);
+            }
+        }
+        // How to use them, small, in the bottom right corner: the target's numbers are along the bottom left.
+        let mut hints = Vec::new();
+        if self.drag_tip {
+            hints.push("Drag the white handle at the tip: across the floor. Shift + drag: up and down.");
+        }
+        if self.by_joints {
+            hints.push("Drag a joint's ring round to turn it.");
+        }
+        if !hints.is_empty() {
+            hints.push(if busy {
+                "The handles wait while a move runs."
+            } else {
+                "Drag anywhere else to turn the view."
+            });
+            let font = FontId::proportional(12.0);
+            let galley = p.layout(hints.join("\n"), font, TEXT, 380.0);
+            let at = vrect.right_bottom() - vec2(10.0, 10.0) - galley.size();
+            let back = egui::Rect::from_min_size(at, galley.size()).expand(6.0);
+            p.rect_filled(back, 4.0, Color32::from_black_alpha(170));
+            p.galley(at, galley, TEXT);
+        }
+        if let Some(tip) = self.tip_handle(pose).and_then(|t| at(&t)) {
+            let color = if busy { MUTED } else { Color32::WHITE };
+            let holding = matches!(self.grab, Some(Grab::Tip { .. }));
+            p.circle_stroke(tip, if holding { 10.0 } else { 8.0 }, Stroke::new(2.0, color));
+            p.circle_filled(tip, 3.0, color);
+        }
+    }
+
+    /// The joint angles to type the target as, and what the pose they give is like.
+    fn joints_ui(&mut self, ui: &mut Ui, core: &Core, running: bool) {
+        let (lo, hi) = k::joint_limits_deg();
+        let mut changed = false;
+        for row in 0..2 {
+            ui.horizontal(|ui| {
+                for i in row * 3..row * 3 + 3 {
+                    ui.add_sized([20.0, 22.0], egui::Label::new(RichText::new(format!("J{}", i + 1)).color(MUTED)));
+                    let value = egui::DragValue::new(&mut self.joint_fields[i])
+                        .range(lo[i]..=hi[i])
+                        .speed(0.5)
+                        .max_decimals(1)
+                        .suffix("°");
+                    changed |= ui.add_enabled(!running, value).changed();
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!running, egui::Button::new("From the model now")).clicked() {
+                self.joint_fields = core.guide.joints.unwrap_or(self.q_vis).map(f64::to_degrees);
+                changed = true;
+            }
+            ui.label(RichText::new("within the joint limits").color(MUTED).size(12.0));
+        });
+        if changed {
+            self.joints_to_fields(core);
+        }
+        let (text, good) = &self.joint_note;
+        if !text.is_empty() {
+            ui.colored_label(if *good { MUTED } else { AMBER }, text);
+        }
+    }
+
+    /// Fill the target in with the pose the typed joints give, and say whether the robot can get there that way.
+    fn joints_to_fields(&mut self, core: &Core) {
+        let q: Joints = self.joint_fields.map(f64::to_radians);
+        let pose = k::pose_of(&q);
+        self.set_fields(&pose.map(Some));
+        self.joints_for = self.fields.clone();
+        let shown: Pose = std::array::from_fn(|i| self.fields[i].parse().unwrap_or(pose[i]));
+        let at = format!(
+            "X {:+.1} Y {:+.1} Z {:+.1} in, Xa {:+.0}° Ya {:+.0}° Za {:+.0}°",
+            shown[0], shown[1], shown[2], shown[3], shown[4], shown[5]
+        );
+        let off = limits::outside_box(&shown);
+        if off > 0.0 {
+            self.joint_note =
+                (format!("They put the tip at {at}: {off:.1} in outside the box the controller keeps it in."), false);
+            return;
+        }
+        // The robot moves its tip, not its joints: from where the arm is, the model may get there another way.
+        let now = core.guide.joints.unwrap_or(self.q_vis);
+        let there = k::solve_ik(&k::pose_to_target(&shown), Some(&now));
+        let apart: Vec<String> = (0..6)
+            .filter(|&i| wrap180((there.q[i] - q[i]).to_degrees()).abs() > 3.0)
+            .map(|i| format!("J{} {:+.0}°", i + 1, there.q[i].to_degrees()))
+            .collect();
+        self.joint_note = if !there.reachable() {
+            (format!("They put the tip at {at}, but the model cannot work out how to reach it from here."), false)
+        } else if apart.is_empty() {
+            (format!("They put the tip at {at}."), true)
+        } else {
+            (
+                format!(
+                    "They put the tip at {at}. The robot moves its tip, not its joints, so from where the arm is it \
+                     would get there with {}.",
+                    apart.join(", ")
+                ),
+                false,
+            )
+        };
+    }
+
     fn set_fields(&mut self, t: &Target) {
         self.relative = false;
         self.fields = std::array::from_fn(|i| t[i].map(|v| fmt_axis(i, v)).unwrap_or_default());
@@ -454,12 +782,28 @@ impl App {
             (Some(p), Ok(t)) if t.iter().any(Option::is_some) => std::array::from_fn(|i| t[i].unwrap_or(p[i])),
             _ => {
                 self.ghost = None;
-                return;
+                return self.joints_follow();
             }
         };
         if self.ghost.as_ref().is_none_or(|(p, _)| *p != full) {
             self.ghost = Some((full, k::solve_ik(&k::pose_to_target(&full), Some(&self.q_vis))));
         }
+        self.joints_follow();
+    }
+
+    /// The typed joints, and their rings, follow a target set some other way: with none, they are the arm's as it is;
+    /// set otherwise, the model's joints there. Not while a ring is turned.
+    fn joints_follow(&mut self) {
+        // With no target they stay with the arm as it moves.
+        let none = self.fields.iter().all(|f| f.trim().is_empty());
+        if !self.by_joints || matches!(self.grab, Some(Grab::Joint { .. })) || (self.fields == self.joints_for && !none)
+        {
+            return;
+        }
+        let q = self.ghost.as_ref().map_or(self.q_vis, |(_, s)| s.q);
+        self.joint_fields = q.map(|a| (a.to_degrees() * 10.0).round() / 10.0);
+        self.joints_for = self.fields.clone();
+        self.joint_note = (String::new(), true);
     }
 
     // ---------------------------------------------------------------- controller
@@ -716,10 +1060,13 @@ impl App {
         true
     }
 
-    fn viewport(&mut self, ui: &mut Ui, raw_pose: Option<Pose>) {
+    fn viewport(&mut self, ui: &mut Ui, core: &Core, raw_pose: Option<Pose>) {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let d = resp.drag_delta();
-        if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+        let view = self.camera.view(rect.width() as f64, rect.height() as f64);
+        if self.grab.is_some() || self.grab_handle(ui, &resp, core, raw_pose, &view, rect) {
+            // A handle is dragged, not the view.
+        } else if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
             self.camera.orbit(d.x as f64, d.y as f64);
         } else if resp.dragged() {
             self.camera.pan(d.x as f64, d.y as f64, rect.height() as f64);
@@ -730,6 +1077,10 @@ impl App {
         }
 
         let view = self.camera.view(rect.width() as f64, rect.height() as f64);
+        self.drag_handle(ui, core, raw_pose, &view, rect);
+        if std::mem::take(&mut self.joints_dirty) {
+            self.joints_to_fields(core);
+        }
         let mut objects = Vec::new();
         for (i, o) in self.cfg.objects.iter().enumerate() {
             model::object_mesh(o, self.selected == Some(i), &mut objects);
@@ -759,6 +1110,7 @@ impl App {
 
         let at = |v: &nalgebra::Vector3<f64>| view.project(v).map(|[x, y]| rect.min + vec2(x, y));
         let small = FontId::proportional(12.0);
+        self.draw_handles(&p, &view, rect, raw_pose, core.guide.active());
         if self.cfg.settings.show_trail {
             for w in self.trail.windows(2) {
                 if let (Some(a), Some(b)) = (at(&w[0]), at(&w[1])) {
@@ -816,6 +1168,19 @@ impl App {
                 ui.toggle_value(&mut self.follow, "Follow tool");
                 ui.toggle_value(&mut self.cfg.settings.show_trail, "Trail");
                 ui.toggle_value(&mut self.cfg.settings.show_axes, "Axes");
+                let joints = ui.toggle_value(&mut self.by_joints, "Joints").on_hover_text(
+                    "Rings on the joints, to turn each by dragging it round: the target is the pose they give. The same \
+                     as By joints under Go to pose on the Move tab, where the angles can be typed too.",
+                );
+                if joints.changed() && self.by_joints {
+                    // Taken from the target, or the arm now, on the next frame.
+                    self.joints_for = std::array::from_fn(|_| "\0".into());
+                }
+                ui.toggle_value(&mut self.drag_tip, "Drag tip").on_hover_text(
+                    "Drag the target's tip about with the mouse: across the floor, or up and down with Shift held. \
+                     The target is filled in as it goes; start the move as usual. With By joints on (Go to pose), \
+                     drag a joint's ring to turn it.",
+                );
             });
         });
     }
@@ -848,7 +1213,21 @@ impl App {
                 if ui.add_enabled(!running, egui::Button::new("Clear")).clicked() {
                     self.fields = Default::default();
                 }
+                let tip = "Type joint angles instead: the pose they give is worked out and filled in above, and the \
+                           robot goes there with its X–Za buttons as usual";
+                if ui
+                    .add_enabled(!running, egui::Checkbox::new(&mut self.by_joints, "By joints"))
+                    .on_hover_text(tip)
+                    .changed()
+                    && self.by_joints
+                {
+                    self.joint_fields = core.guide.joints.unwrap_or(self.q_vis).map(f64::to_degrees);
+                    self.joints_to_fields(core);
+                }
             });
+            if self.by_joints {
+                self.joints_ui(ui, core, running);
+            }
             ui.horizontal(|ui| {
                 ui.label("Panel step");
                 let from_panel = core.obs.step.is_some();
@@ -2680,7 +3059,7 @@ impl App {
             let frame = core.capture.as_ref().and_then(Capture::frame).filter(|_| self.tab == Tab::Setup);
             match frame {
                 Some(f) => self.region_picker(ui, core, &f),
-                None => self.viewport(ui, pose),
+                None => self.viewport(ui, core, pose),
             }
         });
     }
@@ -2959,8 +3338,62 @@ pub fn default_options() -> Options {
     Options { config_dir: config::dir(), ..Default::default() }
 }
 
+/// Points round a ring about `axis` through `c`, `r` across, closed.
+fn ring_points(c: &V3, axis: &V3, r: f64) -> Vec<V3> {
+    let (u, v) = ring_frame(axis);
+    (0..=48).map(|k| k as f64 / 48.0 * std::f64::consts::TAU).map(|t| c + (u * t.cos() + v * t.sin()) * r).collect()
+}
+
+/// Two directions square to `axis` and to each other, the second `axis` × the first, so that the angle from the first
+/// to the second turns the way the joint does.
+fn ring_frame(axis: &V3) -> (V3, V3) {
+    let other = if axis.z.abs() < 0.9 { V3::z() } else { V3::x() };
+    let u = axis.cross(&other).normalize();
+    (u, axis.cross(&u))
+}
+
+/// Where round a ring about `axis` through `c` the pixel (`x`, `y`) is, radians; `None` when it is seen edge on.
+fn ring_round(view: &model::View, x: f64, y: f64, c: &V3, axis: &V3) -> Option<f64> {
+    let (_, d) = view.ray(x, y);
+    if d.dot(axis).abs() < 0.15 {
+        return None;
+    }
+    let p = view.on_plane(x, y, c, axis)? - c;
+    let (u, v) = ring_frame(axis);
+    Some(p.dot(&v).atan2(p.dot(&u)))
+}
+
+/// How far the point `p` is from the segment `a`–`b`, pixels.
+fn point_to_segment(p: [f64; 2], a: [f32; 2], b: [f32; 2]) -> f64 {
+    let (a, b) = ([a[0] as f64, a[1] as f64], [b[0] as f64, b[1] as f64]);
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::V3;
+
+    #[test]
+    fn a_ring_turns_the_way_its_joint_does() {
+        let view = crate::model::Camera::default().view(800.0, 500.0);
+        let q = [0.2, 0.3, -0.2, 0.4, 0.5, 0.1];
+        let fk = crate::kinematics::forward(&q);
+        // A point turned about joint 2's axis by more of the joint is further round its ring.
+        let (c, axis) = (fk.joint_pos[1], fk.joint_axis[1]);
+        let tip_at = |q: &[f64; 6]| crate::kinematics::forward(q).tip;
+        let round = |p: V3| {
+            let [x, y] = view.project(&(c + (p - c) - axis * axis.dot(&(p - c)))).unwrap();
+            super::ring_round(&view, x as f64, y as f64, &c, &axis)
+        };
+        let (a, b) = (round(tip_at(&q)), round(tip_at(&[0.2, 0.35, -0.2, 0.4, 0.5, 0.1])));
+        let (a, b) = (a.expect("seen, not edge on"), b.expect("seen, not edge on"));
+        assert!((b - a - 0.05).abs() < 1e-3, "{a} → {b}");
+        assert!((super::point_to_segment([5.0, 5.0], [0.0, 0.0], [10.0, 0.0]) - 5.0).abs() < 1e-9);
+    }
+
     #[test]
     fn a_second_copy_knows_the_first_is_open() {
         let dir = std::env::temp_dir().join(format!("r08-twin-lock-test-{}", std::process::id()));

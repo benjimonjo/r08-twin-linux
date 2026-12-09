@@ -209,6 +209,19 @@ through Discord, so do not treat it as a safety device.
 
 Without the plugin, "Guide me" still works: confirm each press with **I pressed it** and set the panel step size by hand.
 
+**By joints**, under **Go to pose**, takes the target as joint angles instead, J1 to J6 within the joint limits, starting
+from the model's joints now (**From the model now** goes back to them). The tool pose they give is worked out and filled
+in as the target, and the robot goes there as to any target, with its X–Za buttons: it moves its tip, not its joints.
+So a line under them says where the tip would be, and when the model, from where the arm is, would get there with other
+joints (where several ways of holding the arm reach the same pose), or when the tip would be outside the box the
+controller keeps it in.
+
+With **By joints** on (or **Joints** above the 3D view), each joint of the typed arm has a ring round it in the 3D view, with its angle: drag a ring
+round to turn that joint, half a degree at a time, within its limits. A ring seen edge on turns as the mouse goes
+across. **Drag tip**, above the 3D view, puts a handle on the target's tip: drag it across
+the floor, or with Shift held, up and down. The target fields follow as you drag, and the move starts as usual. The
+handles do nothing while a move runs.
+
 ## Waypoints and routes
 
 **Save current pose** under **Waypoints** keeps the robot's pose under a name; **Load** fills it in as the target.
