@@ -251,11 +251,11 @@ So a line under them says where the tip would be, and when the model, from where
 joints (where several ways of holding the arm reach the same pose), or when the tip would be outside the box the
 controller keeps it in.
 
-With **By joints** on, each joint of the typed arm has a ring round it in the 3D view, with its angle: drag a ring
+With **By joints** on (or **Joints** above the 3D view), each joint of the typed arm has a ring round it in the 3D view, with its angle: drag a ring
 round to turn that joint, half a degree at a time, within its limits. A ring seen edge on turns as the mouse goes
 across. **Drag tip**, above the 3D view (on the camera's picture too), puts a handle on the target's tip: drag it across
 the floor, or with Shift held, up and down. The target fields follow as you drag, and the move starts as usual. The
-handles do nothing while a move runs.
+handles do nothing while a move runs; a small box in the corner says how to use them.
 
 ## Waypoints and routes
 
