@@ -366,6 +366,30 @@ impl View {
             .then(|| [(self.w / 2.0 + c.dot(&self.right) * f) as f32, (self.h / 2.0 - c.dot(&self.up) * f) as f32])
     }
 
+    /// How far (m) one pixel is across, at the depth of `at`.
+    pub fn metres_per_pixel(&self, at: &V3) -> f64 {
+        let depth = (at - self.eye).dot(&self.forward).max(0.12);
+        depth * 2.0 * (self.fov / 2.0).tan() / self.h
+    }
+
+    /// The line of sight through pixel (`x`, `y`): from the eye, which way.
+    pub fn ray(&self, x: f64, y: f64) -> (V3, V3) {
+        let f = self.h / 2.0 / (self.fov / 2.0).tan();
+        let d = self.forward + self.right * ((x - self.w / 2.0) / f) + self.up * ((self.h / 2.0 - y) / f);
+        (self.eye, d.normalize())
+    }
+
+    /// Where the line of sight through pixel (`x`, `y`) meets the plane through `at` square to `normal`, if in front.
+    pub fn on_plane(&self, x: f64, y: f64, at: &V3, normal: &V3) -> Option<V3> {
+        let (o, d) = self.ray(x, y);
+        let along = d.dot(normal);
+        if along.abs() < 1e-3 {
+            return None;
+        }
+        let t = (at - o).dot(normal) / along;
+        (t > 0.0).then(|| o + d * t)
+    }
+
     pub fn light(&self) -> V3 {
         (self.up * 0.65 - self.forward * 0.65 - self.right * 0.40).normalize()
     }
@@ -386,6 +410,15 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pixel_looks_back_at_the_point_it_shows() {
+        let view = Camera::default().view(800.0, 500.0);
+        let p = V3::new(1.2, -0.4, 0.9);
+        let [x, y] = view.project(&p).unwrap();
+        let hit = view.on_plane(x as f64, y as f64, &p, &V3::z()).unwrap();
+        assert!((hit - p).norm() < 1e-4, "{hit:?}");
+    }
 
     #[test]
     fn bundled_meshes_load() {

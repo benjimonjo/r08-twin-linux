@@ -2,7 +2,7 @@
 //!
 //! Three filters keep bad reads out: the cell layout rules in [`crate::digits`], "same new value on two scans in a
 //! row" per cell ([`CellState`]), and a speed gate that ignores jumps the real robot cannot make ([`SpeedGate`]).
-use crate::common::{Pose, axis_delta, wrap180};
+use crate::common::{AXES, Pose, axis_delta, wrap180};
 use crate::digits::{self, DigitBank};
 use crate::imgproc::{Gray, Image, Mask, otsu_mask};
 use serde::{Deserialize, Serialize};
@@ -252,6 +252,9 @@ pub struct Observation {
     /// Poses held back because they jumped further than the robot can move, and when the last one was.
     pub held: u32,
     pub held_at: f64,
+    /// When the last new picture of the stream was read, and which numbers it had none for.
+    pub t_frame: f64,
+    pub unread: [bool; 6],
 }
 
 impl Observation {
@@ -266,6 +269,21 @@ impl Observation {
 
     pub fn fresh(&self, now: f64) -> bool {
         self.pose.is_some() && now - self.t_read < 3.0
+    }
+
+    /// Why the numbers are not read now, in a few words: no new picture, numbers that cannot be read, or ones held
+    /// back as jumps.
+    pub fn why_lost(&self, now: f64) -> String {
+        let unread: Vec<&str> = (0..6).filter(|&i| self.unread[i]).map(|i| AXES[i]).collect();
+        if now - self.t_frame > 1.5 {
+            format!("no new picture of the stream for {:.0} s", now - self.t_frame)
+        } else if !unread.is_empty() {
+            format!("{} cannot be read in the picture", unread.join(", "))
+        } else if now - self.held_at < 2.0 {
+            "the numbers jumped further than the robot can move, so they are held back until they settle".into()
+        } else {
+            "the numbers were not read".into()
+        }
     }
 }
 
@@ -291,6 +309,7 @@ impl TableReader {
         if self.regions != Some(*table) {
             *self = Self { regions: Some(*table), ..Default::default() };
         }
+        obs.t_frame = now;
         obs.has_banner = banner.is_some();
         let hue = banner.and_then(|b| frame.crop(b)).and_then(|img| banner_hue(&img));
         obs.busy = banner.and_then(|b| frame.crop(b)).and_then(|img| classify_banner(&img));
@@ -304,6 +323,7 @@ impl TableReader {
         }
         obs.raw = self.cells.each_ref().map(|c| c.text.as_str()).join(" | ");
         obs.doubtful = self.cells.each_ref().map(|c| c.doubtful(now));
+        obs.unread = self.cells.each_ref().map(|c| c.value.is_none());
         let values: Vec<f64> = self.cells.iter().filter_map(|c| c.value).collect();
         if let Ok(pose) = Pose::try_from(values) {
             if self.gate.offer(pose, now) {
@@ -362,6 +382,13 @@ mod tests {
         assert_eq!(obs.pose, None, "one scan is not enough");
         reader.scan(&frame, &table, None, 0.1, &mut bank, false, &mut obs);
         assert_eq!(obs.pose, Some([80.7, 27.0, -29.3, -158.0, -29.0, 64.0]));
+        // Why it is lost, when it is.
+        assert!(obs.why_lost(5.0).starts_with("no new picture of the stream for 5 s"), "{}", obs.why_lost(5.0));
+        obs.unread[1] = true;
+        assert!(obs.why_lost(0.5).starts_with("Y cannot be read"), "{}", obs.why_lost(0.5));
+        obs.unread[1] = false;
+        obs.held_at = 0.4;
+        assert!(obs.why_lost(0.5).contains("held back"));
     }
 
     #[test]

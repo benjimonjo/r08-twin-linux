@@ -837,7 +837,11 @@ impl Core {
         } else if self.obs.banner_other && self.obs.fresh(now) {
             Some(("The robot is in another state".into(), "The panel's banner is neither IDLE nor MOVING".into()))
         } else if self.sim.is_none() && !self.obs.fresh(now) && self.obs.pose.is_some() {
-            Some(("The read-out was lost".into(), "The robot's numbers cannot be read; the ones shown are old".into()))
+            let why = self.obs.why_lost(now);
+            Some((
+                "The read-out was lost".into(),
+                format!("The robot's numbers cannot be read ({why}); the ones shown are old"),
+            ))
         } else {
             None
         }
@@ -850,6 +854,16 @@ impl Core {
         if title != self.red_notified {
             if let Some((t, d)) = &red {
                 crate::notify::send(t, d, true);
+                // A move logs it itself.
+                if t == "The read-out was lost" && !self.guide.active() {
+                    self.log(
+                        Level::Warn,
+                        format!("{t}: {}", d.trim_start_matches("The robot's numbers cannot be read ")),
+                    );
+                }
+            }
+            if self.red_notified.as_deref() == Some("The read-out was lost") && !self.guide.active() && red.is_none() {
+                self.log(Level::Info, "The numbers are readable again.");
             }
             self.red_notified = title;
         }

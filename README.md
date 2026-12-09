@@ -241,6 +241,22 @@ without settling for more than 1.5 s. Hover over it to see what the stream reads
 **Setup**. A reading that jumps further than the robot could have moved is ignored until it has been seen three times in a row;
 a line under the numbers says when that happens.
 
+When the numbers are lost, the Log, the window bar and the notification say why: no new picture of the stream for a
+while (Discord sent none), a number that cannot be read in the picture, or numbers held back as jumps.
+
+**By joints**, under **Go to pose**, takes the target as joint angles instead, J1 to J6 within the joint limits, starting
+from the model's joints now (**From the model now** goes back to them). The tool pose they give is worked out and filled
+in as the target, and the robot goes there as to any target, with its X–Za buttons: it moves its tip, not its joints.
+So a line under them says where the tip would be, and when the model, from where the arm is, would get there with other
+joints (where several ways of holding the arm reach the same pose), or when the tip would be outside the box the
+controller keeps it in.
+
+With **By joints** on, each joint of the typed arm has a ring round it in the 3D view, with its angle: drag a ring
+round to turn that joint, half a degree at a time, within its limits. A ring seen edge on turns as the mouse goes
+across. **Drag tip**, above the 3D view (on the camera's picture too), puts a handle on the target's tip: drag it across
+the floor, or with Shift held, up and down. The target fields follow as you drag, and the move starts as usual. The
+handles do nothing while a move runs.
+
 ## Waypoints and routes
 
 **Save current pose** under **Waypoints** keeps the robot's pose under a name; **Load** fills it in as the target.
@@ -354,8 +370,11 @@ pose to move it. Do the same for the other camera.
 front camera is at 1× and the side camera at 4×. Set it next to **Calibrate camera** for the camera on the stream (for
 one that is not set up yet, tick **known** and type it), or under the camera; the fit then keeps to it, and × forgets it.
 It matters: a camera far away and zoomed in looks much like one nearer and wider, so without the zoom the camera's
-distance comes from small differences and may be some way off. Unknown, it is worked out, never wider than 1×. A camera
-worked out from pictures keeps its fit when the zoom is changed: calibrate it again.
+distance comes from small differences and may be some way off. Unknown, it is worked out, never wider than 1×. When the zoom of a
+camera worked out from pictures is set, changed or forgotten, it is worked out again from its pictures: those taken
+since the app was opened, or else the saved ones it was last calibrated from (for a camera calibrated before this was
+kept, the newest saved under its name that look more like its view than any other camera's). With none, the Log and a notification ask
+for **Calibrate camera** again. A camera from clicks is fitted to them again at once.
 
 Clicks can also go on the round cover in the middle of the shoulder (J2), elbow (J3) or wrist (J5): pick which above the
 points before clicking. Such a click only says that the joint's axis passes there, so it counts for half a tip; at least

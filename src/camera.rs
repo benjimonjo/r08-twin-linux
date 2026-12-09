@@ -157,6 +157,9 @@ pub struct Camera {
     /// The camera number the jog panel shows while this camera's view is on the stream.
     #[serde(default)]
     pub number: Option<u32>,
+    /// The folder its pictures of the arm were saved in when it was last calibrated, to work it out again from them.
+    #[serde(default)]
+    pub pictures: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1114,6 +1117,19 @@ pub fn thumb(frame: &Frame) -> Vec<u8> {
     out
 }
 
+/// How alike these pictures of the arm are to the view `view`, a camera's [`thumb`], on average, −1..1. The light
+/// changes over the day, so this tells one camera's view from another's, not whether it is the same at all.
+pub fn view_likeness(pictures: &[ArmPicture], view: &[u8]) -> f64 {
+    let sum: f64 = pictures
+        .iter()
+        .map(|p| {
+            let bgra = p.rgb.iter().flat_map(|c| [c[2], c[1], c[0], 255]).collect();
+            alike(&thumb(&Frame { w: p.cols, h: p.rows, bgra }), view)
+        })
+        .sum();
+    if pictures.is_empty() { -1.0 } else { sum / pictures.len() as f64 }
+}
+
 /// How alike two views are, −1..1: the correlation of their small grey pictures.
 pub fn alike(a: &[u8], b: &[u8]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
@@ -1523,6 +1539,29 @@ mod tests {
         }
         // Too few pictures to go by.
         assert!(solve_from_pictures(&pics[..AUTO_PICTURES - 1], aspect, None, &|_| {}).fit.is_none());
+    }
+
+    #[test]
+    fn saved_pictures_are_known_by_their_view() {
+        let frame = |shade: u8| {
+            let (w, h) = (320, 180);
+            let bgra = (0..w * h)
+                .flat_map(|n| {
+                    let (x, y) = (n % w, n / w);
+                    // Yellow in the middle, for the arm; a gradient one way or the other round it.
+                    if (120..200).contains(&x) && (40..140).contains(&y) {
+                        [0, 200, 230, 255]
+                    } else {
+                        let v = if shade == 0 { x * 255 / w } else { 255 - y * 255 / h } as u8;
+                        [v, v, v, 255]
+                    }
+                })
+                .collect();
+            Frame { w, h, bgra }
+        };
+        let pics: Vec<ArmPicture> = (0..3).filter_map(|i| ArmPicture::new(&frame(0), [0.1 * i as f64; 6])).collect();
+        assert!(!pics.is_empty());
+        assert!(view_likeness(&pics, &thumb(&frame(0))) > view_likeness(&pics, &thumb(&frame(1))) + 0.3);
     }
 
     #[test]

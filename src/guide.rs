@@ -389,12 +389,13 @@ impl Guide {
             if let Some(pose) = obs.pose.filter(|_| obs.fresh(now)) {
                 if let Some(since) = self.lost.take() {
                     self.blind += now - since.max(self.t_press);
-                    self.log(Level::Info, "The numbers are readable again.");
+                    self.log(Level::Info, format!("The numbers are readable again, after {:.1} s.", now - since));
                 }
                 self.poll(now, obs, &pose, s);
             } else {
                 if self.lost.is_none() {
-                    self.log(Level::Warn, "Lost the number read-out; waiting for it to come back.");
+                    let why = obs.why_lost(now);
+                    self.log(Level::Warn, format!("Lost the number read-out ({why}); waiting for it to come back."));
                 }
                 let since = *self.lost.get_or_insert(obs.t_read);
                 if self.mode == Mode::Auto && !self.paused && now - since > LOST_MAX {
