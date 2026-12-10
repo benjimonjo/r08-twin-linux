@@ -57,6 +57,8 @@ pub struct Core {
     /// The file where refusals are kept, set by the window; none in tests. And the newest of them, oldest first.
     pub refusal_file: Option<std::path::PathBuf>,
     pub refusals: Vec<String>,
+    /// The last press taken as refused, in case its move still shows up late.
+    late: Option<crate::refusals::LateWatch>,
     /// A chat message sent to the plugin and not answered yet: the channel's name, the text, and when it was sent.
     pub say_pending: Option<(String, String, f64)>,
     /// The stream to read through the plugin, and where its pictures go.
@@ -140,6 +142,7 @@ impl Core {
             say_pending: None,
             refusal_file: None,
             refusals: Vec::new(),
+            late: None,
             vote_start: None,
             role_wait: None,
         }
@@ -182,6 +185,10 @@ impl Core {
 
     /// A panel button was pressed just now, by the app or by the user.
     fn was_pressed(&mut self, button: &str, now: f64) {
+        // A move from now on may be this press's, not a late one of a press taken as refused.
+        if moves_robot(button) {
+            self.late = None;
+        }
         if button.ends_with("Abort") {
             self.latency.cancel();
         } else if self.obs.fresh(now) && moves_robot(button) {
@@ -606,9 +613,39 @@ impl Core {
             self.log(Level::Warn, format!("Could not add to {}: {e}", path.display()));
         }
         self.refusals.push(r.line());
+        self.late = crate::refusals::LateWatch::new(&r, self.obs.seq, clock());
         if self.refusals.len() > SHOWN {
             self.refusals.remove(0);
         }
+    }
+
+    /// A press taken as refused whose move showed up after all: its line no longer says refused.
+    fn check_late(&mut self, now: f64) {
+        use crate::refusals::{Late, mark_late};
+        let Some(w) = &self.late else { return };
+        let Some(pose) = self.obs.pose.filter(|_| self.obs.fresh(now)) else { return };
+        let after = match w.check(now, self.obs.seq, &pose) {
+            Late::Wait => return,
+            Late::Over => return self.late = None,
+            Late::Moved(after) => after,
+        };
+        let r = self.late.take().expect("checked above").refusal;
+        let old = r.line();
+        if let Some(line) = self.refusals.iter_mut().rev().find(|l| **l == old) {
+            *line = r.late_line(after);
+        }
+        if let Some(path) = &self.refusal_file
+            && let Err(e) = mark_late(path, &r, after)
+        {
+            self.log(Level::Warn, format!("Could not change {}: {e}", path.display()));
+        }
+        self.log(
+            Level::Info,
+            format!(
+                "{} was not refused after all: its move showed {after:.1} s late. The stream may be lagging.",
+                r.button
+            ),
+        );
     }
 
     /// Keep refusals in `path`, and show the newest of those already there.
@@ -778,6 +815,7 @@ impl Core {
                 self.guide.panel.level = sim.level;
             }
         }
+        self.check_late(now);
         let first = self.latency.measured().is_none();
         if let Some(delay) = self.latency.tick(now, &self.obs).filter(|_| first && self.settings.measure_delay) {
             self.log(Level::Info, format!("Moves show up on the stream after {delay:.1} s."));

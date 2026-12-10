@@ -1,7 +1,8 @@
 //! Where the robot refused to move: kept in a file of its own, one line each, with the whole position written out, to
-//! learn where its real limits are. Only appended to; the newest lines are shown in the app.
-use crate::common::{AXES, Pose, UNITS};
-use crate::planner::fmt_step;
+//! learn where its real limits are. Appended to; a press that went through late after all is rewritten in place. The
+//! newest lines are shown in the app.
+use crate::common::{AXES, Pose, UNITS, axis_delta, near_orientation};
+use crate::planner::{fmt_step, read_res, step_value};
 use std::io::Write;
 use std::path::Path;
 
@@ -27,6 +28,16 @@ pub struct Refusal {
 impl Refusal {
     /// The line in the file: when, what, the step size, the whole position, the model's joints, and how it showed.
     pub fn line(&self) -> String {
+        let how = if self.seen { "showed MOVING, then stopped without moving" } else { "had no effect" };
+        self.line_ending(how)
+    }
+
+    /// The line for a press whose move did come, `after` seconds after it was taken as refused.
+    pub fn late_line(&self, after: f64) -> String {
+        self.line_ending(&format!("went through late: the move showed {after:.1} s after it was taken as refused"))
+    }
+
+    fn line_ending(&self, how: &str) -> String {
         let at: Vec<String> = (0..6)
             .map(|i| {
                 let (v, unit) = (self.pose[i], UNITS[i].trim());
@@ -38,7 +49,6 @@ impl Refusal {
         let joints = self.joints.map_or("not known".to_owned(), |j| {
             (0..6).map(|i| format!("J{} {:+.1}°", i + 1, j[i])).collect::<Vec<_>>().join(", ")
         });
-        let how = if self.seen { "showed MOVING, then stopped without moving" } else { "had no effect" };
         format!(
             "{} UTC  {} refused at step {}  ·  {}  ·  model's joints: {}  ·  {}",
             utc(self.when),
@@ -55,6 +65,83 @@ impl Refusal {
 pub fn append(path: &Path, r: &Refusal) -> std::io::Result<()> {
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", r.line())
+}
+
+/// Rewrite `r`'s line, the newest one that matches, as having gone through late. False if it is not in the file.
+pub fn mark_late(path: &Path, r: &Refusal, after: f64) -> std::io::Result<bool> {
+    let text = std::fs::read_to_string(path)?;
+    let old = r.line();
+    let Some(at) = text.rfind(&format!("{old}\n")).or_else(|| text.ends_with(&old).then(|| text.len() - old.len()))
+    else {
+        return Ok(false);
+    };
+    let new = format!("{}{}{}", &text[..at], r.late_line(after), &text[at + old.len()..]);
+    let tmp = path.with_extension("txt.new");
+    std::fs::write(&tmp, new)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
+}
+
+/// After this long, a press taken as refused no longer counts as late if the robot moves.
+pub const LATE_MAX: f64 = 30.0;
+
+/// Watches a press taken as refused, in case its move shows on the stream after all: a lagging stream can show a move
+/// later than the app waits for it.
+#[derive(Clone, Debug)]
+pub struct LateWatch {
+    pub refusal: Refusal,
+    /// The read-out's sequence number when it was taken as refused.
+    seq: u64,
+    since: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Late {
+    /// Nothing yet.
+    Wait,
+    /// The move came this many seconds after the press was taken as refused.
+    Moved(f64),
+    /// Too long ago to tell.
+    Over,
+}
+
+impl LateWatch {
+    /// Only a press that had no effect is watched: one seen to show MOVING and stop again cannot move later.
+    pub fn new(refusal: &Refusal, seq: u64, now: f64) -> Option<Self> {
+        (!refusal.seen && axis_of(&refusal.button).is_some()).then(|| Self {
+            refusal: refusal.clone(),
+            seq,
+            since: now,
+        })
+    }
+
+    /// `seq` and `pose`: the read-out now. Watching ends, without a verdict, at the next press that moves the robot.
+    pub fn check(&self, now: f64, seq: u64, pose: &Pose) -> Late {
+        if now - self.since > LATE_MAX {
+            return Late::Over;
+        }
+        let Some((axis, sign)) = axis_of(&self.refusal.button).filter(|_| seq != self.seq) else { return Late::Wait };
+        let expect = step_value(self.refusal.level, axis) * sign;
+        let was = &self.refusal.pose;
+        let moved = axis_delta(axis, was[axis], near_orientation(was, *pose)[axis]);
+        // As the guide judges a move; a longer move may be read on its way, which is enough to show it went through.
+        if (moved - expect).abs() <= (expect.abs() * 0.3).max(read_res(axis) * 1.6) {
+            Late::Moved(now - self.since)
+        } else {
+            Late::Wait
+        }
+    }
+}
+
+/// The axis and direction of a jog button such as "Za+".
+fn axis_of(button: &str) -> Option<(usize, f64)> {
+    let (name, sign) = button.split_at(button.len().checked_sub(1)?);
+    let sign = match sign {
+        "+" => 1.0,
+        "-" => -1.0,
+        _ => return None,
+    };
+    Some((AXES.iter().position(|a| *a == name)?, sign))
 }
 
 /// The newest `n` lines of the file, oldest first.
@@ -117,5 +204,65 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(last.len(), 2);
         assert!(last[1].contains("model's joints: not known") && last[1].ends_with("had no effect"), "{last:?}");
+    }
+
+    fn no_effect() -> Refusal {
+        // Za+ at step 1 in / 2°, as on 2026-12-09 at 10:45:22.
+        Refusal {
+            when: 1_796_813_122,
+            button: "Za+".into(),
+            pose: [68.6, -2.1, 32.0, 169.0, -41.0, -17.0],
+            level: 3,
+            joints: None,
+            seen: false,
+        }
+    }
+
+    #[test]
+    fn a_late_move_is_told_apart() {
+        let r = no_effect();
+        assert_eq!(step_value(r.level, 5), 2.0, "the test assumes level 3 turns by 2°");
+        let w = LateWatch::new(&r, 7, 100.0).unwrap();
+        let mut pose = r.pose;
+        assert_eq!(w.check(101.0, 7, &pose), Late::Wait, "no new numbers");
+        pose[1] += 1.0;
+        assert_eq!(w.check(101.0, 8, &pose), Late::Wait, "another axis");
+        pose = r.pose;
+        pose[5] -= 2.0;
+        assert_eq!(w.check(101.0, 8, &pose), Late::Wait, "the other way");
+        pose[5] += 4.0;
+        assert_eq!(w.check(102.5, 9, &pose), Late::Moved(2.5));
+        assert_eq!(w.check(131.0, 9, &pose), Late::Over);
+        assert!(LateWatch::new(&Refusal { seen: true, ..r.clone() }, 7, 100.0).is_none(), "seen to stop: a refusal");
+    }
+
+    #[test]
+    fn a_turn_through_half_a_turn_counts() {
+        // Xa written as +179° before and -179° after is 2° on.
+        let r = Refusal { button: "Xa+".into(), pose: [60.0, 0.0, 30.0, 179.0, 0.0, 0.0], ..no_effect() };
+        let w = LateWatch::new(&r, 0, 0.0).unwrap();
+        assert_eq!(w.check(1.0, 1, &[60.0, 0.0, 30.0, -179.0, 0.0, 0.0]), Late::Moved(1.0));
+    }
+
+    #[test]
+    fn the_line_is_rewritten_in_place() {
+        let (a, b) = (no_effect(), Refusal { button: "Y+".into(), when: 1_796_813_200, ..no_effect() });
+        let dir = std::env::temp_dir().join(format!("r08-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        append(&path, &a).unwrap();
+        append(&path, &b).unwrap();
+        let marked = mark_late(&path, &a, 2.34).unwrap();
+        let again = mark_late(&path, &a, 2.34).unwrap();
+        let lines = recent(&path, 10);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(marked && !again);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("2026-12-09 10:45:22 UTC  Za+ refused"), "{lines:?}");
+        assert!(
+            lines[0].ends_with("went through late: the move showed 2.3 s after it was taken as refused"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], b.line());
     }
 }
