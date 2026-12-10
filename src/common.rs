@@ -61,6 +61,55 @@ pub fn near_orientation(near: &Pose, mut p: Pose) -> Pose {
     p
 }
 
+fn rotation(p: &Pose) -> nalgebra::Rotation3<f64> {
+    nalgebra::Rotation3::from_euler_angles(p[3].to_radians(), p[4].to_radians(), p[5].to_radians())
+}
+
+fn world_axis(axis: usize) -> nalgebra::Vector3<f64> {
+    nalgebra::Vector3::ith(axis - 3, 1.0)
+}
+
+/// `pose` after a press of `axis` by `by` (inches or degrees). The panel turns the tool about the WORLD's X, Y and Z, not
+/// about its own: Za+ only adds to Za, but Xa+ and Ya+ change all three angles unless Ya and Za are 0. With Za near
+/// ±180°, Xa+ makes the read-out's Xa go down. The angles come out as the read-out writes them, Ya within ±90°.
+pub fn jogged(pose: &Pose, axis: usize, by: f64) -> Pose {
+    let mut p = *pose;
+    if axis < 3 {
+        p[axis] += by;
+    } else {
+        let turn =
+            nalgebra::Rotation3::from_axis_angle(&nalgebra::Unit::new_unchecked(world_axis(axis)), by.to_radians());
+        let (xa, ya, za) = (turn * rotation(pose)).euler_angles();
+        p[3..].copy_from_slice(&[xa.to_degrees(), ya.to_degrees(), za.to_degrees()]);
+    }
+    p
+}
+
+/// How far the robot went from `from` to `to` along one press axis: inches, or degrees turned about the WORLD axis.
+pub fn jog_moved(axis: usize, from: &Pose, to: &Pose) -> f64 {
+    if axis < 3 {
+        return to[axis] - from[axis];
+    }
+    (rotation(to) * rotation(from).inverse()).scaled_axis().dot(&world_axis(axis)).to_degrees()
+}
+
+/// What is left to go to `target` along each press axis: inches, then the turns about the WORLD's X, Y and Z, in that
+/// order, that take the tool's direction to the target's. Angles the target leaves out stay as they are at `pose`.
+pub fn to_go(pose: &Pose, target: &Target) -> [Option<f64>; 6] {
+    let mut out: [Option<f64>; 6] = std::array::from_fn(|a| target[a].map(|t| axis_delta(a, pose[a], t)));
+    if target[3..].iter().any(Option::is_some) {
+        let mut want = *pose;
+        for a in 3..6 {
+            want[a] = target[a].unwrap_or(pose[a]);
+        }
+        let (x, y, z) = (rotation(&want) * rotation(pose).inverse()).euler_angles();
+        out[3] = Some(x.to_degrees());
+        out[4] = Some(y.to_degrees());
+        out[5] = Some(z.to_degrees());
+    }
+    out
+}
+
 /// Signed change from `from` to `to` on one axis, taking the short way round for angles.
 pub fn axis_delta(axis: usize, from: f64, to: f64) -> f64 {
     if axis < 3 { to - from } else { wrap180(to - from) }
@@ -181,6 +230,36 @@ mod tests {
         // Positions alone stay as they are.
         let only_x = [Some(1.0), None, None, None, None, None];
         assert_eq!(whole_orientation(only_x, Some(&pose)), only_x);
+    }
+
+    #[test]
+    fn turns_go_about_the_world_axes() {
+        // From the robot on 2026-12-09: Za+ 2° changed only Za, as a turn about the world's Z does.
+        let p = [68.6, -2.1, 32.0, 169.0, -41.0, -17.0];
+        let after = jogged(&p, 5, 2.0);
+        assert!((after[3] - 169.0).abs() < 1e-9 && (after[4] + 41.0).abs() < 1e-9 && (after[5] + 15.0).abs() < 1e-9);
+        // With Za near 180°, Xa+ makes the read-out's Xa go down, which was taken as the opposite way.
+        let p = [48.0, -12.0, 21.4, 127.0, 11.0, -163.0];
+        let after = jogged(&p, 3, 2.0);
+        assert!(after[3] < 126.0, "{after:?}");
+        assert!((jog_moved(3, &p, &after) - 2.0).abs() < 1e-9);
+        assert!(jog_moved(4, &p, &after).abs() < 1e-9 && jog_moved(5, &p, &after).abs() < 1e-9);
+        // The turns to a target, pressed Xa, then Ya, then Za, get there.
+        let target = [None, None, None, Some(-172.0), Some(7.0), Some(-160.0)];
+        let go = to_go(&p, &target);
+        let mut at = p;
+        for a in 3..6 {
+            at = jogged(&at, a, go[a].unwrap());
+        }
+        assert!(rotation(&at).angle_to(&rot(-172.0, 7.0, -160.0)) < 1e-9, "{go:?}");
+        // The read-out's Xa must go up by 61°, but that takes Xa−: what the planner pressed the wrong way round.
+        assert!(go[3].unwrap() < -50.0, "{go:?}");
+        // At Ya and Za 0 a turn is just the read-out's change.
+        let level = [0.0, 0.0, 0.0, 180.0, 0.0, 0.0];
+        let go = to_go(&level, &[None, None, None, None, Some(20.0), Some(-35.0)]);
+        assert!(
+            go[3].unwrap().abs() < 1e-9 && (go[4].unwrap() - 20.0).abs() < 1e-9 && (go[5].unwrap() + 35.0).abs() < 1e-9
+        );
     }
 
     #[test]

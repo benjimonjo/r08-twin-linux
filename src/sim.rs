@@ -1,5 +1,5 @@
 //! A pretend robot and panel, for trying the app without the stream (`--sim`) and for testing the guide.
-use crate::common::{AXES, Pose, STEP_LEVELS, axis_delta, wrap180};
+use crate::common::{AXES, Pose, STEP_LEVELS, axis_delta, jogged, wrap180};
 use crate::planner::step_value;
 use crate::reader::Observation;
 
@@ -55,7 +55,9 @@ impl Sim {
             _ => {
                 let (name, sign) = button.split_at(button.len() - 1);
                 if let Some(axis) = AXES.iter().position(|a| *a == name) {
-                    self.goal[axis] += step_value(self.level, axis) * if sign == "+" { 1.0 } else { -1.0 };
+                    let by = step_value(self.level, axis) * if sign == "+" { 1.0 } else { -1.0 };
+                    // About the WORLD's axes, as the robot turns; the angles are then written nearest to the pose's.
+                    self.goal = crate::common::near_orientation(&self.pose, jogged(&self.goal, axis, by));
                 }
             }
         }

@@ -4,7 +4,7 @@
 //! instead of exactly on the target, so it needs few different step sizes.
 //!
 //! Positions live on a 0.05 in lattice and angles on a 0.1° lattice; every panel step is a "coin" on it.
-use crate::common::{AXES, Pose, STEP_LEVELS, Settings, Target, UNITS, axis_delta};
+use crate::common::{AXES, Pose, STEP_LEVELS, Settings, Target, UNITS, jogged, to_go};
 
 const N_LEVELS: usize = STEP_LEVELS.len();
 
@@ -160,10 +160,66 @@ pub fn plan_presses(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
 }
 
 pub fn plan_variant(cur: &Pose, target: &Target, panel_level: usize, s: &Settings, v: Variant) -> Vec<Press> {
+    /// Corrections of the turns' aim.
+    const AIMS: usize = 3;
+    let target = target.map(|t| t.filter(|t| t.is_finite()));
+    // Turns are about the WORLD's axes, as the panel turns.
+    let Some(mut c) = choose(&to_go(cur, &target), panel_level, s, &v) else { return Vec::new() };
+    let mut plan = build(&c, panel_level, s, &v);
+    // Turns about different axes do not add up the same in another order, and the plan presses them by step size, not
+    // one axis after the other. So see where its turns end, and make up the difference with the smallest turns.
+    for _ in 0..AIMS {
+        let left = to_go(&end_of(cur, &plan), &target);
+        let mut changed = false;
+        for a in 3..6 {
+            let level = finest(a, s.ang_tol).max(v.coarsest[a]);
+            // What is within the tolerance is left, as when there are no turns to aim.
+            let left = left[a].filter(|l| l.abs() > s.ang_tol + 1e-6).unwrap_or(0.0);
+            let n = (left / step_value(level, a)).round_ties_even() as i64;
+            if n == 0 {
+                continue;
+            }
+            if !c.counts.iter().any(|(ax, _)| *ax == a) {
+                c.counts.push((a, [0; N_LEVELS]));
+            }
+            c.counts.iter_mut().find(|(ax, _)| *ax == a).expect("just added").1[level] += n;
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+        c.levels = (0..N_LEVELS).filter(|&l| c.counts.iter().any(|(_, n)| n[l] != 0)).collect();
+        plan = build(&c, panel_level, s, &v);
+    }
+    plan
+}
+
+/// Where the tool is after the presses of `plan`, from `cur`.
+pub fn end_of(cur: &Pose, plan: &[Press]) -> Pose {
+    plan.iter().fold(*cur, |at, p| match *p {
+        Press::Jog { axis, positive, level } => {
+            jogged(&at, axis, step_value(level, axis) * if positive { 1.0 } else { -1.0 })
+        }
+        Press::Step { .. } => at,
+    })
+}
+
+/// How many presses of each step size, per axis.
+struct Choice {
+    /// (axis, presses per level)
+    counts: Vec<(usize, [i64; N_LEVELS])>,
+    /// The step sizes in use, as levels.
+    levels: Vec<usize>,
+    /// (axis, lattice steps to go, slack)
+    deltas: Vec<(usize, i64, i64)>,
+}
+
+/// The fewest presses and step-size changes that go `go` along each press axis (see [`to_go`]).
+fn choose(go: &[Option<f64>; 6], panel_level: usize, s: &Settings, v: &Variant) -> Option<Choice> {
     let tol = |ax: usize| if ax < 3 { s.pos_tol } else { s.ang_tol };
     let deltas: Vec<(usize, i64, i64)> = (0..6)
         .filter_map(|ax| {
-            let d = axis_delta(ax, cur[ax], target[ax].filter(|t| t.is_finite())?);
+            let d = go[ax]?;
             // For turns in whole degrees, like the read-out: half a degree too far can look like a whole one.
             let (n, slack) = if ax < 3 {
                 ((d / lattice(ax)).round_ties_even(), tol(ax) * USE_OF_TOLERANCE / lattice(ax))
@@ -171,11 +227,11 @@ pub fn plan_variant(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
                 (d.round_ties_even() / lattice(ax), tol(ax).floor() / lattice(ax))
             };
             let (n, slack) = (n.round() as i64, (slack + 1e-9) as i64);
-            (d.abs() > tol(ax) && n != 0).then_some((ax, n, slack))
+            (d.abs() > tol(ax) && n.abs() > slack).then_some((ax, n, slack))
         })
         .collect();
     if deltas.is_empty() {
-        return Vec::new();
+        return None;
     }
 
     // Try every range of step sizes; count step-size changes as presses too.
@@ -213,20 +269,26 @@ pub fn plan_variant(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
             best = Some(Candidate { cost, counts, levels });
         }
     }
-    let Some(best) = best else { return Vec::new() };
+    best.map(|b| Choice { counts: b.counts, levels: b.levels, deltas })
+}
 
+/// The presses of `c`, by step size from large to small.
+fn build(c: &Choice, panel_level: usize, s: &Settings, v: &Variant) -> Vec<Press> {
     let far = |&(ax, n, _): &(usize, i64, i64)| {
         (n as f64 * lattice(ax)).abs() / if ax < 3 { EQUALLY_FAR.0 } else { EQUALLY_FAR.1 }
     };
-    let of = |axis: usize| deltas.iter().find(|d| d.0 == axis).expect("only axes that move have presses");
+    let of = |axis: usize| c.deltas.iter().find(|d| d.0 == axis).expect("only axes that move have presses");
 
     let (mut plan, mut at) = (Vec::new(), panel_level);
-    for &level in &best.levels {
+    for &level in &c.levels {
         step_presses(at, level, s.step_plus_larger, &mut plan);
         at = level;
         let mut jogs: Vec<(usize, i64)> =
-            best.counts.iter().map(|(ax, c)| (*ax, c[level])).filter(|(_, n)| *n != 0).collect();
-        // Lift before moving sideways, lower afterwards. Otherwise the furthest first.
+            c.counts.iter().map(|(ax, c)| (*ax, c[level])).filter(|(_, n)| *n != 0).collect();
+        // Lift before moving sideways, lower afterwards. Otherwise the furthest first, with the turns together where the
+        // furthest of them goes, Xa, Ya, then Za, so that their aim (see `plan_variant`) holds.
+        let rank = |ax: usize| c.deltas.iter().filter(|o| far(o) > far(of(ax))).count();
+        let turns = c.deltas.iter().filter(|d| d.0 >= 3).map(|d| rank(d.0)).min().unwrap_or(0);
         jogs.sort_by_key(|&(ax, n)| {
             (
                 if ax != 2 {
@@ -236,7 +298,7 @@ pub fn plan_variant(cur: &Pose, target: &Target, panel_level: usize, s: &Setting
                 } else {
                     2
                 },
-                v.order.map_or_else(|| deltas.iter().filter(|o| far(o) > far(of(ax))).count(), |o| o[ax]),
+                v.order.map_or_else(|| if ax < 3 { rank(ax) } else { turns }, |o| o[ax]),
                 ax,
             )
         });
@@ -292,6 +354,7 @@ pub fn tip_path(from: &crate::common::Pose, presses: &[Press], level: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::axis_delta;
 
     #[test]
     fn the_tip_path_follows_the_presses() {
@@ -323,12 +386,19 @@ mod tests {
                     .filter_map(|p| if let Press::Jog { level, .. } = p { Some(*level) } else { None })
                     .collect();
                 assert!(!jogs.is_empty() && jogs.is_sorted(), "panel at {panel_level}: {}", describe_plan(&plan));
-                // It still gets there.
+                // It still gets there, turning about the world's axes. Turns in other orders do not quite add up, so
+                // like the guide it plans again from where it ends, at most twice.
                 let mut at = cur;
-                for p in &plan {
-                    if let Press::Jog { axis, positive, level } = *p {
-                        at[axis] += step_value(level, axis) * if positive { 1.0 } else { -1.0 };
+                let mut plan = plan;
+                for _ in 0..3 {
+                    for p in &plan {
+                        if let Press::Jog { axis, positive, level } = *p {
+                            at = jogged(&at, axis, step_value(level, axis) * if positive { 1.0 } else { -1.0 });
+                        }
                     }
+                    // The read-out shows whole degrees.
+                    at[3..].iter_mut().for_each(|a| *a = a.round());
+                    plan = plan_presses(&at, &target, fine_level(&plan, panel_level), &Settings::default());
                 }
                 for axis in 0..6 {
                     let off = target[axis].map_or(0.0, |t| axis_delta(axis, at[axis], t));
@@ -337,6 +407,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The panel's step size after `plan`.
+    fn fine_level(plan: &[Press], level: usize) -> usize {
+        plan.last().map_or(level, |p| match *p {
+            Press::Step { level, .. } | Press::Jog { level, .. } => level,
+        })
     }
 
     fn text(target: Target, panel_level: usize) -> String {

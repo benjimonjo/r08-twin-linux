@@ -25,7 +25,7 @@ pub fn joint_moves(pose: &Pose, q: Option<&Joints>, plan: &[Press]) -> Vec<Optio
     plan.iter()
         .map(|press| {
             let Press::Jog { axis, positive, level } = *press else { return None };
-            pose[axis] += step_value(level, axis) * if positive { 1.0 } else { -1.0 };
+            pose = crate::common::jogged(&pose, axis, step_value(level, axis) * if positive { 1.0 } else { -1.0 });
             let from = q?;
             let to = limits::follow(&pose, &from);
             q = to;

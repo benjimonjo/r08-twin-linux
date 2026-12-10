@@ -110,10 +110,10 @@ fn check(pose: &Pose, start: &Joints, plan: &[Press], s: &Settings) -> Check {
         let Press::Jog { axis, positive, level } = *press else { continue };
         let size = step_value(level, axis);
         let parts = (size / if axis < 3 { STRIDE.0 } else { STRIDE.1 }).ceil().max(1.0);
-        let from = pose[axis];
+        let from = pose;
         for part in 1..=parts as usize {
             let before = outside_box(&pose);
-            pose[axis] = from + size * if positive { 1.0 } else { -1.0 } * part as f64 / parts;
+            pose = crate::common::jogged(&from, axis, size * if positive { 1.0 } else { -1.0 } * part as f64 / parts);
             // The controller does not go outside its box; moving back towards it is fine.
             if axis < 3 && outside_box(&pose) > before.max(0.0) + 1e-6 {
                 out.stop = Some(format!("{} would take the tool outside the robot's box.", press.label()));

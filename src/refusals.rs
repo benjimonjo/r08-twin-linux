@@ -1,7 +1,7 @@
 //! Where the robot refused to move: kept in a file of its own, one line each, with the whole position written out, to
 //! learn where its real limits are. Appended to; a press that went through late after all is rewritten in place. The
 //! newest lines are shown in the app.
-use crate::common::{AXES, Pose, UNITS, axis_delta, near_orientation};
+use crate::common::{AXES, Pose, UNITS, jog_moved};
 use crate::planner::{fmt_step, read_res, step_value};
 use std::io::Write;
 use std::path::Path;
@@ -122,8 +122,7 @@ impl LateWatch {
         }
         let Some((axis, sign)) = axis_of(&self.refusal.button).filter(|_| seq != self.seq) else { return Late::Wait };
         let expect = step_value(self.refusal.level, axis) * sign;
-        let was = &self.refusal.pose;
-        let moved = axis_delta(axis, was[axis], near_orientation(was, *pose)[axis]);
+        let moved = jog_moved(axis, &self.refusal.pose, pose);
         // As the guide judges a move; a longer move may be read on its way, which is enough to show it went through.
         if (moved - expect).abs() <= (expect.abs() * 0.3).max(read_res(axis) * 1.6) {
             Late::Moved(now - self.since)

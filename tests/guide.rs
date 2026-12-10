@@ -563,6 +563,24 @@ fn a_missing_step_text_is_not_taken_for_success() {
 }
 
 #[test]
+fn turns_go_about_the_world_axes_even_with_za_near_180() {
+    // From the robot on 2026-12-10: here Xa+ makes the read-out's Xa go down, and the guide took it as the opposite way.
+    let start = [48.0, -12.0, 21.4, 127.0, 11.0, -163.0];
+    let goal = [48.0, -12.0, 21.4, -172.0, 7.0, -160.0];
+    for mode in [Mode::Assist, Mode::Auto] {
+        let mut r = Rig::new();
+        r.sim = Sim::new(start, 2);
+        r.sim.tick(r.now, &mut r.obs);
+        r.start([None, None, None, Some(goal[3]), Some(goal[4]), Some(goal[5])], mode);
+        r.run();
+        let case = format!("{mode:?}\n{}", r.log);
+        assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+        assert!(!r.log.contains("opposite way") && !r.log.contains("expected"), "{case}");
+        assert!(r.sim.error_to(&goal) <= 1.0, "{case}");
+    }
+}
+
+#[test]
 fn a_refused_turn_waits_until_the_other_axes_have_moved() {
     for mode in [Mode::Auto, Mode::Assist] {
         let mut r = Rig::new();

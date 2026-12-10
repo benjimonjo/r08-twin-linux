@@ -145,7 +145,10 @@ worked becomes the setting. It sets the panel's step size to 1 in first (0.25 in
 it was at the end, needs room for one step in +X and +Y, and stops if you press a panel button or ABORT. The Discord plugin only refuses presses less than 0.25 s apart, so update it to measure
 below 1 s.
 
-Xa, Ya and Za only give the tool's direction together: turning one on the panel changes the read-out of the others too. So
+Xa, Ya and Za only give the tool's direction together: turning one on the panel changes the read-out of the others too. The
+panel turns the tool about the world's X, Y and Z axes, not about its own, so with Za near ±180° Xa+ makes the read-out's Xa go
+down. The app plans turns that way, and works out where the turns of a plan end, since turns about different axes add up
+differently in another order. So
 when a target gives some of the angles, the ones left empty are filled in with what they are when the move starts, and stay
 that. The read-out keeps Ya between −90° and +90°, so a target beyond that, such as Ya −96°, is written the way the read-out
 will show the same direction (Xa and Za half a turn round, Ya −84°).

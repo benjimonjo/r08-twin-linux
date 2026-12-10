@@ -9,7 +9,7 @@
 //! last press on the same axis, by [`crate::timing`]. The final check then plans the rest, one press at a time.
 //!
 //! No I/O here: [`Guide::tick`] gets observations and panel events and returns [`Action`]s.
-use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis, near_orientation, whole_orientation};
+use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis, jog_moved, to_go, whole_orientation};
 use crate::kinematics::Joints;
 use crate::latency::{UNMEASURED, visible};
 use crate::limits;
@@ -627,7 +627,7 @@ impl Guide {
             return;
         }
         let name = self.plan[self.index].button();
-        let moved = axis_delta(axis, self.before[axis], near_orientation(&self.before, *pose)[axis]);
+        let moved = jog_moved(axis, &self.before, pose);
         if (moved - expect).abs() <= (expect.abs() * 0.3).max(res * 1.6) {
             self.log(Level::Good, format!("{name}  {moved:+.1}{}", UNITS[axis]));
             return self.advance(now);
@@ -724,8 +724,8 @@ impl Guide {
             return self.fail(&format!("The robot keeps refusing turns, {name} last. Check it before going on."));
         }
         let tol = |a: usize| if a < 3 { s.pos_tol } else { s.ang_tol };
-        let others =
-            (0..6).any(|a| a != axis && self.target[a].is_some_and(|t| axis_delta(a, pose[a], t).abs() > tol(a)));
+        let go = to_go(pose, &self.target);
+        let others = (0..6).any(|a| a != axis && go[a].is_some_and(|d| d.abs() > tol(a)));
         // What the model says about the arm here, to learn from where the robot refuses.
         let joints = self.joints.map_or("not known".into(), |q| {
             let a = limits::angles(&q);
@@ -734,7 +734,7 @@ impl Guide {
         let at: Vec<String> = (0..6).map(|a| format!("{} {}", AXES[a], fmt_axis(a, pose[a]))).collect();
         self.log(Level::Info, format!("Refused {name} at {}; the model's joints: {joints}", at.join(" ")));
         // What is left of this turn. Going somewhere else to turn is a long way for the last degree or two.
-        let left = self.target[axis].map_or(0.0, |t| axis_delta(axis, pose[axis], t));
+        let left = go[axis].unwrap_or(0.0);
         let near_enough = NEAR_ENOUGH_DEG.max(2.0 * s.ang_tol);
         let how = if !self.tried_again[axis] && !seen {
             // The press may only have got lost. After the wait below, it is safe to press again.
