@@ -362,6 +362,27 @@ so its distance may be some way off; what it draws near the arm is what counts.
 Its pictures, 360 rows high, are saved with the arm's joints in each, in `calibration` in the app's cache folder (on Linux
 `~/.cache/r08-twin/calibration`), the newest 5 calibrations. The Log names the folder. They show what the camera was worked
 out from, and a developer can work it out again from them with the ignored test `replay_saved_pictures`.
+**From earlier pictures**, next to **Calibrate camera**, works the camera on the stream out again from pictures taken
+before, without moving the arm: those taken since the app was opened, if there are 6, or else the newest saved ones of
+its view.
+When working out a camera, the app first tries the installed vision model at **Local AI** to mark the spike tip in each
+picture, then fits the camera geometrically from those marks and the panel's measured tip positions. Only a loopback
+Ollama address is used for this; pictures are never sent to a remote AI server. If no local vision model is available,
+or its marks do not fit a believable camera, calibration falls back to the yellow-arm method.
+
+**Mark base** pins the camera by the robot's base, which never moves, whatever the arm does. The calibration from the
+yellow arm cannot see the base well, as it is grey and half under its cover, so a camera from it can stand the robot a
+little too high or low in the picture. Press it, then click the corners of the base that you can see, where it meets
+the plate under it, in any order: usually the two or three along the one or two sides that face the camera, or all four
+if they show. Leave out ones hidden behind it rather than guess them. Drag a corner to move it, **Undo** takes the last
+one away, and **Done** takes them, from two on: the camera is then worked out again with them, from its pictures or
+fitted to its clicks. In the model, the base stands on a rectangle 691 mm front to back and 605 mm across; the corners
+marked are matched to as many of its corners next to each other, from whichever corner and either way along. The
+corners marked are green on the picture, and where the camera puts the model's base pink; × next to **base marked**
+forgets them.
+
+To mark or click exactly, scroll on the picture to zoom in about the pointer, up to 12×; drag with the right button to
+move it, and click the middle button to see all of it again.
 
 Clicking points by hand still works, for a camera that sees too little of the arm: open **By hand: click points on the
 picture** under the camera. Type a name and press **New camera** first for a camera that is not in the list. Then, again
@@ -379,8 +400,8 @@ It matters: a camera far away and zoomed in looks much like one nearer and wider
 distance comes from small differences and may be some way off. Unknown, it is worked out, never wider than 1×; where a lens left free
 slides to a narrow one far beyond where any stream camera stands, the fit keeps the lens it started from instead. When the zoom of a
 camera worked out from pictures is set, changed or forgotten, it is worked out again from its pictures: those taken
-since the app was opened, or else the saved ones it was last calibrated from (for a camera calibrated before this was
-kept, the newest saved under its name that look more like its view than any other camera's). With none, the Log and a notification ask
+since the app was opened, or else the newest saved under its name: those it was last calibrated from, or others that
+look more like its view than any other camera's. With none, the Log and a notification ask
 for **Calibrate camera** again. A camera from clicks is fitted to them again at once.
 
 Clicks can also go on the round cover in the middle of the shoulder (J2), elbow (J3) or wrist (J5): pick which above the

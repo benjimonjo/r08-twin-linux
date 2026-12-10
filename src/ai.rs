@@ -179,6 +179,106 @@ fn model_with_eyes(base: &str) -> Option<(String, Vec<String>)> {
     })
 }
 
+/// Whether this URL is explicitly a loopback Ollama endpoint, and its API base.
+fn local_model_base(url: &str) -> Option<&str> {
+    let uri: ureq::http::Uri = url.parse().ok()?;
+    let host = uri.host()?.trim_matches(['[', ']']);
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback());
+    (uri.scheme_str() == Some("http") && local).then(|| url.strip_suffix("/api/chat")).flatten()
+}
+
+const LANDMARK_SYSTEM: &str = r#"You locate one physical point in a robot image. Find the very end of the long, thin spike/tool projecting from the robot wrist. Do not mark the wrist, flange, or the spike's base. Return JSON only:
+{"found":true,"x":0.0,"y":0.0,"confidence":0.0}
+x and y are fractions from 0 to 1 across the original image, with (0,0) at its top left. Give the point at the distal endpoint of the spike. If the endpoint is hidden, too small, or ambiguous, return {"found":false,"x":null,"y":null,"confidence":0.0}. Confidence is your certainty from 0 to 1; do not guess when uncertain."#;
+
+const LANDMARK_FORMAT: &str = r#"{"type":"object","properties":{"found":{"type":"boolean"},"x":{"type":["number","null"],"minimum":0,"maximum":1},"y":{"type":["number","null"],"minimum":0,"maximum":1},"confidence":{"type":"number","minimum":0,"maximum":1}},"required":["found","x","y","confidence"],"additionalProperties":false}"#;
+
+/// Find the spike tip in each image with a vision model on this computer only.
+/// A point is kept only when the model reports confidence of at least 0.65.
+pub fn detect_spike_tips(frames: &[Frame], s: &Settings, progress: &dyn Fn(f32)) -> Result<Vec<Option<[f64; 2]>>> {
+    let base = local_model_base(&s.ai_url)
+        .context("automatic camera landmarks use a local Ollama server; remote AI addresses are not sent pictures")?;
+    ensure_running(&s.ai_url, "ollama")?;
+    let sees = |can: &[String]| can.iter().any(|a| a == "vision");
+    let mut model = s.ai_model.clone();
+    let mut capabilities = abilities(base, &model);
+    if !capabilities.as_deref().is_some_and(sees) {
+        let Some((vision_model, vision_capabilities)) = model_with_eyes(base) else {
+            bail!("no installed local Ollama model can look at pictures");
+        };
+        (model, capabilities) = (vision_model, Some(vision_capabilities));
+    }
+    if !capabilities.as_deref().is_some_and(sees) {
+        bail!("the selected local Ollama model cannot look at pictures");
+    }
+    let mut tips = Vec::with_capacity(frames.len());
+    for (i, frame) in frames.iter().enumerate() {
+        let image = encode(frame).with_context(|| format!("could not prepare calibration picture {}", i + 1))?;
+        let mut body = json!({
+            "model": model,
+            "stream": false,
+            "format": serde_json::from_str::<Value>(LANDMARK_FORMAT)?,
+            "messages": [
+                {"role": "system", "content": LANDMARK_SYSTEM},
+                {"role": "user", "content": "Locate the distal endpoint of the robot's long spike.", "images": [image]}
+            ]
+        });
+        if capabilities.as_deref().is_some_and(|can| can.iter().any(|a| a == "thinking")) {
+            body["think"] = json!(false);
+        }
+        let reply = agent(90)
+            .post(&s.ai_url)
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .with_context(|| format!("local vision model failed on calibration picture {}", i + 1))?
+            .body_mut()
+            .read_to_string()
+            .context("could not read the local vision model's response")?;
+        let response: Value = serde_json::from_str(&reply).context("local vision model returned invalid JSON")?;
+        let text = response["message"]["content"].as_str().context("local vision model returned no landmark result")?;
+        tips.push(parse_spike_tip(text).with_context(|| {
+            format!(
+                "invalid landmark response for calibration picture {}: {:?}",
+                i + 1,
+                text.chars().take(300).collect::<String>()
+            )
+        })?);
+        progress((i + 1) as f32 / frames.len().max(1) as f32);
+    }
+    Ok(tips)
+}
+
+fn parse_spike_tip(text: &str) -> Result<Option<[f64; 2]>> {
+    let object = match serde_json::from_str::<Value>(text) {
+        Ok(value) => value,
+        Err(_) => {
+            let start = text.find('{').context("no JSON object")?;
+            let end = text.rfind('}').context("no JSON object")?;
+            serde_json::from_str(&text[start..=end]).context("landmark response is not JSON")?
+        }
+    };
+    if !object["found"].as_bool().context("landmark result is missing its found flag")? {
+        return Ok(None);
+    }
+    let confidence = object["confidence"].as_f64().context("landmark confidence is missing")?;
+    let coordinate = |key| -> Result<f64> {
+        let value = object[key].as_f64().with_context(|| format!("landmark {key} is missing"))?;
+        if value.is_finite() && (0.0..=1.0).contains(&value) {
+            Ok(value)
+        } else {
+            bail!("landmark {key} is outside the image")
+        }
+    };
+    if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+        bail!("landmark confidence is outside 0..1");
+    }
+    if confidence < 0.65 {
+        return Ok(None);
+    }
+    Ok(Some([coordinate("x")?, coordinate("y")?]))
+}
+
 pub fn suggest(prompt: &str, scene: &Scene, s: &Settings) -> Result<Suggestion> {
     ensure_running(&s.ai_url, "ollama")?;
     let mut model = s.ai_model.clone();
@@ -559,6 +659,103 @@ mod tests {
         let (s, chats) = pretend(&[("text", "completion")]);
         assert!(suggest("up", &scene, &s).unwrap().info.contains("without the camera"));
         assert!(chats.lock().unwrap()[0]["messages"][1].get("images").is_none());
+    }
+
+    #[test]
+    fn detects_spike_tips_with_a_local_vision_model() {
+        let (s, chats) =
+            pretend_answers(&[("eyes", "vision thinking")], &[r#"{"found":true,"x":0.42,"y":0.63,"confidence":0.9}"#]);
+        let frame = Frame { w: 2, h: 1, bgra: vec![0, 0, 90, 255, 0, 0, 90, 255] };
+        assert_eq!(detect_spike_tips(&[frame], &s, &|_| {}).unwrap(), [Some([0.42, 0.63])]);
+        let chat = chats.lock().unwrap();
+        assert_eq!(chat[0]["model"], "eyes");
+        assert_eq!(chat[0]["think"], false);
+        assert_eq!(chat[0]["format"]["required"], json!(["found", "x", "y", "confidence"]));
+        assert!(chat[0]["messages"][1]["content"].as_str().unwrap().contains("distal endpoint"));
+        assert!(chat[0]["messages"][1]["images"].is_array());
+    }
+
+    #[test]
+    fn ignores_uncertain_and_out_of_image_landmarks() {
+        assert_eq!(parse_spike_tip(r#"{"found":true,"x":0.5,"y":0.5,"confidence":0.64}"#).unwrap(), None);
+        assert_eq!(parse_spike_tip(r#"{"found":false,"x":null,"y":null,"confidence":0}"#).unwrap(), None);
+        assert!(parse_spike_tip(r#"{"found":true,"x":1.1,"y":0.5,"confidence":0.9}"#).is_err());
+        assert!(parse_spike_tip(r#"{"x":0.5,"y":0.5}"#).is_err());
+    }
+
+    #[test]
+    fn landmark_detection_never_sends_pictures_to_a_remote_endpoint() {
+        let s = Settings { ai_url: "http://192.0.2.1:11434/api/chat".into(), ..Settings::default() };
+        let error = detect_spike_tips(&[], &s, &|_| {}).unwrap_err().to_string();
+        assert!(error.contains("remote AI addresses are not sent pictures"), "{error}");
+    }
+
+    /// Runs the real local vision model on saved camera calibration images.
+    /// `R08_PICTURES=<folder-or-calibration-root> cargo test --lib ai::tests::detects_saved_calibration_tips
+    /// -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn detects_saved_calibration_tips() {
+        let root = std::path::PathBuf::from(std::env::var("R08_PICTURES").expect("R08_PICTURES names a saved set"));
+        let mut dirs = if root.join("pictures.json").is_file() {
+            vec![root.clone()]
+        } else {
+            std::fs::read_dir(&root)
+                .expect("R08_PICTURES exists")
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|dir| dir.join("pictures.json").is_file())
+                .collect()
+        };
+        dirs.sort();
+        assert!(!dirs.is_empty(), "no saved calibration sets under {}", root.display());
+        let sets: Vec<_> = dirs
+            .iter()
+            .map(|dir| {
+                let (pics, aspect, fov) = crate::camera::load_pictures(dir).expect("saved set is readable");
+                (dir.clone(), pics, aspect, fov)
+            })
+            .collect();
+        let frames: Vec<_> =
+            sets.iter().flat_map(|(_, pics, _, _)| pics.iter().map(crate::camera::ArmPicture::frame)).collect();
+        let mut settings = Settings::default();
+        if let Ok(model) = std::env::var("R08_AI_MODEL") {
+            settings.ai_model = model;
+        }
+        let detected = detect_spike_tips(&frames, &settings, &|done| eprintln!("vision: {:.0}%", done * 100.0));
+        shut_down();
+        let detected = detected.expect("local vision detector succeeded");
+        assert_eq!(detected.len(), frames.len());
+        let mut offset = 0;
+        for (dir, pics, aspect, fov) in &sets {
+            let end = offset + pics.len();
+            let points: Vec<_> = pics
+                .iter()
+                .zip(&detected[offset..end])
+                .filter_map(|(pic, at)| {
+                    Some(crate::camera::Point { tip: pic.tip, at: (*at)?, mark: crate::camera::Mark::Tip, q: None })
+                })
+                .collect();
+            let fit = crate::camera::solve_with_base(&points, *aspect, *fov, None);
+            eprintln!(
+                "{}: {}/{} tips detected; fit={}",
+                dir.display(),
+                points.len(),
+                pics.len(),
+                fit.as_ref().map_or_else(
+                    || "none".to_owned(),
+                    |f| format!(
+                        "believable={}, {:.1}px RMS, {}",
+                        crate::camera::believable(f),
+                        f.rms * pics[0].frame().h as f64 / 1000.0,
+                        f.describe()
+                    )
+                )
+            );
+            for (i, tip) in detected[offset..end].iter().enumerate() {
+                eprintln!("  picture {}: {tip:?}", i + 1);
+            }
+            offset = end;
+        }
     }
 
     #[test]
