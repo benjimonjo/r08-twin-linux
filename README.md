@@ -344,11 +344,14 @@ under **4. Cameras**. It needs nothing else from you:
    out, and so are the parts of the model's arm that hardly move. Where that yellow is in each picture gives first
    guesses, as do cameras all around, judged by the pictures; the best are moved until the model's arm lands on the
    moving yellow, and covers it, in all the pictures. Last, all the yellow is used to settle it, when that clearly fits
-   better. If the camera was worked out before, the better of the old and the new is kept. This takes a minute or two;
+   better. Then the points of the model's arm that land off the yellow in most pictures, such as parts the real robot
+   has covered or painted black, are left out and the camera is fitted again, when that brings the rest nearer the
+   yellow. If the camera was worked out before, the better of the old and the new is kept. This takes a minute or two;
    the window bar shows how far along it is.
 
-The Log and a notification say how much of the model's arm lands within 2 cells of the small picture (about 1.4% of its
-height) of yellow. Not all of it can: the real arm has dark motors and covers where the model is yellow, and things may
+The pictures are kept 360 rows high, half a 720p stream, so the fit can tell a few pixels apart. The Log and a
+notification say how much of the model's arm lands within 2 cells (a cell is 1/144 of the picture's height, so 2 cells
+are about 1.4% of it) of yellow. Not all of it can: the real arm has dark motors and covers where the model is yellow, and things may
 hang on the spikes. Under 50% the camera is not taken: move the arm where the camera sees more of it, make sure it is
 lit, and try again. **Stop** ends it at any time. Only a camera that could be real is taken, from pictures or clicks:
 right way up and tipped no more than 25° sideways, looking between 30° up and 80° down, 1.5–60 m from the robot's base
@@ -356,7 +359,7 @@ and 0.3–25 m above the floor, seeing 5–38.5° high, with the robot's base in
 upside down behind the robot can see much the same outline of the arm, so without this it can be picked. A camera far away and zoomed in looks much like one nearer and wider,
 so its distance may be some way off; what it draws near the arm is what counts.
 
-Its pictures, small, are saved with the arm's joints in each, in `calibration` in the app's cache folder (on Linux
+Its pictures, 360 rows high, are saved with the arm's joints in each, in `calibration` in the app's cache folder (on Linux
 `~/.cache/r08-twin/calibration`), the newest 5 calibrations. The Log names the folder. They show what the camera was worked
 out from, and a developer can work it out again from them with the ignored test `replay_saved_pictures`.
 
@@ -373,7 +376,8 @@ pose to move it. Do the same for the other camera.
 front camera is at 1× and the side camera at 4×. Set it next to **Calibrate camera** for the camera on the stream (for
 one that is not set up yet, tick **known** and type it), or under the camera; the fit then keeps to it, and × forgets it.
 It matters: a camera far away and zoomed in looks much like one nearer and wider, so without the zoom the camera's
-distance comes from small differences and may be some way off. Unknown, it is worked out, never wider than 1×. When the zoom of a
+distance comes from small differences and may be some way off. Unknown, it is worked out, never wider than 1×; where a lens left free
+slides to a narrow one far beyond where any stream camera stands, the fit keeps the lens it started from instead. When the zoom of a
 camera worked out from pictures is set, changed or forgotten, it is worked out again from its pictures: those taken
 since the app was opened, or else the saved ones it was last calibrated from (for a camera calibrated before this was
 kept, the newest saved under its name that look more like its view than any other camera's). With none, the Log and a notification ask
@@ -513,12 +517,18 @@ that folder. Its tools:
 | `stop` | Stops the running move after the press it is on |
 | `abort` | Stops it and presses the panel's Abort |
 | `get_log` | The latest log lines |
+| `get_snapshot` | A picture of the stream as the app sees it, with the pose read at that moment; optionally cropped and scaled |
+| `watch_video` | Up to 24 pictures of the stream over a few seconds (up to 20), each with its time and the pose read then |
 
 Moves are off until you tick **Let AI tools move the robot** in the settings; reading, planning, stop and abort always
 work. A move is made as **Press for me** makes it, refusals and all, and the Log says that an AI tool started it. Moves by
 AI tools always keep to the joint limits and the reach box, even with **Keep planned moves away from the joint limits**
 turned off; they never vote for you, and do not start while others in the voice channel have the controller role unless
 the call says the user allowed it. **ABORT** in the window works as always.
+
+The picture tools take the stream's picture as the app reads it. From the Discord plugin, which usually sends only the
+numbers, they ask for the whole picture for a few seconds; its numbers panel can be newer than the rest of the picture.
+To see a move, start it with `move_to` and call `watch_video` while it runs.
 
 The app takes the calls on `control.sock` in its settings folder, which only your user can open.
 

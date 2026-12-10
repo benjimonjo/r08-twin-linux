@@ -4101,13 +4101,20 @@ impl App {
             core.log(Level::Info, format!("Camera “{name}”: fitted again to its clicks at {lens}."));
             return;
         }
-        let again = "press Calibrate camera with it on the stream to work it out at this zoom";
+        self.rework(core, i, &format!("is now at {lens}"));
+    }
+
+    /// Work camera `i` out again from pictures of the arm taken before, without moving it: those of this run of the
+    /// app, or else the newest saved ones of its view; with none, ask for it to be calibrated again. `what` says why,
+    /// after the camera's name.
+    fn rework(&mut self, core: &mut Core, i: usize, what: &str) {
+        let cam = &self.cfg.cameras[i];
+        let name = cam.name.clone();
+        let again = "press Calibrate camera with it on the stream to take new ones";
         if self.auto_cal.is_some() || self.arm_job.is_some() {
             core.log(
                 Level::Warn,
-                format!(
-                    "Camera “{name}” is now at {lens}. Something is being worked out already: once it is done, {again}."
-                ),
+                format!("Camera “{name}” {what}. Something is being worked out already: once it is done, {again}."),
             );
             return;
         }
@@ -4116,16 +4123,16 @@ impl App {
             let (pics, aspect, _) = camera::load_pictures(dir).ok()?;
             (pics.len() >= camera::AUTO_PICTURES && (aspect - cam.aspect).abs() < 0.01).then_some(pics)
         };
-        // Those it was last calibrated from; or, for a camera from before they were kept track of, the newest saved
-        // under its name that look more like its view than any other camera's.
+        // The newest saved under its name: those it was last calibrated from, or others that look more like its view
+        // than any other camera's.
         let others: Vec<&[u8]> =
             self.cfg.cameras.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, c)| c.thumb.as_slice()).collect();
         let saved = || {
-            if let Some(dir) = &cam.pictures {
-                return load(dir).map(|p| (p, dir.clone()));
-            }
             saved_pictures_of(&name).into_iter().find_map(|dir| {
                 let pics = load(&dir)?;
+                if cam.pictures.as_ref() == Some(&dir) {
+                    return Some((pics, dir));
+                }
                 let own = camera::view_likeness(&pics, &cam.thumb);
                 let mine = own >= 0.4 && others.iter().all(|t| camera::view_likeness(&pics, t) < own);
                 mine.then_some((pics, dir))
@@ -4136,16 +4143,13 @@ impl App {
             None => match saved() {
                 Some((p, dir)) => (p, format!("the pictures saved in {}", dir.display())),
                 None => {
-                    core.log(
-                        Level::Warn,
-                        format!("Camera “{name}” is now at {lens}. Its pictures are gone, so {again}."),
-                    );
+                    core.log(Level::Warn, format!("Camera “{name}” {what}. It has no pictures, so {again}."));
                     crate::notify::send("Calibrate the camera again", &format!("Camera “{name}”: {again}."), false);
                     return;
                 }
             },
         };
-        core.log(Level::Info, format!("Camera “{name}” is now at {lens}: working it out again from {from}."));
+        core.log(Level::Info, format!("Camera “{name}” {what}: working it out again from {from}."));
         self.arm_pics.insert(name.clone(), (pics, 0));
         self.auto_cal = Some(name.clone());
         self.start_auto_job(core, &name, false);
@@ -4565,6 +4569,16 @@ impl App {
                         .clicked()
                     {
                         self.start_auto_cal(core, frame);
+                    }
+                    let shown = self.shown_camera(&self.view_thumb);
+                    let earlier = ui
+                        .add_enabled(shown.is_some() && why.is_none(), egui::Button::new("From earlier pictures"))
+                        .on_hover_text(
+                            "Works the camera on the stream out again from pictures of the arm taken before: this \
+                             time's, or the newest saved of its view. The arm does not move.",
+                        );
+                    if let (true, Some(i)) = (earlier.clicked(), shown) {
+                        self.rework(core, i, "is worked out without moving the arm");
                     }
                     if let Some(why) = why {
                         ui.label(RichText::new(why).color(MUTED).size(12.0));

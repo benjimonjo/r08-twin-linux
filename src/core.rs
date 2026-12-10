@@ -19,7 +19,7 @@ use crate::timing::{estimate, joint_moves};
 use crate::votes;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LOG_LINES: usize = 400;
 /// The numbers must stand still this long before the controller presses again.
@@ -65,6 +65,8 @@ pub struct Core {
     discord: Option<(DiscordStream, Feed)>,
     /// Get the whole picture, not only the parts that are read.
     pub whole_picture: bool,
+    /// An AI tool wants the whole picture until then, to look at it.
+    pub tool_whole_until: Option<Instant>,
     pub sim: Option<Sim>,
     pub log: VecDeque<LogLine>,
     /// Joint angles for the current pose.
@@ -120,6 +122,7 @@ impl Core {
             chat: Chat::default(),
             discord: None,
             whole_picture: false,
+            tool_whole_until: None,
             sim: None,
             log: VecDeque::new(),
             live: None,
@@ -222,7 +225,8 @@ impl Core {
         /// The most whole pictures a second.
         const WHOLE_FPS: f64 = 15.0;
         let (s, feed) = self.discord.as_ref()?;
-        let whole = self.whole_picture || s.table.is_none();
+        let tool = self.tool_whole_until.is_some_and(|t| Instant::now() < t);
+        let whole = self.whole_picture || tool || s.table.is_none();
         let parts = s.table.iter().chain(&s.banner);
         let watch = Watch {
             stream: s.key.clone(),

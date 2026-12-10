@@ -8,7 +8,7 @@ use crate::kinematics::{Joints, forward, world_to_base};
 use crate::reader::Frame;
 use nalgebra::{DMatrix, DVector, Matrix3, Matrix3x4, Rotation3, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 type V3 = Vector3<f64>;
 
@@ -22,7 +22,8 @@ const FIT_VERSION: u32 = 2;
 /// How far along a joint's axis its line in the picture is taken, each way (m).
 const AXIS_REACH: f64 = 0.4;
 /// Pictures of the arm standing still: how many clicks each counts as, how far off a point of the arm counts at most
-/// (cells of the small picture), and the small picture's height.
+/// (cells: a cell is 1/[`CELL_ROWS`] of the picture's height, whatever the picture's own size), and the small picture's
+/// height.
 const PICTURE_WEIGHT: f64 = 6.0;
 const ARM_FAR: f32 = 6.0;
 /// How far from yellow is measured at all (cells): finding a camera from the pictures alone starts with this much
@@ -34,7 +35,14 @@ const FAR_MOST: f32 = 40.0;
 pub const AUTO_PICTURES: usize = 6;
 const AUTO_NEAR_YELLOW: f64 = 0.5;
 pub const NEAR_CELLS: f32 = 2.0;
-const ARM_ROWS: usize = 144;
+/// Pictures of the arm are kept this many rows high: half of a 720p stream, fine enough to tell a few pixels apart.
+const ARM_ROWS: usize = 360;
+/// How far off things are measured in: cells of a picture this high, which is how high they were kept at first.
+const CELL_ROWS: usize = 144;
+/// A point of the model that lands off the yellow in at least this share of the pictures that show it is taken to be
+/// hidden on the real robot: under a cover, a black motor or a cable. At most this share of the arm's points is.
+const HIDDEN_OFF: f64 = 0.7;
+const MOST_HIDDEN: f64 = 0.4;
 /// Height of the picture in the units the fit works in.
 const UNIT_H: f64 = 1000.0;
 /// Side of the small picture that recognises a camera's view.
@@ -442,6 +450,7 @@ pub fn refine_with_arm(
     let problem = Problem::new(points, &whole, aspect, fov);
     // Without the lens bending: the pictures say little about it, and with a narrow lens it runs away.
     let (p, _) = refine(p0, &problem, false, 60);
+    let (p, _) = without_hidden(p, &problem, &|_| {});
     let after = (on_yellow(&p, pictures, aspect), arm_off(&p, pictures, aspect));
     let fit = problem.fit(p).filter(|f| believable(f) && after.1 < before.1 * 0.98);
     ArmTry { fit, before, after }
@@ -479,16 +488,11 @@ pub fn solve_from_pictures(pictures: &[ArmPicture], aspect: f64, fov: Option<f64
     let guess = Problem { clicks, pictures: &[], aspect, focal, reach: ARM_FAR };
     // The first guesses are about a fifth of the work, fitting the best of them to the pictures the rest.
     let first_guesses = starts(&guess);
-    let count = first_guesses.len().max(1);
-    let mut tried: Vec<([f64; 8], f64)> = first_guesses
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| {
-            progress(0.2 * i as f32 / count as f32);
-            refine(s, &guess, false, 30)
-        })
-        .filter(|(p, cost)| cost.is_finite() && p.iter().all(|v| v.is_finite()) && believable_params(p))
-        .collect();
+    let mut tried: Vec<([f64; 8], f64)> =
+        on_all_cores(&first_guesses, |s| refine(*s, &guess, false, 30), &|f| progress(0.2 * f))
+            .into_iter()
+            .filter(|(p, cost)| cost.is_finite() && p.iter().all(|v| v.is_finite()) && believable_params(p))
+            .collect();
     tried.sort_by(|a, b| a.1.total_cmp(&b.1));
     // A few different ones: the middles are only about right, so the best of them need not be the camera.
     let mut picked: Vec<[f64; 8]> = Vec::new();
@@ -528,15 +532,26 @@ pub fn solve_from_pictures(pictures: &[ArmPicture], aspect: f64, fov: Option<f64
             picked.push(p);
         }
     }
-    let best = picked
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| {
-            progress(0.25 + 0.75 * i as f32 / picked.len() as f32);
-            let (p, _) = refine(p, &wide, false, 40);
-            let (p, _) = refine(p, &near, false, 60);
-            p
-        })
+    let refined = on_all_cores(
+        &picked,
+        |&start| {
+            let fitted = |wide: &Problem, near: &Problem| refine(refine(start, wide, false, 40).0, near, false, 60).0;
+            let p = fitted(&wide, &near);
+            // A lens left free can slide to a narrow one far away, which fits about as well for nothing: then the
+            // start's lens, held.
+            if focal.is_some() || believable_params(&p) {
+                return p;
+            }
+            let held = Some(start[6]);
+            fitted(
+                &Problem { clicks: vec![], pictures: &covering, aspect, focal: held, reach: FAR_MOST },
+                &Problem { clicks: vec![], pictures: &covering, aspect, focal: held, reach: ARM_FAR },
+            )
+        },
+        &|f| progress(0.25 + 0.75 * f),
+    );
+    let best = refined
+        .into_iter()
         .filter(|p| p.iter().all(|v| v.is_finite()) && believable_params(p))
         .min_by(|a, b| score(a).1.total_cmp(&score(b).1));
     let before = picked.first().map_or(none.before, score);
@@ -551,10 +566,98 @@ pub fn solve_from_pictures(pictures: &[ArmPicture], aspect: f64, fov: Option<f64
         && believable_params(&polished)
         && arm_off(&polished, &whole, aspect) <= arm_off(&p, &whole, aspect) * 0.97;
     let p = if kept { polished } else { p };
+    let (p, _) = without_hidden(p, &all, &|f| progress(0.97 + 0.03 * f));
     progress(1.0);
     let after = score(&p);
     let fit = near.fit(p).filter(|_| after.0 >= AUTO_NEAR_YELLOW).map(|f| Fit { arm: Some(after.0), ..f });
     ArmTry { fit, before, after }
+}
+
+/// Which of [`ARM`]'s points camera `p` puts off the yellow in most of the pictures that show them: parts of the real
+/// robot that are not yellow, such as a cover over it, its black motors, or cables and tools hanging on it. None when
+/// too many would be, which is a camera that is off, not an arm that is hidden.
+fn hidden_points(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64) -> Option<Vec<bool>> {
+    let (mut off, mut seen) = (vec![0usize; ARM.len()], vec![0usize; ARM.len()]);
+    for pic in pictures {
+        for (&x, &w) in pic.arm.iter().zip(&pic.which) {
+            if let Some(far) = project_params(p, x, aspect, true).and_then(|q| pic.far_at(q, aspect)) {
+                seen[w] += 1;
+                off[w] += (far > NEAR_CELLS) as usize;
+            }
+        }
+    }
+    let hidden: Vec<bool> =
+        (0..ARM.len()).map(|w| seen[w] >= 3 && off[w] as f64 >= HIDDEN_OFF * seen[w] as f64).collect();
+    let count = hidden.iter().filter(|&&h| h).count();
+    (count > 0 && (count as f64) <= MOST_HIDDEN * ARM.len() as f64).then_some(hidden)
+}
+
+/// Camera `p` fitted again to `problem`'s pictures without the arm's points that are hidden on the real robot, which
+/// otherwise pull it towards yellow they cannot reach; twice, as a better camera shows better what is hidden. Kept
+/// only when it stays believable and the arm that shows lands nearer the yellow. Also the points left out.
+fn without_hidden(mut p: [f64; 8], problem: &Problem, progress: &dyn Fn(f32)) -> ([f64; 8], Option<Vec<bool>>) {
+    let mut left_out = None;
+    for round in 0..2 {
+        let Some(hidden) = hidden_points(&p, problem.pictures, problem.aspect) else { break };
+        let keep: Vec<bool> = hidden.iter().map(|h| !h).collect();
+        let shown: Vec<ArmPicture> = problem.pictures.iter().map(|pic| pic.keeping(&keep)).collect();
+        let fewer = Problem {
+            clicks: problem.clicks.clone(),
+            pictures: &shown,
+            aspect: problem.aspect,
+            focal: problem.focal,
+            reach: problem.reach,
+        };
+        let (q, _) = refine(p, &fewer, false, 40);
+        progress((round + 1) as f32 / 2.0);
+        if !(q.iter().all(|v| v.is_finite()) && believable_params(&q))
+            || arm_off(&q, &shown, problem.aspect) >= arm_off(&p, &shown, problem.aspect)
+        {
+            break;
+        }
+        (p, left_out) = (q, Some(hidden));
+    }
+    (p, left_out)
+}
+
+thread_local! {
+    /// This thread is one of [`on_all_cores`]'s: the others are busy too, so it does its own work alone.
+    static ON_A_CORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `work` done on each of `items` on all the computer's cores at once, the answers in the same order. `progress` hears
+/// how much is done, 0 to 1, on the calling thread.
+fn on_all_cores<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync, progress: &dyn Fn(f32)) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let n = items.len();
+    let cores = std::thread::available_parallelism().map_or(1, |c| c.get()).min(n.max(1));
+    let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let answers: Vec<std::sync::Mutex<Option<R>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let take = |report: Option<&dyn Fn(f32)>| {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(i) else { break };
+            *answers[i].lock().unwrap() = Some(work(item));
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(report) = report {
+                report(d as f32 / n as f32);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        // The others, and this thread too, which tells how far along it is as it goes.
+        for _ in 1..cores {
+            scope.spawn(|| {
+                ON_A_CORE.with(|c| c.set(true));
+                take(None);
+            });
+        }
+        let was = ON_A_CORE.with(|c| c.replace(true));
+        take(Some(progress));
+        ON_A_CORE.with(|c| c.set(was));
+    });
+    progress(1.0);
+    answers.into_iter().map(|a| a.into_inner().unwrap().expect("every item was worked on")).collect()
 }
 
 /// What is saved of a camera's pictures: enough to work the camera out from them again.
@@ -787,11 +890,22 @@ fn refine(mut p: [f64; 8], problem: &Problem, bend: bool, rounds: usize) -> ([f6
     let mut lambda = 1e-3;
     for _ in 0..rounds {
         let mut j = DMatrix::zeros(r.len(), used);
-        for (c, &k) in free.iter().enumerate() {
+        let column = |k: usize| {
             let h = 1e-6 * p[k].abs().max(1.0);
             let mut q = p;
             q[k] += h;
-            j.set_column(c, &((residuals(&q) - &r) / h));
+            (residuals(&q) - &r) / h
+        };
+        // With pictures each column is a lot of work: then on all the cores, unless they are busy with other guesses.
+        if !problem.pictures.is_empty() && !ON_A_CORE.with(|c| c.get()) {
+            let columns = on_all_cores(&free, |&k| column(k), &|_| {});
+            for (c, col) in columns.iter().enumerate() {
+                j.set_column(c, col);
+            }
+        } else {
+            for (c, &k) in free.iter().enumerate() {
+                j.set_column(c, &column(k));
+            }
         }
         let jt = j.transpose();
         let jtj = &jt * &j;
@@ -867,19 +981,23 @@ pub struct ArmPicture {
     pub q: Joints,
     cols: usize,
     rows: usize,
-    /// The small picture's colours, to save it, and which cells are yellow.
-    rgb: Vec<[u8; 3]>,
-    yellow: Vec<bool>,
-    far: Vec<f32>,
+    /// The small picture's colours, to save it, and which cells are yellow. Shared between copies: they are large.
+    rgb: Arc<Vec<[u8; 3]>>,
+    yellow: Arc<Vec<bool>>,
+    /// How far each cell is from yellow, in this picture's own cells.
+    far: Arc<Vec<f32>>,
     arm: Vec<V3>,
+    /// Which of [`ARM`]'s points `arm` holds: some are left out as standing still, or hidden on the real robot.
+    which: Vec<usize>,
     /// Spots of the picture, in the fit's units, that only the moving arm can explain, so the camera must put some of
     /// the arm on each. Without them, a camera far away that shrinks the whole arm onto one patch of yellow would do.
     cover: Vec<[f64; 2]>,
 }
 
-/// How far each cell is from the nearest yellow one, in two sweeps, at most FAR_MOST.
+/// How far each cell is from the nearest yellow one, in two sweeps, at most FAR_MOST of [`CELL_ROWS`]' cells.
 fn distances(yellow: &[bool], cols: usize, rows: usize) -> Vec<f32> {
-    let mut far: Vec<f32> = yellow.iter().map(|&y| if y { 0.0 } else { FAR_MOST }).collect();
+    let most = FAR_MOST * rows as f32 / CELL_ROWS as f32;
+    let mut far: Vec<f32> = yellow.iter().map(|&y| if y { 0.0 } else { most }).collect();
     const D: f32 = std::f32::consts::SQRT_2;
     let near = |far: &mut Vec<f32>, i: usize, j: usize, d: f32| far[i] = far[i].min(far[j] + d);
     for y in 0..rows {
@@ -936,10 +1054,22 @@ impl ArmPicture {
         if yellow.iter().filter(|&&y| y).count() * 500 < cols * rows {
             return None;
         }
-        let far = distances(&yellow, cols, rows);
+        let far = Arc::new(distances(&yellow, cols, rows));
         let frames = crate::model::part_frames(&forward(&q));
         let arm = ARM.iter().map(|&(k, x)| (frames[k] * x.push(1.0)).xyz()).collect();
-        Some(ArmPicture { q, cols, rows, rgb, yellow, far, arm, cover: vec![] })
+        let (rgb, yellow, which) = (Arc::new(rgb), Arc::new(yellow), (0..ARM.len()).collect());
+        Some(ArmPicture { q, cols, rows, rgb, yellow, far, arm, which, cover: vec![] })
+    }
+
+    /// This picture's cells per [`CELL_ROWS`]' cell.
+    fn fine(&self) -> f32 {
+        self.rows as f32 / CELL_ROWS as f32
+    }
+
+    /// This picture with only the arm's points that `keep` keeps, by their place in [`ARM`].
+    fn keeping(&self, keep: &[bool]) -> ArmPicture {
+        let (arm, which) = self.arm.iter().zip(&self.which).filter(|(_, w)| keep[**w]).map(|(x, w)| (*x, *w)).unzip();
+        ArmPicture { arm, which, ..self.clone() }
     }
 
     /// This picture with the spots the arm must cover: some of its yellow cells that are not in `still`.
@@ -959,8 +1089,11 @@ impl ArmPicture {
             }
             n
         };
-        // Next to yellow standing still is still too: lights and edges wobble by a cell.
-        let near_still: Vec<bool> = (0..still.len()).map(|i| still[i] || around(i, &|j| still[j]) > 0).collect();
+        // Next to yellow standing still is still too: lights and edges wobble by a cell, or more in a finer picture.
+        let mut near_still = still.to_vec();
+        for _ in 0..(self.fine().round() as usize).max(1) {
+            near_still = (0..near_still.len()).map(|i| near_still[i] || around(i, &|j| near_still[j]) > 0).collect();
+        }
         let loose: Vec<bool> = self.yellow.iter().zip(&near_still).map(|(y, s)| *y && !s).collect();
         // The arm is solid; a lone yellow cell is a twinkling light or noise.
         let moving: Vec<bool> = (0..loose.len()).map(|i| loose[i] && around(i, &|j| loose[j]) >= 3).collect();
@@ -970,10 +1103,10 @@ impl ArmPicture {
         if cells.len() * 2000 < self.cols * self.rows {
             return ArmPicture { cover, ..self.clone() };
         }
-        let far = distances(&moving, self.cols, self.rows);
+        let far = Arc::new(distances(&moving, self.cols, self.rows));
         // The arm's points that stay put are where yellow stands still, which is left out: they are left out too.
-        let arm = self.arm.iter().zip(moving_points).filter(|(_, m)| **m).map(|(x, _)| *x).collect();
-        ArmPicture { cover, far, yellow: moving, arm, ..self.clone() }
+        let kept = ArmPicture { cover, far, yellow: Arc::new(moving), ..self.clone() };
+        kept.keeping(moving_points)
     }
 
     /// The middle of cell `i`, in the fit's units.
@@ -989,7 +1122,7 @@ impl ArmPicture {
         if self.cover.is_empty() {
             return;
         }
-        let cell = UNIT_H / self.rows as f64;
+        let cell = UNIT_H / CELL_ROWS as f64;
         let scale = (2.0 * PICTURE_WEIGHT / self.cover.len() as f64).sqrt();
         let seen: Vec<[f64; 2]> = self.arm.iter().filter_map(|&x| project_params(p, x, aspect, true)).collect();
         for c in &self.cover {
@@ -1011,7 +1144,8 @@ impl ArmPicture {
             .then(|| [sx / n as f64 / self.cols as f64 * UNIT_H * aspect, sy / n as f64 / self.rows as f64 * UNIT_H])
     }
 
-    /// How far from yellow a spot of the fit's units is, in cells, smoothly between cells; none outside the picture.
+    /// How far from yellow a spot of the fit's units is, in [`CELL_ROWS`]' cells, smoothly between this picture's own
+    /// cells; none outside the picture.
     fn far_at(&self, q: [f64; 2], aspect: f64) -> Option<f32> {
         let gx = q[0] / (UNIT_H * aspect) * self.cols as f64 - 0.5;
         let gy = q[1] / UNIT_H * self.rows as f64 - 0.5;
@@ -1023,13 +1157,13 @@ impl ArmPicture {
         let at = |x: usize, y: usize| self.far[y * self.cols + x];
         let top = at(x, y) * (1.0 - fx) + at(x + 1, y) * fx;
         let bottom = at(x, y + 1) * (1.0 - fx) + at(x + 1, y + 1) * fx;
-        Some(top * (1.0 - fy) + bottom * fy)
+        Some((top * (1.0 - fy) + bottom * fy) / self.fine())
     }
 
     /// How far each of the arm's points lands from yellow, in the fit's units, weighted so that the whole picture
     /// counts as much as PICTURE_WEIGHT clicks. Off the picture counts nothing; behind the camera, as far as can be.
     fn misses(&self, p: &[f64; 8], aspect: f64, reach: f32, out: &mut Vec<f64>) {
-        let scale = UNIT_H / self.rows as f64 * (2.0 * PICTURE_WEIGHT / self.arm.len().max(1) as f64).sqrt();
+        let scale = UNIT_H / CELL_ROWS as f64 * (2.0 * PICTURE_WEIGHT / self.arm.len().max(1) as f64).sqrt();
         let turn = Rotation3::new(V3::new(p[0], p[1], p[2]));
         let at = V3::new(p[3], p[4], p[5]);
         for &x in &self.arm {
@@ -1539,6 +1673,16 @@ mod tests {
         }
         // Too few pictures to go by.
         assert!(solve_from_pictures(&pics[..AUTO_PICTURES - 1], aspect, None, &|_| {}).fit.is_none());
+    }
+
+    #[test]
+    fn work_on_all_cores_comes_back_in_order() {
+        let items: Vec<u64> = (0..50).collect();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let out = on_all_cores(&items, |&i| i * i, &|f| seen.lock().unwrap().push(f));
+        assert_eq!(out, items.iter().map(|i| i * i).collect::<Vec<_>>());
+        assert_eq!(seen.lock().unwrap().last(), Some(&1.0));
+        assert!(on_all_cores(&[] as &[u64], |&i| i, &|_| {}).is_empty());
     }
 
     #[test]

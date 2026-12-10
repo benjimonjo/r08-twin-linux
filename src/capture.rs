@@ -109,6 +109,10 @@ impl Capture {
         // An old picture must not look like a robot that stands still.
         if self.expired() { None } else { self.0.frame.lock().unwrap().clone() }
     }
+    /// When the last whole picture came from Discord; `None` for other sources, whose pictures are always whole.
+    pub fn whole_at(&self) -> Option<Instant> {
+        *self.0.whole.lock().unwrap()
+    }
     /// The whole picture, not older than `since` if it comes from Discord, which usually sends only the numbers.
     pub fn whole_frame(&self, since: Instant) -> Option<Arc<Frame>> {
         let whole = !self.is_discord() || self.0.whole.lock().unwrap().is_some_and(|t| t >= since);

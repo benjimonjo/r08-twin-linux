@@ -12,6 +12,7 @@ use crate::guide::{Level, Mode};
 use crate::ipc::{UnixListener, UnixStream};
 use crate::limits;
 use crate::planner::describe_plan;
+use crate::reader::Frame;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -110,13 +111,41 @@ pub fn tools() -> Value {
                 "lines": {"type": "integer", "description": "How many, newest last (default 20, at most 200)"}
             }},
             "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "get_snapshot",
+            "description": "A picture of the robot's stream as the app sees it now, with the pose read at that moment. \
+                The stream's numbers panel can be newer than the rest of the picture.",
+            "inputSchema": {"type": "object", "properties": picture_schema(json!({}))},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "watch_video",
+            "description": "Pictures of the robot's stream over a few seconds, each with its time and the pose read \
+                then. Call it while a move runs (move_to waits, so start the move from another call) to see the arm \
+                move. At most 24 pictures.",
+            "inputSchema": {"type": "object", "properties": picture_schema(json!({
+                "seconds": {"type": "number", "description": "How long to watch (default 4, at most 20)"},
+                "fps": {"type": "number", "description": "Pictures a second (default 2, at most 5)"}
+            }))},
+            "annotations": {"readOnlyHint": true}
         }
     ])
 }
 
+/// The arguments the picture tools share, and `extra`.
+fn picture_schema(mut extra: Value) -> Value {
+    extra["width"] = json!({"type": "integer", "description":
+        "Width of each picture in pixels (default 1280 for a snapshot and 640 for video, at most 1920)"});
+    extra["crop"] = json!({"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description":
+        "Only this part of the picture: [x, y, width, height] as shares of the whole, 0 to 1; [0, 0, 1, 1] is all"});
+    extra
+}
+
 const INSTRUCTIONS: &str = "Controls a FANUC R-2000iA robot arm outdoors, which is shared with others over a Discord \
 stream, through the R08 Twin app. Positions are the jog panel's: X, Y, Z in inches and Xa, Ya, Za in degrees. Look at \
-get_status first, plan with check_move, then move_to in small steps. Use abort at once if anything looks wrong.";
+get_status first, plan with check_move, then move_to in small steps. Use abort at once if anything looks wrong. \
+get_snapshot and watch_video show the stream's picture.";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The stdio side, in `r08-twin --mcp`.
@@ -168,11 +197,11 @@ pub fn serve_stdio(dir: &Path) -> anyhow::Result<()> {
                 let name = msg["params"]["name"].as_str().unwrap_or("").to_owned();
                 let args = msg["params"]["arguments"].clone();
                 std::thread::spawn(move || {
-                    let (text, error) = match call_app(&dir, &name, &args) {
-                        Ok(t) => (t, false),
-                        Err(t) => (t, true),
+                    let (content, error) = match call_app_content(&dir, &name, &args) {
+                        Ok(c) => (c, false),
+                        Err(t) => (vec![json!({"type": "text", "text": t})], true),
                     };
-                    let result = json!({"content": [{"type": "text", "text": text}], "isError": error});
+                    let result = json!({"content": content, "isError": error});
                     send(&out, json!({"jsonrpc": "2.0", "id": id, "result": result}));
                 });
             }
@@ -185,8 +214,14 @@ pub fn serve_stdio(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Pass one tool call to the open app.
+/// Pass one tool call to the open app; its answer as text.
 pub fn call_app(dir: &Path, tool: &str, args: &Value) -> Result<String, String> {
+    let content = call_app_content(dir, tool, args)?;
+    Ok(content.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"))
+}
+
+/// Pass one tool call to the open app; its answer as MCP content: text, and pictures.
+pub fn call_app_content(dir: &Path, tool: &str, args: &Value) -> Result<Vec<Value>, String> {
     let mut s = UnixStream::connect(socket(dir))
         .map_err(|_| "R08 Twin is not open (or is too old to take AI tools). Ask the user to open it.".to_owned())?;
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
@@ -197,7 +232,14 @@ pub fn call_app(dir: &Path, tool: &str, args: &Value) -> Result<String, String> 
     BufReader::new(&s).read_line(&mut line).map_err(|e| format!("R08 Twin did not answer: {e}"))?;
     let answer: Value = serde_json::from_str(&line).map_err(|_| "R08 Twin closed while answering".to_owned())?;
     let text = answer["text"].as_str().unwrap_or("").to_owned();
-    if answer["error"].as_bool().unwrap_or(true) { Err(text) } else { Ok(text) }
+    if answer["error"].as_bool().unwrap_or(true) {
+        return Err(text);
+    }
+    // An app from before pictures answers with text only.
+    Ok(match answer["content"].as_array() {
+        Some(c) => c.clone(),
+        None => vec![json!({"type": "text", "text": text})],
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -222,8 +264,8 @@ pub fn listen(dir: &Path, core: SharedCore, waypoints: Arc<Mutex<Vec<Waypoint>>>
                 }
                 let ask: Value = serde_json::from_str(&line).unwrap_or_default();
                 let wps = waypoints.lock().unwrap().clone();
-                let answer = match handle(&core, &wps, ask["tool"].as_str().unwrap_or(""), &ask["args"]) {
-                    Ok(text) => json!({"text": text, "error": false}),
+                let answer = match handle_content(&core, &wps, ask["tool"].as_str().unwrap_or(""), &ask["args"]) {
+                    Ok(content) => json!({"content": content, "error": false}),
                     Err(text) => json!({"text": text, "error": true}),
                 };
                 let _ = writeln!(&s, "{answer}");
@@ -231,6 +273,20 @@ pub fn listen(dir: &Path, core: SharedCore, waypoints: Arc<Mutex<Vec<Waypoint>>>
         }
     })?;
     Ok(())
+}
+
+/// Carry out one tool call, for an answer that can hold pictures as well as text.
+pub fn handle_content(
+    core: &SharedCore,
+    waypoints: &[Waypoint],
+    tool: &str,
+    args: &Value,
+) -> Result<Vec<Value>, String> {
+    match tool {
+        "get_snapshot" => snapshot(core, args),
+        "watch_video" => watch_video(core, args),
+        _ => handle(core, waypoints, tool, args).map(|text| vec![json!({"type": "text", "text": text})]),
+    }
 }
 
 /// Carry out one tool call. Err is a refusal or failure, said for the AI.
@@ -470,6 +526,175 @@ fn move_to(core: &SharedCore, waypoints: &[Waypoint], args: &Value) -> Result<St
     Ok(format!("{started} Still moving after {wait:.0} s; look at get_status."))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Pictures of the stream.
+
+/// How long the whole picture keeps coming from Discord after a picture tool asked for it, and how long a tool waits
+/// for one.
+const WHOLE_FOR: Duration = Duration::from_secs(5);
+const PICTURE_WAIT: Duration = Duration::from_secs(5);
+/// The most pictures one watch_video call gives.
+const MOST_PICTURES: usize = 24;
+
+/// A whole picture of the stream, when it came, and what was read at that moment.
+struct Shot {
+    frame: Arc<Frame>,
+    at: Instant,
+    pose: Option<Pose>,
+    busy: Option<bool>,
+}
+
+/// The first whole picture that came at `since` or later, waiting up to `wait` for it.
+fn next_picture(core: &SharedCore, since: Instant, wait: Duration) -> Result<Shot, String> {
+    let until = Instant::now() + wait;
+    loop {
+        {
+            let mut c = core.lock().unwrap();
+            // From Discord, only the numbers come unless the whole picture is asked for.
+            c.tool_whole_until = Some(Instant::now() + WHOLE_FOR);
+            let Some(cap) = c.capture.as_ref().filter(|_| c.sim.is_none()) else {
+                return Err("R08 Twin is not watching the robot's stream, so there is no picture. Ask the user to \
+                            start reading the stream in the app."
+                    .into());
+            };
+            if let Some(frame) = cap.whole_frame(since) {
+                let at = cap.whole_at().unwrap_or_else(Instant::now);
+                let pose = c.obs.pose.filter(|_| c.obs.fresh(clock()));
+                return Ok(Shot { frame, at, pose, busy: c.obs.busy });
+            }
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "No whole picture of the stream came in {:.0} s. The stream may be stalled; see get_status.",
+                wait.as_secs_f64()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The part of the picture `crop` names, as [x, y, width, height] in pixels.
+fn crop_of(args: &Value, w: usize, h: usize) -> Result<[u32; 4], String> {
+    let Some(c) = args.get("crop").filter(|c| !c.is_null()) else { return Ok([0, 0, w as u32, h as u32]) };
+    let v: Vec<f64> = c.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+    let [x, y, cw, ch] = v[..] else { return Err("crop is four numbers: [x, y, width, height], from 0 to 1.".into()) };
+    if !(0.0..1.0).contains(&x)
+        || !(0.0..1.0).contains(&y)
+        || cw <= 0.0
+        || ch <= 0.0
+        || x + cw > 1.0001
+        || y + ch > 1.0001
+    {
+        return Err("crop must lie inside the picture: x and y from 0, width and height above 0, and x + width and \
+                    y + height at most 1."
+            .into());
+    }
+    let px = |f: f64, n: usize| ((f * n as f64).round() as u32).min(n as u32);
+    let (left, top) = (px(x, w), px(y, h));
+    Ok([left, top, px(x + cw, w).saturating_sub(left).max(1), px(y + ch, h).saturating_sub(top).max(1)])
+}
+
+/// The picture as MCP image content: cropped, scaled down to `width` when wider, as PNG.
+fn picture_content(frame: &Frame, [x, y, w, h]: [u32; 4], width: u32) -> Result<(Value, [u32; 2]), String> {
+    use base64::Engine;
+    let rgb = frame.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    let img = image::RgbImage::from_raw(frame.w as u32, frame.h as u32, rgb).ok_or("the picture is damaged")?;
+    let mut img = image::DynamicImage::from(img).crop_imm(x, y, w, h);
+    if img.width() > width {
+        let height = ((img.height() as f64 * width as f64 / img.width() as f64).round() as u32).max(1);
+        img = img.resize_exact(width, height, image::imageops::FilterType::Triangle);
+    }
+    let size = [img.width(), img.height()];
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).map_err(|e| format!("could not make the picture: {e}"))?;
+    let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    Ok((json!({"type": "image", "data": data, "mimeType": "image/png"}), size))
+}
+
+/// What was read when a picture came.
+fn shot_text(s: &Shot) -> String {
+    let pose = s.pose.map_or("pose not read".to_owned(), |p| pose_text(&p));
+    let state = match s.busy {
+        Some(true) => "moving",
+        Some(false) => "idle",
+        None => "state not read",
+    };
+    format!("{pose}; robot {state}")
+}
+
+fn width_arg(args: &Value, default: u32) -> u32 {
+    args["width"].as_u64().map_or(default, |w| w.clamp(64, 1920) as u32)
+}
+
+fn snapshot(core: &SharedCore, args: &Value) -> Result<Vec<Value>, String> {
+    // One that came after the call: an older whole picture would have newer numbers pasted into it.
+    let shot = next_picture(core, Instant::now(), PICTURE_WAIT)?;
+    let crop = crop_of(args, shot.frame.w, shot.frame.h)?;
+    let (image, [w, h]) = picture_content(&shot.frame, crop, width_arg(args, 1280))?;
+    let text = format!(
+        "The stream's picture, {}×{} of the whole {}×{}, {:.1} s old. Read then: {}.",
+        w,
+        h,
+        shot.frame.w,
+        shot.frame.h,
+        shot.at.elapsed().as_secs_f64(),
+        shot_text(&shot)
+    );
+    Ok(vec![json!({"type": "text", "text": text}), image])
+}
+
+fn watch_video(core: &SharedCore, args: &Value) -> Result<Vec<Value>, String> {
+    let seconds = args["seconds"].as_f64().unwrap_or(4.0).clamp(0.5, 20.0);
+    let mut fps = args["fps"].as_f64().unwrap_or(2.0).clamp(0.2, 5.0);
+    if seconds * fps > MOST_PICTURES as f64 {
+        fps = MOST_PICTURES as f64 / seconds;
+    }
+    let count = ((seconds * fps).floor() as usize).clamp(1, MOST_PICTURES);
+    let width = width_arg(args, 640);
+    let start = Instant::now();
+    let mut shots: Vec<Shot> = Vec::new();
+    let mut missed = 0;
+    for i in 0..count {
+        let due = start + Duration::from_secs_f64(i as f64 / fps);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        // A newer picture than the one before, so that none is given twice.
+        let early = due - Duration::from_secs_f64(0.5 / fps);
+        let since = shots.last().map_or(early, |s| (s.at + Duration::from_millis(1)).max(early));
+        match next_picture(core, since, Duration::from_secs_f64((1.0 / fps).max(1.0))) {
+            Ok(s) => shots.push(s),
+            Err(e) if shots.is_empty() && i + 1 == count => return Err(e),
+            Err(_) => missed += 1,
+        }
+    }
+    if shots.is_empty() {
+        return Err(
+            "No whole picture of the stream came while watching. The stream may be stalled; see get_status.".into()
+        );
+    }
+    let first = shots[0].at;
+    let mut lines = vec![format!(
+        "{} pictures of the stream over {:.1} s{}. Each is labelled with when it came, from the first, and what was \
+         read then; the numbers panel in the picture can be newer than the rest of it.",
+        shots.len(),
+        shots.last().unwrap().at.duration_since(first).as_secs_f64(),
+        if missed > 0 { format!(" ({missed} came too late and were left out)") } else { String::new() }
+    )];
+    let mut content = Vec::new();
+    for (n, s) in shots.iter().enumerate() {
+        let crop = crop_of(args, s.frame.w, s.frame.h)?;
+        let (image, _) = picture_content(&s.frame, crop, width)?;
+        let label =
+            format!("Picture {} at +{:.2} s: {}.", n + 1, s.at.duration_since(first).as_secs_f64(), shot_text(s));
+        lines.push(label.clone());
+        content.push(json!({"type": "text", "text": label}));
+        content.push(image);
+    }
+    content.insert(0, json!({"type": "text", "text": lines[0].clone()}));
+    Ok(content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,7 +736,20 @@ mod tests {
     fn the_tools_are_listed_with_schemas() {
         let tools = tools();
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["get_status", "check_move", "move_to", "list_waypoints", "stop", "abort", "get_log"]);
+        assert_eq!(
+            names,
+            [
+                "get_status",
+                "check_move",
+                "move_to",
+                "list_waypoints",
+                "stop",
+                "abort",
+                "get_log",
+                "get_snapshot",
+                "watch_video"
+            ]
+        );
         assert!(tools.as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
     }
 
@@ -543,6 +781,56 @@ mod tests {
         assert!(handle(&core, &wps, "list_waypoints", &json!({})).unwrap().contains("“home”"));
     }
 
+    /// A core watching a still picture: a red left half and a blue right half, 200 × 100.
+    fn watching() -> SharedCore {
+        let bgra =
+            (0..100 * 200).flat_map(|i| if i % 200 < 100 { [0, 0, 255, 255] } else { [255, 0, 0, 255] }).collect();
+        let mut c = Core::new(Settings::default(), 2);
+        c.capture = Some(crate::capture::Capture::still(Frame { w: 200, h: 100, bgra }));
+        Arc::new(Mutex::new(c))
+    }
+
+    fn image_of(content: &Value) -> image::RgbImage {
+        use base64::Engine;
+        assert_eq!(content["type"], "image");
+        assert_eq!(content["mimeType"], "image/png");
+        let png = base64::engine::general_purpose::STANDARD.decode(content["data"].as_str().unwrap()).unwrap();
+        image::load_from_memory(&png).unwrap().to_rgb8()
+    }
+
+    #[test]
+    fn a_snapshot_is_the_streams_picture_cropped_and_scaled() {
+        let core = watching();
+        let all = handle_content(&core, &[], "get_snapshot", &json!({})).unwrap();
+        assert!(all[0]["text"].as_str().unwrap().contains("200×100"), "{}", all[0]);
+        let img = image_of(&all[1]);
+        assert_eq!(img.dimensions(), (200, 100));
+        assert_eq!(img.get_pixel(10, 50).0, [255, 0, 0]);
+        // The right half only, half as wide.
+        let right =
+            handle_content(&core, &[], "get_snapshot", &json!({"crop": [0.5, 0, 0.5, 1], "width": 64})).unwrap();
+        let img = image_of(&right[1]);
+        assert_eq!(img.dimensions(), (64, 64));
+        assert_eq!(img.get_pixel(32, 32).0, [0, 0, 255]);
+        let bad = handle_content(&core, &[], "get_snapshot", &json!({"crop": [0.5, 0, 0.8, 1]})).unwrap_err();
+        assert!(bad.contains("inside"), "{bad}");
+    }
+
+    #[test]
+    fn a_video_is_pictures_in_time_and_none_without_a_stream() {
+        let core = watching();
+        let video = handle_content(&core, &[], "watch_video", &json!({"seconds": 1, "fps": 4, "width": 100})).unwrap();
+        let images = video.iter().filter(|c| c["type"] == "image").count();
+        assert_eq!(images, 4);
+        assert!(video[0]["text"].as_str().unwrap().starts_with("4 pictures"), "{}", video[0]);
+        assert!(video.iter().any(|c| c["text"].as_str().is_some_and(|t| t.starts_with("Picture 4 at +"))));
+        // Asking for more than the most pictures gives fewer a second instead.
+        assert!(watch_video(&core, &json!({"seconds": 0.5, "fps": 5})).is_ok());
+        let none = Arc::new(Mutex::new(Core::new(Settings::default(), 2)));
+        let err = handle_content(&none, &[], "get_snapshot", &json!({})).unwrap_err();
+        assert!(err.contains("not watching"), "{err}");
+    }
+
     #[test]
     fn a_call_reaches_the_app_over_its_socket() {
         let dir = std::env::temp_dir().join(format!("r08-twin-mcp-test-{}", std::process::id()));
@@ -552,6 +840,10 @@ mod tests {
         let status = call_app(&dir, "get_status", &json!({})).unwrap();
         assert!(status.contains("Simulated robot"), "{status}");
         assert!(call_app(&dir, "nonsense", &json!({})).is_err());
+        // Pictures come over the socket too, once the app watches a stream.
+        listen(&dir, watching(), Arc::default()).unwrap();
+        let content = call_app_content(&dir, "get_snapshot", &json!({"width": 100})).unwrap();
+        assert_eq!(image_of(&content[1]).dimensions(), (100, 50));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

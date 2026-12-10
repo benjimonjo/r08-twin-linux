@@ -165,12 +165,12 @@ def upper_arm():
     field = shrink(sheet, step)
     def front(u, v):
         px, py = 536 + (u - 2) * step / 3, 536 + (v - 2) * step / 3                            # in the enlarged photo
-        x, z = 920 - (py - 400) * 1.47, 195 + (px - 560) * .97
+        x, z = 1025 - (py - 400) * 1.47, 195 + (px - 560) * .97
         return x, surface(link, 1, 1, x, z) + 2, z
     decal(m, field, front, BLACK)
 
     # The same stencils on the right side, turned a quarter so that they read downwards.
-    top = 628.0
+    top = 798.0
     for part in letters:
         f = shrink(part, step); hh, ww = part.shape
         def side(u, v, top=top, hh=hh, ww=ww):
