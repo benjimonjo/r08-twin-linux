@@ -8,7 +8,7 @@ use crate::digits::DigitBank;
 use crate::gamepad::{Pad, PadConfig, PadLogic, PadOutput, PadState};
 use crate::gap::GapTest;
 use crate::guide::{Action, Event, Guide, Level, Mode};
-use crate::kinematics::{IkSolution, Joints, pose_to_target, solve_ik};
+use crate::kinematics::{IkSolution, Joints, pose_to_target, solve_seen};
 use crate::latency::{self, Latency};
 use crate::limits::{self, Near};
 use crate::panel::moves_robot;
@@ -26,6 +26,11 @@ const LOG_LINES: usize = 400;
 const PAD_SETTLE: f64 = 0.4;
 /// Stop waiting for the plugin's answer to a press.
 const PRESS_REPLY_TIMEOUT: f64 = 5.0;
+/// Give the camera controller time to finish one movement before the next panel command.
+const CAMERA_RESET_GAP: f64 = 2.0;
+/// Let the camera settle after the final reset before taking calibration pictures.
+const CAMERA_RESET_SETTLE: f64 = 3.0;
+const CALIBRATION_CAMERA_RESET: [&str; 4] = ["Reset Camera", "Cam Left", "Cam Up", "Reset Camera"];
 /// The second Go, that confirms a vote, must come within this time.
 const VOTE_CONFIRM: f64 = 10.0;
 /// Give up waiting for the plugin's answer to a vote.
@@ -39,6 +44,20 @@ pub struct LogLine {
     pub t: f64,
     pub level: Level,
     pub text: String,
+}
+
+struct CameraReset {
+    next: usize,
+    awaiting: Option<&'static str>,
+    sent_at: f64,
+    next_at: f64,
+    result: Option<Result<(), String>>,
+}
+
+#[derive(Clone, Copy)]
+struct RoleVote {
+    sent_at: f64,
+    acknowledged: bool,
 }
 
 pub struct Core {
@@ -56,6 +75,10 @@ pub struct Core {
     pub chat: Chat,
     /// The file where refusals are kept, set by the window; none in tests. And the newest of them, oldest first.
     pub refusal_file: Option<std::path::PathBuf>,
+    /// Who asked for the move that runs, or ran last: "you", "the controller" or "an AI tool".
+    pub job_by: &'static str,
+    /// Who asked for the next move to start, while it waits for a vote; you when none.
+    pub next_by: Option<&'static str>,
     pub refusals: Vec<String>,
     /// The last press taken as refused, in case its move still shows up late.
     late: Option<crate::refusals::LateWatch>,
@@ -73,6 +96,8 @@ pub struct Core {
     pub live: Option<IkSolution>,
     /// The joint that is close to its limit now.
     pub near_limit: Option<Near>,
+    /// Times the robot was seen past the model's limits.
+    pub beyond: crate::beyond::Watch,
     pub pad: Pad,
     pub pad_cfg: PadConfig,
     /// The controller's jog inputs must be let go before they count again.
@@ -90,6 +115,7 @@ pub struct Core {
     last_press: f64,
     /// When the press that the plugin has not answered yet was sent.
     unanswered: Option<f64>,
+    camera_reset: Option<CameraReset>,
     events: Vec<Event>,
     last_step_text: Option<usize>,
     /// The camera number the jog panel shows, if it can be read.
@@ -102,6 +128,8 @@ pub struct Core {
     vote_start: Option<(Target, f64)>,
     /// Voted for lack of the role: the move starts when the role comes, or not after the time given.
     role_wait: Option<(Target, f64)>,
+    /// A standalone vote from the window bar, awaiting the plugin or the role update.
+    role_vote: Option<RoleVote>,
 }
 
 pub type SharedCore = Arc<Mutex<Core>>;
@@ -127,6 +155,7 @@ impl Core {
             log: VecDeque::new(),
             live: None,
             near_limit: None,
+            beyond: Default::default(),
             pad: Pad::default(),
             pad_cfg: PadConfig::default(),
             pad_stop: false,
@@ -137,6 +166,7 @@ impl Core {
             measured_gap: None,
             last_press: f64::NEG_INFINITY,
             unanswered: None,
+            camera_reset: None,
             events: Vec::new(),
             last_step_text: None,
             panel_camera: None,
@@ -145,9 +175,12 @@ impl Core {
             say_pending: None,
             refusal_file: None,
             refusals: Vec::new(),
+            job_by: "you",
+            next_by: None,
             late: None,
             vote_start: None,
             role_wait: None,
+            role_vote: None,
         }
     }
 
@@ -215,15 +248,43 @@ impl Core {
         let warned = self.near_limit.map(|n| n.joint);
         let near =
             near.filter(|n| n.margin < self.settings.limit_warn + if warned == Some(n.joint) { 1.0 } else { 0.0 });
-        if let Some(n) = near.filter(|n| warned != Some(n.joint)) {
+        // Past a limit, the beyond watch says so.
+        if let Some(n) = near.filter(|n| warned != Some(n.joint) && n.margin >= 0.0) {
             self.log(Level::Warn, format!("{}.", n.text()));
         }
         self.near_limit = near;
+        if let Some(pose) = self.obs.pose.filter(|_| s.reachable()) {
+            self.look_beyond(&pose, &s.q);
+        }
+    }
+
+    /// Keep where the robot goes past the model's limits.
+    fn look_beyond(&mut self, pose: &crate::common::Pose, q: &Joints) {
+        use crate::beyond::Seen;
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        match self.beyond.look(wall, pose, q) {
+            Seen::Within | Seen::Going => {}
+            Seen::Began(what) => self.log(
+                Level::Warn,
+                format!(
+                    "The robot is past the model's limits: {what}. The twin follows it there; the furthest place is kept."
+                ),
+            ),
+            Seen::Ended(e) => {
+                let file = self.refusal_file.as_ref().and_then(|p| p.parent()).map(|d| d.join(crate::beyond::FILE));
+                let kept = match file.as_ref().map(|f| crate::beyond::append(f, &e)) {
+                    Some(Ok(())) => format!(" Kept in {}.", file.expect("matched").display()),
+                    Some(Err(err)) => format!(" Could not keep it: {err}."),
+                    None => String::new(),
+                };
+                self.log(Level::Info, format!("Back within the model's limits. Furthest: {}.{kept}", e.what));
+            }
+        }
     }
 
     fn watch(&self) -> Option<(Watch, Feed)> {
         /// The most whole pictures a second.
-        const WHOLE_FPS: f64 = 15.0;
+        const WHOLE_FPS: f64 = 30.0;
         let (s, feed) = self.discord.as_ref()?;
         let tool = self.tool_whole_until.is_some_and(|t| Instant::now() < t);
         let whole = self.whole_picture || tool || s.table.is_none();
@@ -242,22 +303,78 @@ impl Core {
     }
 
     /// The plugin says that this account does not have the Stream Controller role. It comes from the vote.
-    fn role_missing(&self) -> bool {
+    pub fn role_missing(&self) -> bool {
         self.sim.is_none() && self.plugin.as_ref().is_some_and(|p| p.role == "no")
     }
 
     /// Where Go would vote to get the role: the stream being read, or else a stream on the robot's server.
-    fn vote_stream(&self) -> Option<String> {
-        if !self.settings.vote_on_go || self.sim.is_some() {
-            return None;
-        }
+    fn robot_vote_stream(&self) -> Option<String> {
         let reading = self.discord.as_ref().map(|(s, _)| s.key.clone()).filter(|k| votes::on_robot_server(k));
         let any = || self.plugin.as_ref()?.streams.iter().map(|s| s.key.clone()).find(|k| votes::on_robot_server(k));
         reading.or_else(any)
     }
 
+    fn vote_stream(&self) -> Option<String> {
+        (self.settings.vote_on_go && self.sim.is_none()).then(|| self.robot_vote_stream()).flatten()
+    }
+
+    /// Why the window-bar vote cannot be sent.
+    pub fn role_vote_blocker(&self) -> Option<&'static str> {
+        if !self.role_missing() {
+            return Some("Your Discord account does not currently lack the Stream Controller role.");
+        }
+        if let Some(vote) = self.role_vote {
+            return Some(if vote.acknowledged {
+                "The vote was sent; waiting for the Stream Controller role update."
+            } else {
+                "Waiting for the Discord plugin to answer the vote."
+            });
+        }
+        if self.vote_pending.is_some() || self.role_wait.is_some() {
+            return Some("A vote for a move is already in progress.");
+        }
+        if self.bridge.is_none() {
+            return Some("The Discord plugin is not connected.");
+        }
+        if self.robot_vote_stream().is_none() {
+            return Some("No voice channel on the robot's server is available to vote in.");
+        }
+        None
+    }
+
+    /// Vote for the logged-in Discord account to get the Stream Controller role, without starting a move.
+    pub fn vote_for_role(&mut self, now: f64) {
+        if let Some(why) = self.role_vote_blocker() {
+            self.log(Level::Warn, why);
+            return;
+        }
+        let Some(stream) = self.robot_vote_stream() else {
+            self.log(Level::Warn, "The vote was not sent: no voice channel on the robot's server is available.");
+            return;
+        };
+        let sent = self.bridge.as_ref().ok_or("the Discord plugin is not connected").and_then(|b| b.vote(&stream));
+        match sent {
+            Ok(()) => {
+                self.role_vote = Some(RoleVote { sent_at: now, acknowledged: false });
+                self.vote_ask = None;
+                self.guide.banner = ("Voting…".into(), "sending /vote for the Stream Controller role".into());
+                self.log(Level::Info, "Voting for yourself with /vote to get the Stream Controller role.");
+            }
+            Err(why) => self.role_vote_failed(why),
+        }
+    }
+
+    fn role_vote_failed(&mut self, why: &str) {
+        self.role_vote = None;
+        self.guide.banner = ("Vote not sent".into(), format!("The vote was not sent: {why}"));
+        self.log(Level::Warn, format!("The vote was not sent: {why}"));
+    }
+
     /// Why "Press for me" and the controller's Go cannot start a move. Without the role, Go may still vote for it.
     pub fn go_blocker(&self) -> Option<&'static str> {
+        if self.role_vote.is_some() {
+            return Some("A vote for the Stream Controller role is already in progress.");
+        }
         if self.role_missing() {
             if self.vote_stream().is_none() {
                 return Some(if self.settings.vote_on_go {
@@ -311,7 +428,11 @@ impl Core {
     /// "Press for me" and the controller's Go. Without the Stream Controller role, the first one only asks; the second
     /// one votes for you, and the move starts once you have the role. With the role, it never votes.
     pub fn go(&mut self, target: Target, now: f64) {
-        if self.vote_pending.is_some() || self.vote_start.is_some() || self.role_wait.is_some() {
+        if self.vote_pending.is_some()
+            || self.vote_start.is_some()
+            || self.role_wait.is_some()
+            || self.role_vote.is_some()
+        {
             return self.log(Level::Warn, "Already voting; the move starts in a moment.");
         }
         if let Some(why) = self.go_blocker() {
@@ -376,6 +497,9 @@ impl Core {
 
     /// Why the app cannot press panel buttons itself right now, if it cannot.
     pub fn press_blocker(&self) -> Option<&'static str> {
+        if self.camera_reset_running() {
+            return Some("The camera is being reset for calibration.");
+        }
         if self.gap_test.is_some() {
             return Some("The time between presses is being measured. Stop that first.");
         }
@@ -394,10 +518,13 @@ impl Core {
     }
 
     pub fn start_job(&mut self, target: Target, mode: Mode) {
+        // Asked for this move, whether it starts or not.
+        let by = self.next_by.take().unwrap_or("you");
         let why = if mode == Mode::Auto { self.press_blocker() } else { self.role_blocker() };
         if let Some(why) = why {
             return self.log(Level::Warn, why);
         }
+        self.job_by = by;
         let actions = self.guide.start(target, mode, &self.obs, &self.settings, clock());
         self.run(actions);
     }
@@ -416,6 +543,10 @@ impl Core {
 
     /// Stop the job and press the panel's Abort button.
     pub fn abort(&mut self) {
+        if let Some(reset) = self.camera_reset.as_mut().filter(|reset| reset.result.is_none()) {
+            reset.awaiting = None;
+            reset.result = Some(Err("the camera reset was interrupted by Abort".into()));
+        }
         self.forget_vote();
         if let Some(t) = &mut self.gap_test {
             t.cancel("Abort");
@@ -453,6 +584,39 @@ impl Core {
         }
     }
 
+    /// Begin the repeatable camera reset used before automatic calibration.
+    pub fn start_camera_reset_sequence(&mut self, now: f64) -> Result<(), &'static str> {
+        if self.camera_reset.is_some() {
+            return Err("a camera reset sequence is already running");
+        }
+        if self.guide.active() {
+            return Err("a move is already running");
+        }
+        if let Some(why) = self.press_blocker() {
+            return Err(why);
+        }
+        if self.unanswered.is_some_and(|t| now - t <= PRESS_REPLY_TIMEOUT) {
+            return Err("waiting for the last panel press to finish");
+        }
+        self.camera_reset = Some(CameraReset { next: 0, awaiting: None, sent_at: 0.0, next_at: now, result: None });
+        self.log(Level::Info, "Resetting the camera for calibration: reset, move left and up, then reset again.");
+        Ok(())
+    }
+
+    pub fn camera_reset_running(&self) -> bool {
+        self.camera_reset.as_ref().is_some_and(|reset| reset.result.is_none())
+    }
+
+    pub fn take_camera_reset_result(&mut self) -> Option<Result<(), String>> {
+        let result = self.camera_reset.as_mut()?.result.take()?;
+        self.camera_reset = None;
+        Some(result)
+    }
+
+    pub fn cancel_camera_reset_sequence(&mut self) {
+        self.camera_reset = None;
+    }
+
     pub fn set_pad_config(&mut self, cfg: &PadConfig) {
         if self.pad_cfg != *cfg {
             self.pad_cfg = cfg.clone();
@@ -483,7 +647,17 @@ impl Core {
                 Some(why) => why,
                 None => {
                     self.pad_stop = true;
-                    return self.go(*t, now);
+                    self.next_by = Some("the controller");
+                    self.go(*t, now);
+                    // Not started and not waiting for a vote: the next move is somebody else's to name.
+                    if !self.guide.active()
+                        && self.vote_pending.is_none()
+                        && self.vote_start.is_none()
+                        && self.role_wait.is_none()
+                    {
+                        self.next_by = None;
+                    }
+                    return;
                 }
             },
         };
@@ -571,6 +745,7 @@ impl Core {
             sim.press(button);
             self.was_pressed(button, self.last_press);
             self.events.push(Event::PressResult { button: button.into(), error: None });
+            self.camera_reset_press_result(button, None, self.last_press);
             None
         } else if let Some(b) = &self.bridge {
             let error = b.press(button).err();
@@ -580,8 +755,49 @@ impl Core {
             Some("the Discord connection is not running")
         };
         if let Some(e) = error {
+            self.camera_reset_press_result(button, Some(e), self.last_press);
             self.press_failed(button, e);
             self.events.push(Event::PressResult { button: button.into(), error: Some(e.into()) });
+        }
+    }
+
+    fn camera_reset_press_result(&mut self, button: &str, error: Option<&str>, now: f64) {
+        let Some(reset) = self.camera_reset.as_mut().filter(|reset| reset.awaiting == Some(button)) else { return };
+        reset.awaiting = None;
+        if let Some(error) = error {
+            reset.result = Some(Err(format!("{button} was not accepted: {error}")));
+        } else {
+            reset.next += 1;
+            reset.next_at =
+                now + if reset.next == CALIBRATION_CAMERA_RESET.len() { CAMERA_RESET_SETTLE } else { CAMERA_RESET_GAP };
+        }
+    }
+
+    fn camera_reset_tick(&mut self, now: f64) {
+        let (action, complete_now) = {
+            let Some(reset) = self.camera_reset.as_mut().filter(|reset| reset.result.is_none()) else { return };
+            if let Some(button) = reset.awaiting
+                && now - reset.sent_at > PRESS_REPLY_TIMEOUT
+            {
+                reset.awaiting = None;
+                reset.result = Some(Err(format!("the Discord plugin did not answer the {button} press")));
+                (None, false)
+            } else if reset.awaiting.is_some() || now < reset.next_at {
+                (None, false)
+            } else if reset.next == CALIBRATION_CAMERA_RESET.len() {
+                reset.result = Some(Ok(()));
+                (None, true)
+            } else {
+                let button = CALIBRATION_CAMERA_RESET[reset.next];
+                reset.awaiting = Some(button);
+                reset.sent_at = now;
+                (Some(button), false)
+            }
+        };
+        if let Some(button) = action {
+            self.send(button);
+        } else if complete_now {
+            self.log(Level::Good, "The camera has settled in its reset position.");
         }
     }
 
@@ -655,6 +871,9 @@ impl Core {
     /// Keep refusals in `path`, and show the newest of those already there.
     pub fn keep_refusals_in(&mut self, path: std::path::PathBuf) {
         self.refusals = crate::refusals::recent(&path, 200);
+        if let Some(dir) = path.parent() {
+            self.beyond.lines = crate::refusals::recent(&dir.join(crate::beyond::FILE), 100);
+        }
         self.refusal_file = Some(path);
     }
 
@@ -703,6 +922,15 @@ impl Core {
             BridgeEvent::Disconnected => {
                 self.plugin = None;
                 self.unanswered = None;
+                if self.role_vote.is_some() {
+                    self.role_vote_failed("the Discord plugin disconnected");
+                }
+                if self.camera_reset_running() {
+                    if let Some(reset) = &mut self.camera_reset {
+                        reset.awaiting = None;
+                        reset.result = Some(Err("the Discord plugin disconnected during the camera reset".into()));
+                    }
+                }
                 self.pad_stop = true;
                 self.obs.step = None;
                 self.last_step_text = None;
@@ -723,6 +951,11 @@ impl Core {
                 }
                 self.obs.step = level.map(|l| (l, now));
                 self.plugin = Some(s);
+                if self.role_vote.is_some() && self.plugin.as_ref().is_some_and(|p| p.role == "yes") {
+                    self.role_vote = None;
+                    self.log(Level::Good, "You have the Stream Controller role now.");
+                    self.guide.banner = ("Role found".into(), "the Stream Controller role is available now".into());
+                }
                 // The role can be taken away in the middle of a job.
                 if let Some(why) = self.role_blocker().filter(|_| self.guide.active()) {
                     let a = self.guide.cancel(why);
@@ -744,6 +977,23 @@ impl Core {
                         }
                         Some(e) => self.vote_failed(&e),
                     }
+                } else if let Some(mut vote) = self.role_vote.take() {
+                    match error {
+                        None if !self.plugin.as_ref().is_some_and(|p| p.role == "yes") => {
+                            vote.sent_at = now;
+                            vote.acknowledged = true;
+                            self.role_vote = Some(vote);
+                            self.log(Level::Good, "Voted for yourself. Waiting for the Stream Controller role.");
+                            self.guide.banner =
+                                ("Voted".into(), "waiting for the Stream Controller role; no move was started".into());
+                        }
+                        None => {
+                            self.log(Level::Good, "You have the Stream Controller role now.");
+                            self.guide.banner =
+                                ("Role found".into(), "the Stream Controller role is available now".into());
+                        }
+                        Some(e) => self.role_vote_failed(&e),
+                    }
                 }
             }
             BridgeEvent::SayResult(error) => {
@@ -762,6 +1012,7 @@ impl Core {
             }
             BridgeEvent::PressResult { button, error } => {
                 self.unanswered = None;
+                self.camera_reset_press_result(&button, error.as_deref(), now);
                 if let Some(e) = &error {
                     self.press_failed(&button, e);
                 } else {
@@ -785,6 +1036,7 @@ impl Core {
         for e in self.bridge.as_ref().map(Bridge::poll).unwrap_or_default() {
             self.bridge_event(e, now);
         }
+        self.camera_reset_tick(now);
         if let Some((channel, _, _)) = self.say_pending.take_if(|(_, _, t)| now - *t > VOTE_REPLY_TIMEOUT) {
             let why = "the Discord plugin did not answer. Update the plugin, and turn on sending chat in its settings";
             self.log(Level::Warn, format!("Not sent to #{channel}: {why}"));
@@ -792,6 +1044,16 @@ impl Core {
         if self.vote_pending.is_some_and(|(_, t)| now - t > VOTE_REPLY_TIMEOUT) {
             self.vote_pending = None;
             self.vote_failed("the Discord plugin did not answer. If this stays, update the plugin");
+        }
+        if let Some(vote) = self.role_vote {
+            if !vote.acknowledged && now - vote.sent_at > VOTE_REPLY_TIMEOUT {
+                self.role_vote_failed("the Discord plugin did not answer");
+            } else if vote.acknowledged && now - vote.sent_at > VOTE_ROLE_TIMEOUT {
+                self.role_vote = None;
+                let why = "The vote finished, but the Stream Controller role has not been granted. You can try again.";
+                self.guide.banner = ("Role not granted".into(), why.into());
+                self.log(Level::Warn, why);
+            }
         }
         if let Some((target, _)) = self.vote_start.filter(|(_, t)| now >= *t) {
             self.vote_start = None;
@@ -895,7 +1157,7 @@ impl Core {
         let title = red.as_ref().map(|(t, _)| t.clone());
         if title != self.red_notified {
             if let Some((t, d)) = &red {
-                crate::notify::send(t, d, true);
+                crate::notify::alarm(t, d, self.settings.alarm_sound);
                 // A move logs it itself.
                 if t == "The read-out was lost" && !self.guide.active() {
                     self.log(
@@ -971,7 +1233,7 @@ pub fn spawn(core: &SharedCore, bank: &Arc<Mutex<DigitBank>>, repaint: impl Fn()
         loop {
             let pose = c.lock().unwrap().obs.pose;
             if let Some(p) = pose.filter(|_| pose != solved) {
-                let s = solve_ik(&pose_to_target(&p), previous.as_ref());
+                let s = solve_seen(&pose_to_target(&p), previous.as_ref());
                 (solved, previous) = (pose, Some(s.q));
                 c.lock().unwrap().set_live(s);
                 repaint();
@@ -985,6 +1247,99 @@ pub fn spawn(core: &SharedCore, bank: &Arc<Mutex<DigitBank>>, repaint: impl Fn()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_picture_watch_can_request_thirty_fps() {
+        let mut core = Core::new(Settings::default(), 3);
+        core.settings.ocr_fps = 30.0;
+        core.whole_picture = true;
+        let (_, feed) = Capture::discord();
+        core.discord = Some((
+            crate::config::DiscordStream {
+                table: Some(Region { left: 0, top: 0, width: 1, height: 1 }),
+                ..Default::default()
+            },
+            feed,
+        ));
+
+        assert_eq!(core.watch().expect("Discord stream is watched").0.fps, 30.0);
+    }
+
+    #[test]
+    fn camera_reset_sequence_moves_before_calibration_can_continue() {
+        assert_eq!(CALIBRATION_CAMERA_RESET, ["Reset Camera", "Cam Left", "Cam Up", "Reset Camera"]);
+        let mut core = Core::new(Settings::default(), 3);
+        core.sim = Some(Sim::new([60.0, 0.0, -18.0, 180.0, -3.0, 0.0], 3));
+        let mut now = clock();
+        core.start_camera_reset_sequence(now).expect("simulation can press the camera controls");
+
+        for expected in 1..=CALIBRATION_CAMERA_RESET.len() {
+            core.tick(now);
+            let reset = core.camera_reset.as_ref().expect("sequence still active");
+            assert_eq!(reset.next, expected);
+            assert!(reset.result.is_none());
+            now = reset.next_at + 0.01;
+        }
+
+        core.tick(now);
+        assert_eq!(core.take_camera_reset_result(), Some(Ok(())));
+        assert!(!core.camera_reset_running());
+    }
+
+    #[test]
+    fn a_failed_camera_reset_press_stops_the_sequence() {
+        let mut core = Core::new(Settings::default(), 3);
+        core.sim = Some(Sim::new([60.0, 0.0, -18.0, 180.0, -3.0, 0.0], 3));
+        let now = clock();
+        core.start_camera_reset_sequence(now).expect("simulation can press the camera controls");
+        core.camera_reset.as_mut().unwrap().awaiting = Some("Cam Left");
+
+        core.camera_reset_press_result("Cam Left", Some("button not accepted"), now);
+
+        assert_eq!(core.take_camera_reset_result(), Some(Err("Cam Left was not accepted: button not accepted".into())));
+    }
+
+    #[test]
+    fn abort_stops_remaining_camera_reset_commands() {
+        let mut core = Core::new(Settings::default(), 3);
+        core.sim = Some(Sim::new([60.0, 0.0, -18.0, 180.0, -3.0, 0.0], 3));
+        core.start_camera_reset_sequence(clock()).expect("simulation can press the camera controls");
+        core.tick(clock());
+
+        core.abort();
+
+        assert_eq!(core.take_camera_reset_result(), Some(Err("the camera reset was interrupted by Abort".into())));
+    }
+
+    #[test]
+    fn a_missing_role_can_find_a_robot_server_stream_without_auto_vote() {
+        let mut core = Core::new(Settings::default(), 3);
+        let stream = format!("guild:{}:voice:stream", votes::ROBOT_GUILD);
+        core.plugin = Some(Status {
+            role: "no".into(),
+            can_press: true,
+            streams: vec![crate::bridge::StreamInfo { key: stream.clone(), ..Default::default() }],
+            ..Default::default()
+        });
+        assert!(core.role_missing());
+        assert_eq!(core.robot_vote_stream(), Some(stream));
+        assert_eq!(core.role_vote_blocker(), Some("The Discord plugin is not connected."));
+        assert!(core.go_blocker().is_some(), "automatic Go voting remains independently disabled");
+    }
+
+    #[test]
+    fn a_standalone_vote_waits_for_the_role_without_starting_a_move() {
+        let mut core = Core::new(Settings::default(), 3);
+        core.plugin = Some(Status { role: "no".into(), ..Default::default() });
+        core.role_vote = Some(RoleVote { sent_at: 1.0, acknowledged: false });
+
+        core.bridge_event(BridgeEvent::VoteResult(None), 2.0);
+
+        assert!(core.role_vote.is_some_and(|vote| vote.acknowledged));
+        assert!(core.vote_pending.is_none());
+        assert!(core.role_wait.is_none());
+        assert_eq!(core.guide.banner.0, "Voted");
+    }
 
     /// With no job running, the app's own presses count as clicks, which keeps the step size up to date. Not while the
     /// time between presses is measured: that would stop it, as if the user had pressed.

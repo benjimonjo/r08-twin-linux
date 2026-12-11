@@ -146,25 +146,52 @@ enum Pick {
 
 /// An object being recorded.
 /// The base's corners being placed on the picture, for camera `cam` (0..1 across, down), and the one being dragged.
+/// A route played on the twin before it is run: which, from where, and how far into it.
+struct RoutePreview {
+    route: String,
+    /// The route's stops, where it starts (the robot's pose when the preview was asked for), the panel's step size
+    /// and the settings: what the answer is for.
+    of: (Vec<Pose>, Option<Pose>, usize, Settings),
+    done: Option<routes::Preview>,
+    job: Option<Receiver<routes::Preview>>,
+    t: f64,
+    playing: bool,
+    speed: f64,
+}
+
+/// What undo and redo take back: the waypoints, the routes and the mapped objects.
+type Edited = (Vec<Waypoint>, Vec<Route>, Vec<Object>);
+
 struct BaseDraw {
     cam: usize,
     corners: Vec<[f64; 2]>,
     held: Option<usize>,
+    outline: bool,
+    plate: bool,
+    tracing: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PlateCornerCapture {
+    cam: usize,
+    first: Option<([f64; 3], usize)>,
 }
 
 struct CameraJobResult {
     tried: camera::ArmTry,
     detail: String,
+    points: Option<Vec<camera::Point>>,
 }
 
 /// How near a corner a press picks it up to move it (screen pixels).
 const PICK_PX: f32 = 12.0;
 /// How far the picture zooms in at most.
 const MOST_ZOOM: f32 = 12.0;
+const TRACE_SPACING_PX: f32 = 4.0;
+const MAX_BASE_OUTLINE_POINTS: usize = 128;
 
-/// The base's corners that show, in order along it, whatever order they were placed in: four go round, two or three
-/// from left to right, as a camera sees the corners of one or two sides of a box. None with fewer than two, or two on
-/// top of each other.
+/// The base's corners that show, in order along it, whatever order they were placed in. None with fewer than two, or
+/// two on top of each other.
 fn ordered_corners(c: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
     let n = c.len();
     let apart = (0..n).all(|i| (i + 1..n).all(|j| (c[i][0] - c[j][0]).hypot(c[i][1] - c[j][1]) > 1e-4));
@@ -172,14 +199,72 @@ fn ordered_corners(c: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
         return None;
     }
     let mut sorted = c.to_vec();
-    if n == 4 {
-        let mid = [c.iter().map(|p| p[0]).sum::<f64>() / 4.0, c.iter().map(|p| p[1]).sum::<f64>() / 4.0];
+    if n >= 3 {
+        let mid = [c.iter().map(|p| p[0]).sum::<f64>() / n as f64, c.iter().map(|p| p[1]).sum::<f64>() / n as f64];
         let angle = |a: &[f64; 2]| (a[1] - mid[1]).atan2(a[0] - mid[0]);
         sorted.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
     } else {
         sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
     }
     Some(sorted)
+}
+
+fn ordered_outline(points: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
+    if !(5..=MAX_BASE_OUTLINE_POINTS).contains(&points.len()) {
+        return None;
+    }
+    let mut outline = Vec::with_capacity(points.len());
+    for &point in points {
+        if outline.last().is_none_or(|last: &[f64; 2]| (point[0] - last[0]).hypot(point[1] - last[1]) > 1e-4) {
+            outline.push(point);
+        }
+    }
+    if outline.len() > 1 {
+        let (first, last) = (outline[0], *outline.last()?);
+        if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-4 {
+            outline.pop();
+        }
+    }
+    if outline.len() < 5 {
+        return None;
+    }
+    let area = (0..outline.len())
+        .map(|i| {
+            let a = outline[i];
+            let b = outline[(i + 1) % outline.len()];
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f64>()
+        .abs()
+        * 0.5;
+    (area > 1e-5).then_some(outline)
+}
+
+fn ordered_plate(points: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
+    if points.len() != 4 || points.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let turns: [f64; 4] = std::array::from_fn(|i| {
+        let a = points[i];
+        let b = points[(i + 1) % 4];
+        let c = points[(i + 2) % 4];
+        (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+    });
+    let convex = turns.iter().all(|v| *v > 1e-6) || turns.iter().all(|v| *v < -1e-6);
+    convex.then(|| points.try_into().ok()).flatten()
+}
+
+fn closest_plate_corner(at: [f64; 2], plate: &[[f64; 2]; 4], aspect: f64) -> usize {
+    let mut closest = 0;
+    let mut distance = f64::INFINITY;
+    for (i, corner) in plate.iter().enumerate() {
+        let candidate = ((at[0] - corner[0]) * aspect).hypot(at[1] - corner[1]);
+        if candidate < distance {
+            closest = i;
+            distance = candidate;
+        }
+    }
+    closest
 }
 
 struct Draft {
@@ -352,11 +437,35 @@ pub struct App {
     cam_sel: Option<usize>,
     cam_name: String,
     cam_clicking: bool,
+    plate_corner_capture: Option<PlateCornerCapture>,
     /// The base being drawn round on the picture.
     base_draw: Option<BaseDraw>,
     /// How far the picture on the Setup tab is zoomed in (1 is all of it), and which part of it is in the middle.
     view_zoom: f32,
     view_mid: egui::Vec2,
+    /// Undo and redo for the waypoints, routes and mapped objects.
+    history: crate::undo::History<Edited>,
+    /// How well each camera lined up the twin with the arm at the last pose it stood still at: the share of the arm
+    /// near yellow, when, and at how many poses in a row it was low.
+    alignment: std::collections::HashMap<String, (f64, Instant, u32)>,
+    /// A whole picture is wanted to look at the arm standing still.
+    want_look: bool,
+    /// Clicks on the spike's tip to check the cameras with, which do not change them.
+    tip_checks: Vec<camera::TipSighting>,
+    /// The last look for the tool plate's bolts and rim: the camera's name, the picture's size, and what was found.
+    bolts: Option<(String, [usize; 2], crate::flange::Finding, crate::flange::Rim)>,
+    /// The next click on the picture is one of those.
+    tip_check_click: bool,
+    /// The route being played on the twin, if one is.
+    preview: Option<RoutePreview>,
+    /// The robot's moves, as seen on the stream.
+    moves: crate::moves::Watch,
+    /// A move from those played again on the twin: which (when it began), how far into it, and whether it plays.
+    replay: Option<(u64, f64, bool)>,
+    /// The list of keys and mouse actions is open.
+    help_open: bool,
+    /// Moving about with the keyboard: the focused control is outlined, until the mouse is used.
+    keyboard_nav: bool,
     /// The picture's view, small and grey, to know which camera shows it.
     view_thumb: Vec<u8>,
     /// Points on the robot's surface, to draw it on the picture: part, and where in its frame.
@@ -395,14 +504,14 @@ pub struct App {
     title: String,
     /// A camera being made better from them: its name, its clicks then, and the answer.
     arm_job: Option<(String, Vec<camera::Point>, usize, Receiver<CameraJobResult>)>,
-    /// Calibrating this camera automatically: Reset Camera was pressed then and the tour starts after it; the tour's
-    /// pictures work it out from the start; the job running is the one that works it out.
+    /// Calibrating this camera automatically in its reset view; the tour's pictures work it out from the start; the job
+    /// running is the one that works it out.
     auto_cal: Option<String>,
+    camera_reset_wait: bool,
     /// A camera whose lens was just set or forgotten: worked out again from its pictures, if they are still there.
     lens_set: Option<usize>,
     /// The lens of the camera whose zoom is being edited, as it was when the edit began.
     lens_before: Option<(usize, Option<f64>)>,
-    auto_reset: Option<Instant>,
     auto_job: bool,
     /// The zoom of a camera that is calibrated before it is set up, if known.
     new_cam_zoom: Option<f64>,
@@ -491,6 +600,7 @@ impl App {
             }
         };
 
+        cc.egui_ctx.set_zoom_factor(ui_scale(cfg.settings.ui_scale));
         let mut core = Core::new(cfg.settings.clone(), cfg.level);
         if let Some(d) = &dir {
             core.keep_refusals_in(d.join(crate::refusals::FILE));
@@ -538,6 +648,7 @@ impl App {
         {
             core.lock().unwrap().log(Level::Warn, format!("AI tools cannot reach the app: {e}"));
         }
+        let history = crate::undo::History::new((cfg.waypoints.clone(), cfg.routes.clone(), cfg.objects.clone()));
         Ok(Self {
             core,
             bank,
@@ -597,9 +708,21 @@ impl App {
             cam_sel: None,
             cam_name: String::new(),
             cam_clicking: false,
+            plate_corner_capture: None,
             base_draw: None,
             view_zoom: 1.0,
             view_mid: vec2(0.5, 0.5),
+            help_open: false,
+            keyboard_nav: false,
+            preview: None,
+            moves: Default::default(),
+            replay: None,
+            alignment: Default::default(),
+            want_look: false,
+            tip_checks: Vec::new(),
+            bolts: None,
+            tip_check_click: false,
+            history,
             view_thumb: Vec::new(),
             cam_dots: Vec::new(),
             cam_mark: camera::Mark::Tip,
@@ -622,9 +745,9 @@ impl App {
             title: String::new(),
             arm_job: None,
             auto_cal: None,
+            camera_reset_wait: false,
             lens_set: None,
             lens_before: None,
-            auto_reset: None,
             auto_job: false,
             new_cam_zoom: None,
             auto_progress: Arc::default(),
@@ -1338,6 +1461,9 @@ impl App {
 
     fn viewport(&mut self, ui: &mut Ui, core: &Core, raw_pose: Option<Pose>, picture: Option<Arc<Frame>>) {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Image, true, "The robot in 3D: drag to turn, scroll to zoom")
+        });
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, Color32::from_rgb(0x12, 0x15, 0x1a));
         // On a camera: its picture, and the twin over it as that camera sees it.
@@ -1410,22 +1536,27 @@ impl App {
             self.joints_to_fields(core);
         }
         let mut objects = Vec::new();
-        for (i, o) in self.cfg.objects.iter().enumerate() {
+        let show_objects = picture.is_none() || self.cfg.settings.overlay_objects;
+        for (i, o) in self.cfg.objects.iter().enumerate().filter(|_| show_objects) {
             model::object_mesh(o, self.selected == Some(i), &mut objects);
         }
         let ghost_color = if self.ghost.as_ref().is_some_and(|g| g.1.reachable()) { GREEN } else { AMBER };
         let scene = Scene {
             view: view.clone(),
             joints: self.q_vis,
-            ghost: self
-                .ghost
-                .as_ref()
-                .map(|(_, s)| (s.q, [ghost_color.r(), ghost_color.g(), ghost_color.b()].map(|c| c as f32 / 255.0))),
+            // The route played, if it is; else the target.
+            ghost: self.preview_joints().map(|q| (q, [0.35, 0.6, 1.0])).or_else(|| {
+                self.ghost
+                    .as_ref()
+                    .map(|(_, s)| (s.q, [ghost_color.r(), ghost_color.g(), ghost_color.b()].map(|c| c as f32 / 255.0)))
+            }),
             objects,
             sheet: self.sheet.clone(),
             axes: self.cfg.settings.show_axes,
             reach: self.cfg.settings.show_reach,
             see_through: picture.is_some(),
+            twin_alpha: self.cfg.settings.overlay_alpha,
+            robot: picture.is_none() || self.cfg.settings.overlay_robot,
         };
         if let Some(r) = self.renderer.clone() {
             p.add(egui::PaintCallback {
@@ -1438,6 +1569,27 @@ impl App {
 
         let at = |v: &nalgebra::Vector3<f64>| view.project(v).map(|[x, y]| vrect.min + vec2(x, y));
         let small = FontId::proportional(12.0);
+        if self.cfg.settings.show_axes {
+            // Each axis by its letter too, not by its colour alone.
+            let tip = k::forward(&self.q_vis).tip;
+            for (k, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                let mut end = tip;
+                end[k] += model::AXIS_LENGTH * 1.12;
+                if let Some(e) = at(&end) {
+                    let c = model::AXIS_COLORS[k];
+                    p.text(
+                        e,
+                        Align2::CENTER_CENTER,
+                        name,
+                        FontId::proportional(13.0),
+                        Color32::from_rgb(c[0], c[1], c[2]),
+                    );
+                }
+            }
+        }
+        if picture.is_some() && self.cfg.settings.overlay_base {
+            self.base_on_picture(&p, vrect);
+        }
         self.draw_handles(&p, &view, vrect, raw_pose, core.guide.active());
         if self.cfg.settings.show_trail {
             for w in self.trail.windows(2) {
@@ -1452,7 +1604,7 @@ impl App {
             }
         }
         let picking = self.run.as_ref().filter(|r| r.pick).map(|r| r.name.clone());
-        for (i, it) in self.cfg.items.iter().enumerate() {
+        for (i, it) in self.cfg.items.iter().enumerate().filter(|_| show_objects) {
             let lit = self.item_sel == Some(i) || picking.as_deref() == Some(it.name.as_str());
             let color = if lit { YELLOW } else { Color32::from_rgb(0xf0, 0x9a, 0x38) };
             let (a, b) = it.line();
@@ -1565,6 +1717,13 @@ impl App {
                      drag a joint's ring to turn it.",
                 );
                 if self.cfg.camera_view {
+                    ui.menu_button("Overlay", |ui| self.overlay_menu(ui)).response.on_hover_text(
+                        "What is drawn over the camera's picture, and how",
+                    );
+                    if let Some((text, low)) = self.shown_camera(&self.view_thumb).and_then(|i| self.alignment_text(i)) {
+                        let color = if low { AMBER } else { TEXT };
+                        ui.label(RichText::new(text).color(color).size(12.0).background_color(Color32::from_black_alpha(150)));
+                    }
                     return;
                 }
                 for (name, azim, elev) in Camera::PRESETS {
@@ -1586,6 +1745,169 @@ impl App {
                 );
             });
         });
+    }
+
+    /// Look at the waypoints, routes and objects for changes, and take Ctrl Z and Ctrl Shift Z (or Ctrl Y) for them.
+    /// Not while typing, where the text field takes them, nor while a route or move runs on them.
+    fn undo_keys(&mut self, ctx: &egui::Context, core: &mut Core, now: f64) {
+        let (undo, redo) = if ctx.egui_wants_keyboard_input() {
+            (false, false)
+        } else {
+            ctx.input_mut(|i| {
+                let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), redo)
+            })
+        };
+        self.undo_redo(core, undo, redo, now);
+    }
+
+    /// Undo or redo, if asked and it can be; then look for changes. Buttons and keys both come here.
+    fn undo_redo(&mut self, core: &mut Core, undo: bool, redo: bool, now: f64) {
+        if (undo || redo) && (self.run.is_some() || core.guide.active()) {
+            core.log(Level::Warn, "Not undone: a route or move is running. Stop it first.");
+        } else if undo || redo {
+            let back = if undo { self.history.undo() } else { self.history.redo() };
+            match back {
+                Some((w, r, o)) => {
+                    (self.cfg.waypoints, self.cfg.routes, self.cfg.objects) = (w, r, o);
+                    self.selected = self.selected.filter(|&i| i < self.cfg.objects.len());
+                    self.route_sel = self.route_sel.filter(|&i| i < self.cfg.routes.len());
+                    core.log(Level::Info, if undo { "Undone." } else { "Redone." });
+                }
+                None => core.log(Level::Info, if undo { "Nothing to undo." } else { "Nothing to redo." }),
+            }
+        }
+        let now_is = self.history.current();
+        let same = now_is.0 == self.cfg.waypoints && now_is.1 == self.cfg.routes && now_is.2 == self.cfg.objects;
+        if !same || self.history.pending() {
+            let it = (self.cfg.waypoints.clone(), self.cfg.routes.clone(), self.cfg.objects.clone());
+            self.history.look(&it, now);
+        }
+    }
+
+    /// F1 or ? opens the list of keys and mouse actions; it is also under the ? in the window bar.
+    fn keys_help(&mut self, ctx: &egui::Context) {
+        if !ctx.egui_wants_keyboard_input() {
+            let asked = ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F1)
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "?"))
+            });
+            if asked {
+                self.help_open = !self.help_open;
+            }
+        }
+        let mut open = self.help_open;
+        egui::Window::new("Keys and mouse").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let section = |ui: &mut Ui, title: &str, rows: &[(&str, &str)]| {
+                ui.label(RichText::new(title).strong());
+                egui::Grid::new(title).num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
+                    for (keys, what) in rows {
+                        ui.label(RichText::new(*keys).monospace().color(YELLOW));
+                        ui.label(*what);
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+            };
+            section(ui, "While a move runs", &[("Esc", "Abort the move"), ("Space", "Pause, or go on")]);
+            section(
+                ui,
+                "Anywhere",
+                &[
+                    ("Tab, Shift Tab", "Next or previous control; the one in use is outlined"),
+                    ("Enter, Space", "Press the outlined control"),
+                    ("Ctrl Z", "Undo a change to the waypoints, routes or objects"),
+                    ("Ctrl Shift Z, Ctrl Y", "Redo it"),
+                    ("Ctrl +, Ctrl −", "Bigger or smaller text and controls"),
+                    ("Ctrl 0", "Text and controls as the desktop sets them"),
+                    ("F1, ?", "This list"),
+                ],
+            );
+            section(
+                ui,
+                "3D view",
+                &[
+                    ("Drag", "Turn the view"),
+                    ("Shift drag, right drag", "Move the view"),
+                    ("Scroll", "Zoom"),
+                    ("Drag a ring", "Turn that joint (Joints on)"),
+                    ("Drag the tip", "Move the target across the floor (Drag tip on)"),
+                    ("Shift drag the tip", "Move the target up and down"),
+                ],
+            );
+            section(
+                ui,
+                "Camera picture (Setup tab)",
+                &[
+                    ("Click", "Mark a point or a corner"),
+                    ("Scroll, pinch", "Zoom in about the pointer"),
+                    ("Right drag", "Move about when zoomed in"),
+                    ("Middle click", "Back to the whole picture"),
+                ],
+            );
+            ui.label(RichText::new("The controller's buttons are on the Controller tab.").color(MUTED).size(12.0));
+        });
+        self.help_open = open;
+    }
+
+    /// Outline the focused control while moving about with the keyboard, so that it is plain which one keys act on.
+    fn focus_ring(&mut self, ctx: &egui::Context) {
+        let (keys, pointer) = ctx.input(|i| {
+            let keys = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Tab
+                            | egui::Key::ArrowUp
+                            | egui::Key::ArrowDown
+                            | egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            (keys, i.pointer.any_pressed())
+        });
+        if keys {
+            self.keyboard_nav = true;
+        }
+        if pointer {
+            self.keyboard_nav = false;
+        }
+        if self.keyboard_nav
+            && let Some(id) = ctx.memory(|m| m.focused())
+            && let Some(r) = ctx.read_response(id)
+        {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("focus-ring")));
+            painter.rect_stroke(r.rect.expand(2.0), 4.0, Stroke::new(2.0, YELLOW), egui::StrokeKind::Outside);
+        }
+    }
+
+    /// What is drawn over a camera's picture: here and on the Setup tab's picture alike.
+    fn overlay_menu(&mut self, ui: &mut Ui) {
+        let s = &mut self.cfg.settings;
+        ui.horizontal(|ui| {
+            ui.label("Twin");
+            let mut pct = (s.overlay_alpha * 100.0).round();
+            if ui.add(egui::Slider::new(&mut pct, 0.0..=95.0).step_by(5.0).suffix(" %")).changed() {
+                s.overlay_alpha = pct / 100.0;
+            }
+        })
+        .response
+        .on_hover_text("How opaque the twin is over the picture: lower to see the real robot through it");
+        ui.checkbox(&mut s.overlay_robot, "Robot");
+        ui.checkbox(&mut s.overlay_objects, "Objects and items");
+        ui.checkbox(&mut s.overlay_base, "Base outline").on_hover_text(
+            "Where the camera puts the robot's base. For a traced outline, pink points are the matched mesh locations \
+             and the links show their distance from the green trace.",
+        );
+        ui.checkbox(&mut s.show_axes, "Tip axes");
+        ui.checkbox(&mut s.show_trail, "Trail");
+        ui.separator();
+        ui.checkbox(&mut s.safe_colors, "Colour-blind-safe colours")
+            .on_hover_text("Orange and blue instead of green and pink where colours mean something on the picture");
     }
 
     // ---------------------------------------------------------------- tabs
@@ -1842,12 +2164,12 @@ impl App {
                     if ui.add_enabled(!running, egui::Button::new("Load")).clicked() {
                         self.set_fields(&w.pose.map(Some));
                     }
-                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                    if icon_button(ui, "×", "Delete").clicked() {
                         delete = Some(i);
                     }
                     if let Some(r) = route {
                         let tip = format!("Add to the route “{}”", self.cfg.routes[r].name);
-                        if ui.small_button("+").on_hover_text(tip).clicked() {
+                        if icon_button(ui, "+", &tip).clicked() {
                             self.cfg.routes[r].stops.push(w.name.clone());
                         }
                     }
@@ -1933,6 +2255,7 @@ impl App {
     /// Choose, make and run routes through the waypoints.
     fn routes(&mut self, ui: &mut Ui, core: &mut Core, running: bool) {
         let mut sel = self.route_sel.filter(|&i| i < self.cfg.routes.len());
+        let (mut undo, mut redo) = (false, false);
         ui.horizontal_wrapped(|ui| {
             ui.label("Route");
             let shown = sel.map_or("None", |i| self.cfg.routes[i].name.as_str()).to_owned();
@@ -1956,7 +2279,21 @@ impl App {
                 self.cfg.routes.remove(i);
                 sel = None;
             }
+            let free = self.run.is_none() && !running;
+            undo = ui
+                .add_enabled(free && self.history.can_undo(), egui::Button::new("Undo"))
+                .on_hover_text("Undo the last change to the waypoints, routes or objects (Ctrl Z)")
+                .clicked();
+            redo = ui
+                .add_enabled(free && self.history.can_redo(), egui::Button::new("Redo"))
+                .on_hover_text("Redo what was undone (Ctrl Shift Z)")
+                .clicked();
         });
+        if undo || redo {
+            self.route_sel = sel;
+            self.undo_redo(core, undo, redo, clock());
+            sel = self.route_sel;
+        }
         self.route_sel = sel;
         let Some(ri) = sel else {
             if self.cfg.routes.is_empty() {
@@ -1986,10 +2323,10 @@ impl App {
         for (j, name) in route.stops.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(run_at.is_none(), |ui| {
-                    if ui.small_button("×").on_hover_text("Remove this stop").clicked() {
+                    if icon_button(ui, "×", "Remove this stop").clicked() {
                         remove = Some(j);
                     }
-                    if ui.add_enabled(j > 0, egui::Button::new("▲").small()).on_hover_text("Earlier").clicked() {
+                    if icon_button_enabled(ui, j > 0, "▲", "Earlier").clicked() {
                         up = Some(j);
                     }
                 });
@@ -2064,10 +2401,208 @@ impl App {
                         .iter()
                         .map(|w| Step { label: format!("“{}”", w.name), pose: w.pose, follows: false })
                         .collect();
+                    self.preview = None;
                     self.start_run(core, route.name.clone(), false, steps);
+                }
+                if let Some(stops) = stops.as_ref().filter(|s| !s.is_empty()) {
+                    self.preview_ui(ui, core, &route.name, stops);
                 }
             }
         }
+    }
+
+    /// Play the route on the twin before running it: press by press, timed, with what to look out for on the way.
+    fn preview_ui(&mut self, ui: &mut Ui, core: &Core, route: &str, stops: &[Pose]) {
+        let showing = self.preview.as_ref().is_some_and(|p| p.route == route);
+        let button = ui.add(egui::Button::selectable(showing, "Preview")).on_hover_text(
+            "Play the route on the twin first, as it would be pressed from where the robot is now, with about how \
+             long it takes, and anything on the way to look out for",
+        );
+        if button.clicked() {
+            self.replay = None;
+            self.preview = if showing {
+                None
+            } else {
+                Some(RoutePreview {
+                    route: route.to_owned(),
+                    of: (vec![], core.obs.pose, 0, Settings::default()),
+                    done: None,
+                    job: None,
+                    t: 0.0,
+                    playing: true,
+                    speed: 4.0,
+                })
+            };
+        }
+        let Some(pv) = self.preview.as_mut().filter(|p| p.route == route) else { return };
+        let of = (stops.to_vec(), pv.of.1, core.guide.panel.level, core.settings.clone());
+        if let Some(done) = pv.job.as_ref().and_then(|r| r.try_recv().ok()) {
+            pv.job = None;
+            pv.done = Some(done);
+        }
+        if pv.of != of && pv.job.is_none() {
+            pv.of = of.clone();
+            let refused: Vec<(String, String, Pose)> =
+                core.refusals.iter().filter_map(|l| crate::refusals::parse(l)).collect();
+            let (tx, rx) = channel();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                _ = tx.send(routes::preview(of.1, &of.0, of.2, &of.3, &refused));
+                ctx.request_repaint();
+            });
+            pv.job = Some(rx);
+        }
+        let Some(done) = &pv.done else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Working the route out press by press…").color(MUTED).size(12.0));
+            });
+            return;
+        };
+        let clock_text = |t: f64| format!("{}:{:02}", (t / 60.0) as u64, (t % 60.0) as u64);
+        ui.horizontal_wrapped(|ui| {
+            let play = if pv.playing { "Pause" } else { "Play" };
+            if ui.button(play).clicked() {
+                if !pv.playing && pv.t >= done.total {
+                    pv.t = 0.0;
+                }
+                pv.playing = !pv.playing;
+            }
+            let slider = egui::Slider::new(&mut pv.t, 0.0..=done.total.max(0.1)).show_value(false);
+            if ui.add(slider).on_hover_text("Drag to any moment of the route").dragged() {
+                pv.playing = false;
+            }
+            ui.label(format!("{} of about {}", clock_text(pv.t), clock_text(done.total)));
+            egui::ComboBox::from_id_salt("preview-speed").width(56.0).selected_text(format!("{}×", pv.speed)).show_ui(
+                ui,
+                |ui| {
+                    for v in [1.0, 4.0, 16.0, 64.0] {
+                        ui.selectable_value(&mut pv.speed, v, format!("{v}×"));
+                    }
+                },
+            );
+        });
+        if let Some(m) = done.at(pv.t) {
+            ui.label(RichText::new(format!("Going to stop {} of {}", m.stop + 1, stops.len())).color(MUTED).size(12.0));
+        }
+        if done.warnings.is_empty() {
+            ui.label(RichText::new("Nothing on the way to look out for.").color(GREEN).size(12.0));
+        }
+        for (t, text) in &done.warnings {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button(clock_text(*t)).on_hover_text("Go to this moment").clicked() {
+                    (pv.t, pv.playing) = (*t, false);
+                }
+                ui.colored_label(AMBER, format!("⚠ {text}"));
+            });
+        }
+        ui.label(
+            RichText::new(
+                "About: the time is the robot's own, at its controller's speeds, without the stream's delay or votes.",
+            )
+            .color(MUTED)
+            .size(12.0),
+        );
+    }
+
+    /// The robot's moves, newest first, each to play again on the twin.
+    fn moves_list(&mut self, ui: &mut Ui, core: &Core) {
+        let title = format!("What the robot did ({})", self.moves.records.len());
+        egui::CollapsingHeader::new(title).id_salt("moves").show(ui, |ui| {
+            let file = core
+                .refusal_file
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map_or("Not kept after the app closes: the settings' folder is not usable.".to_owned(), |d| {
+                    format!("Each move is also kept in {}", d.join(crate::moves::FILE).display())
+                });
+            ui.label(RichText::new(file).color(MUTED).size(12.0));
+            if self.moves.records.is_empty() {
+                ui.label(RichText::new("No moves seen since the app started.").color(MUTED));
+            }
+            let mut play = None;
+            for r in self.moves.records.iter().rev().take(50) {
+                ui.horizontal_wrapped(|ui| {
+                    let playing = self.replay.is_some_and(|(k, _, _)| k == r.when);
+                    let text = if playing { "Stop" } else { "Replay" };
+                    let can = !r.path.is_empty();
+                    if ui
+                        .add_enabled(can, egui::Button::new(text).small())
+                        .on_hover_text("Play this move again on the twin, in blue")
+                        .clicked()
+                    {
+                        play = Some(if playing { None } else { Some(r.when) });
+                    }
+                    let moved: Vec<String> = (0..6)
+                        .filter_map(|k| {
+                            let d = if k < 3 { r.to[k] - r.from[k] } else { wrap180(r.to[k] - r.from[k]) };
+                            let shows = if k < 3 { d.abs() >= 0.05 } else { d.abs() >= 0.5 };
+                            shows.then(|| format!("{} {}", AXES[k], fmt_axis(k, d)))
+                        })
+                        .collect();
+                    ui.label(format!("{} · {:.0} s · by {}", date(r.when), r.secs, r.by));
+                    ui.label(RichText::new(moved.join(", ")).color(MUTED)).on_hover_text(r.line());
+                });
+            }
+            if let Some(p) = play {
+                self.preview = None;
+                self.replay = p.map(|when| (when, 0.0, true));
+            }
+        });
+    }
+
+    /// Keep each move the robot makes: who asked for it is whoever started the move going on, or nobody here.
+    fn watch_moves(&mut self, core: &mut Core, now: f64) {
+        let obs = &core.obs;
+        let moving = obs.fresh(now) && (obs.busy == Some(true) || now - obs.t_change < 1.0);
+        let job = core.guide.active();
+        let by = || {
+            if !job {
+                "somebody else on the stream, or by hand".to_owned()
+            } else if let Some(run) = &self.run {
+                format!("{} ({})", run.what(), core.job_by)
+            } else {
+                core.job_by.to_owned()
+            }
+        };
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let q = core.live.as_ref().map(|l| l.q);
+        let done = self.moves.look(now, wall, moving, job, obs.pose, q, by);
+        if let Some(r) = done
+            && let Some(dir) = core.refusal_file.as_ref().and_then(|p| p.parent())
+            && let Err(e) = crate::moves::append(&dir.join(crate::moves::FILE), &r)
+        {
+            core.log(Level::Warn, format!("The move could not be written down: {e}"));
+        }
+    }
+
+    /// Move the preview on by `dt` seconds of the window's time; true while it plays.
+    fn advance_preview(&mut self, dt: f64) -> bool {
+        if let Some((when, t, playing)) = &mut self.replay
+            && *playing
+        {
+            let secs = self.moves.records.iter().find(|r| r.when == *when).map_or(0.0, |r| r.secs);
+            *t = (*t + dt).min(secs);
+            *playing = *t < secs;
+            return true;
+        }
+        let Some(pv) = self.preview.as_mut().filter(|p| p.playing) else { return false };
+        let Some(total) = pv.done.as_ref().map(|d| d.total) else { return true };
+        pv.t = (pv.t + dt * pv.speed).min(total);
+        if pv.t >= total {
+            pv.playing = false;
+        }
+        true
+    }
+
+    /// The joints the preview, or a move played again, shows now, if one is shown.
+    fn preview_joints(&self) -> Option<Joints> {
+        if let Some((when, t, _)) = self.replay {
+            return self.moves.records.iter().find(|r| r.when == when)?.joints_at(t);
+        }
+        let pv = self.preview.as_ref().filter(|_| self.run.is_none())?;
+        let route_shown = self.route_sel.and_then(|i| self.cfg.routes.get(i)).is_some_and(|r| r.name == pv.route);
+        pv.done.as_ref().filter(|_| route_shown)?.at(pv.t)?.q
     }
 
     /// The joint-limit check of each leg, worked out in the background like [`Self::checked_plan`].
@@ -2407,7 +2942,7 @@ impl App {
             let mut delete = None;
             for (i, o) in self.cfg.objects.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                    if icon_button(ui, "×", "Delete").clicked() {
                         delete = Some(i);
                     }
                     if ui.selectable_label(self.selected == Some(i), o.summary()).clicked() {
@@ -2538,7 +3073,7 @@ impl App {
             let free = !running && self.run.is_none() && self.pick_job.is_none();
             for (i, it) in self.cfg.items.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                    if icon_button(ui, "×", "Delete").clicked() {
                         delete = Some(i);
                     }
                     if ui.add_enabled(free, egui::Button::new("Pick up")).clicked() {
@@ -3027,9 +3562,6 @@ impl App {
             };
             return Some((done, format!("{what} {} of {n}", (run.at + 1).min(n))));
         }
-        if self.auto_reset.is_some() {
-            return Some((0.0, "Calibrating: resetting the camera".into()));
-        }
         if let Some(t) = &core.gap_test {
             return Some((t.progress(), "Measuring press times".into()));
         }
@@ -3041,14 +3573,32 @@ impl App {
 
     fn window_bar(&mut self, ui: &mut Ui, core: &mut Core) {
         let progress = self.progress(core);
-        let (color, text, detail) = self.status(core);
+        let role_missing = core.role_missing();
+        let (status_color, status_text, detail) = self.status(core);
+        let (color, text) = if role_missing {
+            (YELLOW, format!("No Stream Controller role · {status_text}"))
+        } else {
+            (status_color, status_text)
+        };
+        // Red is not left to its colour: why, in words, in the bar itself.
+        let why = self.states(core).into_iter().next().filter(|s| s.0 == RED && !s.2.is_empty()).map(|s| s.2);
+        let text = match why {
+            Some(why) => format!("{text} · {}", why.lines().next().unwrap_or_default()),
+            None => text,
+        };
         let title = format!("R08 Twin · {text}");
         if title != self.title {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
         // The whole bar in the state's colour, dark enough that its text stays readable; or plain, as set.
-        let share = if self.cfg.settings.color_bar { 0.38 } else { 0.0 };
+        let share = if role_missing {
+            0.52
+        } else if self.cfg.settings.color_bar {
+            0.38
+        } else {
+            0.0
+        };
         let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * share) as u8;
         let fill = Color32::from_rgb(mix(PANEL.r(), color.r()), mix(PANEL.g(), color.g()), mix(PANEL.b(), color.b()));
         let frame = egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(10, 3));
@@ -3057,9 +3607,8 @@ impl App {
             let buttons = ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new("R08 Twin").strong()).selectable(false));
                 ui.add_space(6.0);
-                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4.5, color);
-                ui.painter().circle_stroke(dot.center(), 4.5, Stroke::new(1.0, Color32::from_black_alpha(90)));
+                let (dot, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                state_mark(ui.painter(), dot.center(), color);
                 // Room is left for the buttons on the right; a long state is cut short, and whole on hover.
                 if let Some((done, what)) = &progress {
                     ui.add_space(6.0);
@@ -3071,9 +3620,9 @@ impl App {
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
                 ui.scope(|ui| {
-                    ui.set_max_width((ui.available_width() - 360.0).max(80.0));
+                    ui.set_max_width((ui.available_width() - if role_missing { 450.0 } else { 360.0 }).max(80.0));
                     let hover = if detail.is_empty() { text.clone() } else { detail.clone() };
-                    let words = if self.cfg.settings.color_bar { Color32::WHITE } else { color };
+                    let words = if role_missing || self.cfg.settings.color_bar { Color32::WHITE } else { color };
                     ui.add(egui::Label::new(RichText::new(&text).color(words)).selectable(false).truncate())
                         .on_hover_text(hover);
                 });
@@ -3085,11 +3634,28 @@ impl App {
                     if chrome::cog(ui, "Settings") {
                         self.settings_open = !self.settings_open;
                     }
+                    let help =
+                        ui.add(egui::Button::new(RichText::new("?").strong()).frame(false).min_size(vec2(26.0, 26.0)));
+                    chrome::named(&help, "Keys and mouse");
+                    if help.on_hover_text("Keys and mouse (F1)").clicked() {
+                        self.help_open = !self.help_open;
+                    }
                     let abort = egui::Button::new(RichText::new("ABORT").strong().color(Color32::WHITE))
                         .fill(Color32::from_rgb(0xb3, 0x2b, 0x24))
                         .min_size(vec2(96.0, 24.0));
                     if ui.add(abort).on_hover_text("Stops the job and presses Abort on the panel").clicked() {
                         core.abort();
+                    }
+                    if role_missing {
+                        let blocker = core.role_vote_blocker();
+                        let vote = egui::Button::new(RichText::new("Vote for me").strong())
+                            .fill(Color32::from_rgb(0x9c, 0x78, 0x18));
+                        let vote = ui.add_enabled(blocker.is_none(), vote).on_hover_text(blocker.unwrap_or(
+                            "Sends /vote for your account on the robot's server; it does not start a move.",
+                        ));
+                        if vote.clicked() {
+                            core.vote_for_role(clock());
+                        }
                     }
                     self.update_notice(ui, core);
                     ui.min_rect()
@@ -3530,6 +4096,22 @@ impl App {
         });
 
         card(ui, "Window", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Size of text and controls");
+                let mut pct = (self.cfg.settings.ui_scale * 100.0).round();
+                let slider = egui::Slider::new(&mut pct, 50.0..=250.0).step_by(10.0).suffix(" %");
+                if ui.add(slider).changed() {
+                    self.cfg.settings.ui_scale = ui_scale(pct / 100.0);
+                    ui.ctx().set_zoom_factor(self.cfg.settings.ui_scale);
+                }
+            });
+            ui.label(
+                RichText::new("Ctrl + and Ctrl − change it too, and Ctrl 0 sets it back.").color(MUTED).size(12.0),
+            );
+            ui.checkbox(&mut self.cfg.settings.alarm_sound, "Play a sound when the app turns red").on_hover_text(
+                "With the notification that says why, so that it is heard while you watch the stream. Where the \
+                 desktop plays notification sounds.",
+            );
             ui.checkbox(&mut self.cfg.settings.color_bar, "Colour the window bar by what is going on").on_hover_text(
                 "The robot's own colour: green when its panel shows IDLE, yellow while MOVING, red for any other \
                  state or when the read-out is lost. Amber when the app waits for you, red when a move needs \
@@ -3751,6 +4333,7 @@ impl App {
         let fit = (area.width() / frame.w as f32).min(area.height() / frame.h as f32);
         let rect = Align2::CENTER_CENTER.align_size_within_rect(vec2(frame.w as f32, frame.h as f32) * fit, area);
         let resp = ui.allocate_rect(rect, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Crosshair);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "The shared picture: click to mark"));
         self.zoom_view(ui, &resp, rect);
         // Where the whole picture is on the screen: larger than the space for it when zoomed in.
         let view = self.zoomed(rect);
@@ -3769,7 +4352,9 @@ impl App {
             }
         }
         self.twin_on_picture(&p, view);
-        self.base_on_picture(&p, view);
+        if self.cfg.settings.overlay_base || self.base_draw.is_some() {
+            self.base_on_picture(&p, view);
+        }
         let hint = if self.view_zoom > 1.01 {
             format!("{:.1}×: scroll to zoom, right-drag to move, middle-click for all of it", self.view_zoom)
         } else {
@@ -3784,12 +4369,30 @@ impl App {
             self.draw_base(ui, &resp, &p, view);
             return;
         }
+        if let Some(capture) = self.plate_corner_capture.filter(|c| self.cam_sel == Some(c.cam)) {
+            if resp.clicked()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let at = [((pos.x - view.min.x) / view.width()) as f64, ((pos.y - view.min.y) / view.height()) as f64];
+                self.capture_plate_corner_point(core, frame, at, capture);
+            }
+            return;
+        }
+        if self.tip_check_click {
+            if resp.clicked_by(egui::PointerButton::Primary)
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let at = [((pos.x - view.min.x) / view.width()) as f64, ((pos.y - view.min.y) / view.height()) as f64];
+                self.add_tip_check(core, frame, at);
+            }
+            return;
+        }
         if self.cam_clicking && self.cam_sel.is_some_and(|i| i < self.cfg.cameras.len()) {
             if resp.clicked()
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 let at = [((pos.x - view.min.x) / view.width()) as f64, ((pos.y - view.min.y) / view.height()) as f64];
-                self.add_camera_point(core, frame, at);
+                self.add_camera_point(core, frame, at, self.cam_mark);
             }
             return;
         }
@@ -3861,7 +4464,7 @@ impl App {
         egui::Rect::from_min_size(min, size)
     }
 
-    /// The camera on the stream's base as drawn (green), and where its camera puts the robot's base (pink).
+    /// The traced base or corners as drawn (green), and the corresponding mesh projections (pink).
     fn base_on_picture(&self, p: &egui::Painter, view: egui::Rect) {
         let drawing = self.base_draw.as_ref().map(|d| d.cam);
         let Some(i) = self.shown_camera(&self.view_thumb).or(drawing).filter(|&i| i < self.cfg.cameras.len()) else {
@@ -3869,33 +4472,62 @@ impl App {
         };
         let cam = &self.cfg.cameras[i];
         let screen = |a: [f64; 2]| view.min + vec2(a[0] as f32 * view.width(), a[1] as f32 * view.height());
-        let ring = |c: &[[f64; 2]; 4], stroke: Stroke| {
-            for k in 0..4 {
-                p.line_segment([screen(c[k]), screen(c[(k + 1) % 4])], stroke);
+        let ring = |c: &[[f64; 2]], stroke: Stroke| {
+            for k in 0..c.len() {
+                p.extend(egui::Shape::dashed_line(&[screen(c[k]), screen(c[(k + 1) % c.len()])], stroke, 6.0, 4.0));
             }
         };
-        if let Some(seen) =
-            cam.fit.as_ref().filter(|f| camera::believable(f)).and_then(|f| camera::base_seen(f, cam.aspect))
-        {
-            ring(&seen, Stroke::new(1.5, Color32::from_rgb(0xff, 0x60, 0xd0)));
+        // Mesh matches show the traced outline's fit error without drawing unrelated edges in its component.
+        let (model_color, marked_color) = marks_colors(self.cfg.settings.safe_colors);
+        let fit = cam.fit.as_ref().filter(|f| camera::believable(f));
+        if let Some(outline) = cam.base.as_deref().filter(|base| base.len() > 4) {
+            if let Some(matches) = fit.and_then(|f| camera::base_outline_matches(f, cam.aspect, outline)) {
+                let stroke = Stroke::new(1.0, model_color);
+                for [marked, mesh] in matches {
+                    let marked = screen(marked);
+                    let mesh = screen(mesh);
+                    p.line_segment([marked, mesh], stroke);
+                    p.circle_filled(mesh, 2.0, model_color);
+                }
+            }
+        } else if let Some(seen) = fit.and_then(|f| camera::base_seen(f, cam.aspect)) {
+            ring(&seen, Stroke::new(1.5, model_color));
         }
         if drawing.is_none()
             && let Some(base) = &cam.base
         {
-            let stroke = Stroke::new(2.0, GREEN);
+            let stroke = Stroke::new(2.0, marked_color);
             for w in base.windows(2) {
                 p.line_segment([screen(w[0]), screen(w[1])], stroke);
             }
-            if base.len() == 4 {
-                p.line_segment([screen(base[3]), screen(base[0])], stroke);
+            if base.len() >= 4 {
+                p.line_segment([screen(*base.last().expect("at least four points")), screen(base[0])], stroke);
             }
-            for c in base {
-                p.circle_stroke(screen(*c), 4.0, stroke);
+            if base.len() > 4 {
+                p.circle_filled(screen(base[0]), 3.0, marked_color);
+            } else {
+                for c in base {
+                    p.circle_stroke(screen(*c), 4.0, stroke);
+                }
+            }
+        }
+        if let Some(plate) = &cam.plate {
+            let color = Color32::from_rgb(0x00, 0xd0, 0xff);
+            ring(plate, Stroke::new(2.0, color));
+            for (i, point) in plate.iter().enumerate() {
+                p.circle_filled(screen(*point), 3.0, color);
+                p.text(
+                    screen(*point) + vec2(6.0, -6.0),
+                    Align2::LEFT_BOTTOM,
+                    (i + 1).to_string(),
+                    egui::FontId::proportional(11.0),
+                    color,
+                );
             }
         }
     }
 
-    /// Placing the base's corners: a click puts one, up to four; a drag moves one. Done takes them.
+    /// Click or drag base corners, or trace the footprint outline. Done takes the marked points.
     fn draw_base(&mut self, ui: &Ui, resp: &egui::Response, p: &egui::Painter, view: egui::Rect) {
         let Some(d) = self.base_draw.as_mut() else { return };
         let screen = |a: [f64; 2]| view.min + vec2(a[0] as f32 * view.width(), a[1] as f32 * view.height());
@@ -3910,40 +4542,95 @@ impl App {
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
         {
             d.held = near(&d.corners, o);
+            d.tracing = d.outline && d.held.is_none();
+            if d.tracing && d.corners.len() < MAX_BASE_OUTLINE_POINTS {
+                d.corners.push(picture(o));
+            }
+        }
+        if d.tracing
+            && resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(at) = resp.interact_pointer_pos()
+            && d.corners.len() < MAX_BASE_OUTLINE_POINTS
+            && d.corners.last().is_none_or(|last| screen(*last).distance(at) >= TRACE_SPACING_PX)
+        {
+            d.corners.push(picture(at));
         }
         if let (Some(k), Some(at)) = (d.held, resp.interact_pointer_pos()) {
             d.corners[k] = picture(at);
         }
         if resp.drag_stopped() {
+            if d.tracing
+                && let Some(at) = resp.interact_pointer_pos()
+                && d.corners.len() < MAX_BASE_OUTLINE_POINTS
+            {
+                d.corners.push(picture(at));
+            }
+            d.tracing = false;
             d.held = None;
         }
         if resp.clicked_by(egui::PointerButton::Primary)
             && let Some(at) = resp.interact_pointer_pos()
             && near(&d.corners, at).is_none()
-            && d.corners.len() < 4
+            && (d.outline && d.corners.len() < MAX_BASE_OUTLINE_POINTS || !d.outline && d.corners.len() < 4)
         {
             d.corners.push(picture(at));
         }
-        if let Some(c) = ordered_corners(&d.corners) {
-            for w in c.windows(2) {
+        if d.outline {
+            for w in d.corners.windows(2) {
                 p.line_segment([screen(w[0]), screen(w[1])], Stroke::new(1.5, YELLOW));
             }
-            if c.len() == 4 {
-                p.line_segment([screen(c[3]), screen(c[0])], Stroke::new(1.5, YELLOW));
+            if d.corners.len() >= 3 {
+                p.line_segment(
+                    [screen(*d.corners.last().expect("at least three points")), screen(d.corners[0])],
+                    Stroke::new(1.5, YELLOW),
+                );
             }
-        }
-        for (k, c) in d.corners.iter().enumerate() {
-            let s = screen(*c);
-            p.circle_stroke(s, 5.0, Stroke::new(2.0, YELLOW));
-            p.line_segment([s - vec2(3.0, 0.0), s + vec2(3.0, 0.0)], Stroke::new(1.0, Color32::WHITE));
-            p.line_segment([s - vec2(0.0, 3.0), s + vec2(0.0, 3.0)], Stroke::new(1.0, Color32::WHITE));
-            p.text(
-                s + vec2(7.0, -7.0),
-                Align2::LEFT_BOTTOM,
-                (k + 1).to_string(),
-                egui::FontId::proportional(12.0),
-                YELLOW,
-            );
+            if let Some(first) = d.corners.first() {
+                p.circle_filled(screen(*first), 3.0, YELLOW);
+            }
+        } else if d.plate {
+            for w in d.corners.windows(2) {
+                p.line_segment([screen(w[0]), screen(w[1])], Stroke::new(1.5, Color32::from_rgb(0x00, 0xd0, 0xff)));
+            }
+            if d.corners.len() == 4 {
+                p.line_segment(
+                    [screen(d.corners[3]), screen(d.corners[0])],
+                    Stroke::new(1.5, Color32::from_rgb(0x00, 0xd0, 0xff)),
+                );
+            }
+            for (k, c) in d.corners.iter().enumerate() {
+                let s = screen(*c);
+                p.circle_stroke(s, 5.0, Stroke::new(2.0, Color32::from_rgb(0x00, 0xd0, 0xff)));
+                p.text(
+                    s + vec2(7.0, -7.0),
+                    Align2::LEFT_BOTTOM,
+                    (k + 1).to_string(),
+                    egui::FontId::proportional(12.0),
+                    Color32::from_rgb(0x00, 0xd0, 0xff),
+                );
+            }
+        } else {
+            if let Some(c) = ordered_corners(&d.corners) {
+                for w in c.windows(2) {
+                    p.line_segment([screen(w[0]), screen(w[1])], Stroke::new(1.5, YELLOW));
+                }
+                if c.len() == 4 {
+                    p.line_segment([screen(c[3]), screen(c[0])], Stroke::new(1.5, YELLOW));
+                }
+            }
+            for (k, c) in d.corners.iter().enumerate() {
+                let s = screen(*c);
+                p.circle_stroke(s, 5.0, Stroke::new(2.0, YELLOW));
+                p.line_segment([s - vec2(3.0, 0.0), s + vec2(3.0, 0.0)], Stroke::new(1.0, Color32::WHITE));
+                p.line_segment([s - vec2(0.0, 3.0), s + vec2(0.0, 3.0)], Stroke::new(1.0, Color32::WHITE));
+                p.text(
+                    s + vec2(7.0, -7.0),
+                    Align2::LEFT_BOTTOM,
+                    (k + 1).to_string(),
+                    egui::FontId::proportional(12.0),
+                    YELLOW,
+                );
+            }
         }
         if let Some(h) = resp.hover_pos()
             && let Some(k) = near(&d.corners, h)
@@ -3956,6 +4643,7 @@ impl App {
     fn set_base(&mut self, core: &mut Core, i: usize, base: Option<Vec<[f64; 2]>>) {
         let Some(cam) = self.cfg.cameras.get_mut(i) else { return };
         let what = if base.is_some() { "has its base marked" } else { "has its base forgotten" };
+        cam.base_thumb = if base.is_some() { self.view_thumb.clone() } else { Vec::new() };
         cam.base = base;
         let name = cam.name.clone();
         // A camera from pictures of the arm is worked out again from them, though it may have a few clicks too.
@@ -3970,16 +4658,59 @@ impl App {
         }
     }
 
-    /// Mark base, for the camera on the stream: the controls, and while placing the corners, what to do.
+    fn set_plate(&mut self, core: &mut Core, i: usize, plate: Option<[[f64; 2]; 4]>) {
+        self.plate_corner_capture = None;
+        let Some(cam) = self.cfg.cameras.get_mut(i) else { return };
+        let what = if plate.is_some() { "has its plate marked" } else { "has its plate forgotten" };
+        cam.plate_thumb = if plate.is_some() { self.view_thumb.clone() } else { Vec::new() };
+        cam.plate = plate;
+        let name = cam.name.clone();
+        let from_pictures = cam.fit.as_ref().is_some_and(|f| f.arm.is_some());
+        if from_pictures {
+            self.rework(core, i, what);
+        } else if !cam.points.is_empty() {
+            cam.refit();
+            core.log(Level::Info, format!("Camera “{name}” {what}: fitted again to its clicks."));
+        } else {
+            core.log(Level::Info, format!("Camera “{name}” {what}. Calibrate it, or click points, to work it out."));
+        }
+    }
+
+    /// Mark the base, for the camera on the stream: the controls, and while marking, what to do.
     fn base_ui(&mut self, ui: &mut Ui, core: &mut Core, i: usize) {
-        let placing = self.base_draw.as_ref().filter(|d| d.cam == i).map(|d| d.corners.len());
+        let placing = self.base_draw.as_ref().filter(|d| d.cam == i).map(|d| (d.corners.len(), d.outline, d.plate));
         let has = self.cfg.cameras.get(i).is_some_and(|c| c.base.is_some());
-        let (mut start, mut undo, mut done, mut cancel, mut forget) = (false, false, false, false, false);
+        let has_plate = self.cfg.cameras.get(i).is_some_and(|c| c.plate.is_some());
+        let (
+            mut start,
+            mut start_outline,
+            mut start_plate,
+            mut undo,
+            mut done,
+            mut cancel,
+            mut forget,
+            mut forget_plate,
+            mut start_plate_points,
+            mut cancel_plate_points,
+        ) = (false, false, false, false, false, false, false, false, false, false);
         ui.horizontal_wrapped(|ui| match placing {
-            Some(n) => {
-                ui.colored_label(YELLOW, format!("Base: {n} corner{} marked.", if n == 1 { "" } else { "s" }));
+            Some((n, outline, plate)) => {
+                let label = if plate { "plate corners" } else if outline { "outline points" } else { "corners" };
+                ui.colored_label(YELLOW, format!("Base: {n} {label} marked."));
                 undo = ui.add_enabled(n > 0, egui::Button::new("Undo")).clicked();
-                done = ui.add_enabled(n >= 2, egui::Button::new("Done")).clicked();
+                let can_done = self
+                    .base_draw
+                    .as_ref()
+                    .is_some_and(|d| {
+                        if d.plate {
+                            ordered_plate(&d.corners).is_some()
+                        } else if d.outline {
+                            ordered_outline(&d.corners).is_some()
+                        } else {
+                            ordered_corners(&d.corners).is_some()
+                        }
+                    });
+                done = ui.add_enabled(can_done, egui::Button::new("Done")).clicked();
                 cancel = ui.button("Cancel").clicked();
             }
             None => {
@@ -3990,39 +4721,119 @@ impl App {
                          camera whatever the arm does.",
                     )
                     .clicked();
+                start_outline = ui
+                    .button(if has { "Trace outline again" } else { "Trace outline" })
+                    .on_hover_text("Trace a visible base-body edge or face boundary that appears in the 3D model.")
+                    .clicked();
+                start_plate = ui
+                    .button(if has_plate { "Trace plate again" } else { "Trace plate" })
+                    .on_hover_text("Mark the four corners of the fixed rectangular plate, in order around its edge.")
+                    .clicked();
                 if has {
                     ui.label(RichText::new("base marked").color(MUTED).size(12.0));
-                    forget = ui.small_button("×").on_hover_text("Forget the base").clicked();
+                    forget = icon_button(ui, "×", "Forget the base").clicked();
+                }
+                if has_plate {
+                    ui.label(RichText::new("plate marked").color(MUTED).size(12.0));
+                    forget_plate = icon_button(ui, "×", "Forget the plate").clicked();
+                    if let Some(capture) = self.plate_corner_capture.filter(|c| c.cam == i) {
+                        let next = if capture.first.is_some() { "second" } else { "first" };
+                        ui.colored_label(
+                            YELLOW,
+                            format!(
+                                "Move the tip to the {next} front corner; zoom in if needed and click the corner itself."
+                            ),
+                        );
+                        cancel_plate_points = ui.button("Cancel").clicked();
+                    } else {
+                        let ready = core.obs.fresh(clock())
+                            && !core.guide.active()
+                            && self.auto_cal.is_none()
+                            && self.arm_job.is_none();
+                        start_plate_points = ui
+                            .add_enabled(ready, egui::Button::new("Capture plate corner points"))
+                            .on_hover_text(
+                                "A separate two-point capture. Put the spike tip on each of the plate's front corners, \
+                                 zoom in if needed, then click the physical corner itself in the camera picture.",
+                            )
+                            .clicked();
+                    }
                 }
             }
         });
-        if placing.is_some() {
-            ui.label(
-                RichText::new(
-                    "Click the corners of the robot's base that you can see, where it meets the plate under it: the \
-                     two or three along the side or sides that face the camera, or all four if they show. Not ones \
-                     hidden behind it. In any order. Drag a corner to move it. Scroll on the picture to zoom in, \
-                     right-drag to move it.",
-                )
-                .color(MUTED)
-                .size(12.0),
-            );
+        if let Some((_, outline, plate)) = placing {
+            let hint = if plate {
+                "Click the four visible plate corners in order around its perimeter. The plate's straight edges should \
+                 be parallel to the robot's base axes; its dimensions are not needed."
+            } else if outline {
+                "Drag around a visible edge or face boundary on the base itself, following a sharp seam in its body \
+                 (not a shadow). You can also click points in order. Zoom in or right-drag to move the picture."
+            } else {
+                "Click any two or more corners of the base that you can see, where it meets the plate. Leave out \
+                 hidden corners rather than guess. In any order; drag a corner to move it. Scroll to zoom, right-drag \
+                 to move the picture."
+            };
+            ui.label(RichText::new(hint).color(MUTED).size(12.0));
         }
         if start {
-            self.base_draw = Some(BaseDraw { cam: i, corners: vec![], held: None });
+            self.plate_corner_capture = None;
+            self.base_draw =
+                Some(BaseDraw { cam: i, corners: vec![], held: None, outline: false, plate: false, tracing: false });
             self.cam_clicking = false;
+        }
+        if start_outline {
+            self.plate_corner_capture = None;
+            self.base_draw =
+                Some(BaseDraw { cam: i, corners: vec![], held: None, outline: true, plate: false, tracing: false });
+            self.cam_clicking = false;
+        }
+        if start_plate {
+            self.plate_corner_capture = None;
+            self.base_draw =
+                Some(BaseDraw { cam: i, corners: vec![], held: None, outline: false, plate: true, tracing: false });
+            self.cam_clicking = false;
+        }
+        if start_plate_points {
+            self.cam_sel = Some(i);
+            self.cam_clicking = false;
+            self.tip_check_click = false;
+            self.plate_corner_capture = Some(PlateCornerCapture { cam: i, first: None });
+            core.log(
+                Level::Info,
+                "Plate corner capture: move the spike tip to the first front corner; zoom in if needed and click the corner itself.",
+            );
+        }
+        if cancel_plate_points {
+            self.plate_corner_capture = None;
+            core.log(Level::Info, "Plate corner point capture cancelled.");
         }
         if let Some(d) = self.base_draw.as_mut().filter(|_| undo) {
             d.corners.pop();
         }
-        if done && let Some(corners) = self.base_draw.take().and_then(|d| ordered_corners(&d.corners)) {
-            self.set_base(core, i, Some(corners));
+        if done && let Some(d) = self.base_draw.take() {
+            if d.plate {
+                if let Some(plate) = ordered_plate(&d.corners) {
+                    self.set_plate(core, i, Some(plate));
+                } else {
+                    self.base_draw = Some(d);
+                }
+            } else {
+                let marks = if d.outline { ordered_outline(&d.corners) } else { ordered_corners(&d.corners) };
+                if let Some(marks) = marks {
+                    self.set_base(core, i, Some(marks));
+                } else {
+                    self.base_draw = Some(d);
+                }
+            }
         }
         if cancel {
             self.base_draw = None;
         }
         if forget {
             self.set_base(core, i, None);
+        }
+        if forget_plate {
+            self.set_plate(core, i, None);
         }
     }
 
@@ -4032,7 +4843,7 @@ impl App {
         if let Some((name, points, used, rx)) = &self.arm_job
             && let Ok(result) = rx.try_recv()
         {
-            let CameraJobResult { tried, detail } = result;
+            let CameraJobResult { tried, detail, points: fitted_points } = result;
             let pct = |v: (f64, f64)| format!("{:.0}% on yellow, {:.1} cells off", v.0 * 100.0, v.1);
             let (was, now) = (pct(tried.before), pct(tried.after));
             let cam = self.cfg.cameras.iter_mut().find(|c| &c.name == name);
@@ -4043,7 +4854,10 @@ impl App {
                 format!("{:.0}% of the arm near yellow", camera::near_yellow_share(fit, pics, aspect) * 100.0)
             };
             let text = match (cam, tried.fit) {
-                (Some(cam), Some(fit)) if auto => {
+                (Some(cam), Some(fit)) if auto && &cam.points == points => {
+                    if let Some(points) = fitted_points {
+                        cam.points = points;
+                    }
                     let near = near(&fit, cam.aspect);
                     let text = format!(
                         "Worked out from {used} pictures of the arm: {near}. {} It is {}.",
@@ -4054,6 +4868,9 @@ impl App {
                     core.log(Level::Good, format!("Camera “{name}”: {text}"));
                     crate::notify::send("Camera calibrated", &format!("Camera “{name}”: {near}."), false);
                     text
+                }
+                (Some(_), Some(_)) if auto => {
+                    "Its clicks changed meanwhile, so the answer was left; the next pictures try again.".to_owned()
                 }
                 (Some(_), None) if auto => {
                     let text = format!(
@@ -4074,8 +4891,9 @@ impl App {
                     format!("Made better by {used} pictures: {was} → {now}.")
                 }
                 (Some(_), None) if tried.after.1 < tried.before.1 => format!(
-                    "Not changed: with {used} pictures the arm came nearer ({was} → {now}), but only by a camera \
-                     that cannot be real. Clicks at other places help."
+                    "Not changed: with {used} pictures the arm came nearer ({was} → {now}), but the candidate did \
+                     not pass the camera plausibility checks or improve the combined fit enough. The current camera \
+                     was kept."
                 ),
                 (Some(_), None) => format!("Not changed: {used} pictures made it no better ({was} → {now})."),
                 (None, _) => String::new(),
@@ -4122,9 +4940,12 @@ impl App {
         }
         // The picture must be from after the arm stopped.
         let Some(frame) = core.capture.as_ref().and_then(|c| c.whole_frame(since + Duration::from_millis(500))) else {
+            // Asked for, to see how well the camera lines up while the arm stands still.
+            self.want_look = core.capture.is_some();
             warn(core, "no whole picture since the arm stopped yet; try again in a moment.");
             return;
         };
+        self.want_look = false;
         // Calibrating automatically, the tour's pictures are that camera's, which is worked out from them: its view is
         // the one they show.
         let auto =
@@ -4141,14 +4962,21 @@ impl App {
             warn(core, &format!("work out camera “{name}” from clicks first."));
             return;
         }
+        // Once per pose: until the arm moves, it is not looked at again by itself.
+        self.still = Some((q, since, true));
+        let excluded = [core.table, core.banner].into_iter().flatten().collect::<Vec<_>>();
+        let pic = camera::ArmPicture::new_with_tip_excluding(&frame, q, [pose[0], pose[1], pose[2]], &excluded);
+        if auto.is_none()
+            && let Some(pic) = &pic
+        {
+            self.check_alignment(core, ci, pic);
+        }
         let name = self.cfg.cameras[ci].name.clone();
         let (pics, new) = self.arm_pics.entry(name.clone()).or_default();
         if !take && !touring && (pics.len() >= MOST || pics.iter().any(|p| same(&p.q, &q, APART_RAD))) {
             return;
         }
-        // Once per pose: until the arm moves, it is not looked at again by itself.
-        self.still = Some((q, since, true));
-        let Some(pic) = camera::ArmPicture::new_with_tip(&frame, q, [pose[0], pose[1], pose[2]]) else {
+        let Some(pic) = pic else {
             warn(core, "too little of the robot's yellow is seen in the picture.");
             return;
         };
@@ -4158,6 +4986,10 @@ impl App {
             pics.remove(0);
         }
         pics.push(pic);
+        while pics.iter().filter(|p| p.source_frame().is_some()).count() > camera::BOLT_PICTURE_LIMIT {
+            let Some(oldest) = pics.iter_mut().find(|p| p.source_frame().is_some()) else { break };
+            oldest.forget_source();
+        }
         *new += 1;
         let count = pics.len();
         self.tour_kept |= touring;
@@ -4185,6 +5017,237 @@ impl App {
             *new = 0;
             self.start_arm_job(ci);
         }
+    }
+
+    /// How well camera `ci` lines up the twin with the arm in this picture of it standing still. Low at three poses in
+    /// a row, it has likely moved or zoomed: that is said, once until it lines up again.
+    fn check_alignment(&mut self, core: &mut Core, ci: usize, pic: &camera::ArmPicture) {
+        const IN_A_ROW: u32 = 3;
+        let cam = &self.cfg.cameras[ci];
+        let Some(fit) = cam.fit.as_ref().filter(|f| camera::believable(f)) else { return };
+        let share = camera::near_yellow_share(fit, std::slice::from_ref(pic), cam.aspect);
+        let low = share < 0.45 || fit.arm.is_some_and(|then| share < then * 0.7);
+        let streak = self.alignment.get(&cam.name).map_or(0, |a| a.2);
+        let streak = if low { streak + 1 } else { 0 };
+        if streak == IN_A_ROW {
+            let then = fit.arm.map_or(String::new(), |t| format!(", against {:.0}% when it was calibrated", t * 100.0));
+            let text = format!(
+                "Camera “{}” lines up badly: {:.0}% of the arm near yellow at the last {IN_A_ROW} poses{then}. Has it \
+                 moved or zoomed? Calibrate it again.",
+                cam.name,
+                share * 100.0
+            );
+            core.log(Level::Warn, text.clone());
+            crate::notify::send("A camera may have moved", &text, false);
+        }
+        self.alignment.insert(cam.name.clone(), (share, Instant::now(), streak));
+    }
+
+    /// How well the cameras line up now, each by itself and the two together, with the spike's tip.
+    fn camera_checks(&mut self, ui: &mut Ui, core: &mut Core) {
+        ui.label(RichText::new("How well they line up").strong());
+        let mut any = false;
+        for i in 0..self.cfg.cameras.len() {
+            if let Some((text, low)) = self.alignment_text(i) {
+                any = true;
+                let color = if low { AMBER } else { TEXT };
+                ui.label(RichText::new(format!("{}: {text}", self.cfg.cameras[i].name)).color(color));
+            }
+        }
+        if !any {
+            ui.label(
+                RichText::new(
+                    "Each time the arm stands still in view of a camera that is worked out, how much of it the twin \
+                     covers is looked at here. A camera that lines up badly at three poses in a row is said in the log.",
+                )
+                .color(MUTED)
+                .size(12.0),
+            );
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Check with two cameras").strong());
+        match camera::tip_check(&self.cfg.cameras, &self.tip_checks) {
+            Some(c) => {
+                let [x, y, z] = c.bias_mm;
+                ui.label(format!(
+                    "At {} places seen by two cameras, they put the spike's tip {:.0} mm from where the panel says \
+                     (most {:.0} mm). On average {x:+.0} mm in X, {y:+.0} in Y, {z:+.0} in Z. Their lines of sight pass \
+                     {:.0} mm apart.",
+                    c.places, c.off_mm, c.worst_mm, c.gap_mm
+                ));
+                ui.label(
+                    RichText::new(
+                        "Much the same offset everywhere points at the model or the panel's numbers; offsets that vary, \
+                         or lines of sight far apart, at a camera that is off.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+            }
+            None => {
+                ui.label(
+                    RichText::new(
+                        "Click the spike's tip in two cameras' pictures with the arm at the same place: the two lines \
+                         of sight cross where the cameras put it, which is checked against the panel's numbers. The \
+                         tip clicks the cameras were worked out from count too.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            let still = core.obs.fresh(clock()) && !core.guide.active() && self.run.is_none();
+            let text = if self.tip_check_click { "Click the tip in the picture…" } else { "Click the tip to check" };
+            if ui
+                .add_enabled(still || self.tip_check_click, egui::Button::selectable(self.tip_check_click, text))
+                .on_hover_text(
+                    "The next click on the picture above is where the spike's tip is, for this check only: the \
+                     cameras stay as they are. Then show the other camera on the stream and click it there too.",
+                )
+                .clicked()
+            {
+                self.tip_check_click = !self.tip_check_click;
+            }
+            if !self.tip_checks.is_empty()
+                && ui.button(format!("Forget {} check clicks", self.tip_checks.len())).clicked()
+            {
+                self.tip_checks.clear();
+            }
+        });
+    }
+
+    /// Look for the tool plate's bolts in the picture, and keep them as points of the camera.
+    fn bolts_ui(&mut self, ui: &mut Ui, core: &mut Core, frame: &Frame) {
+        ui.label(RichText::new("The tool plate").strong());
+        ui.label(
+            RichText::new(
+                "The plate's bolts sit in the flange's holes, 30° apart on a 125 mm circle as FANUC draws it, and its \
+                 rim is round about the middle. Found in the picture, each bolt, and the middle, is a point of the arm \
+                 like a click at the tip. Face the plate to the camera, close enough that the bolts show, and look at \
+                 a few poses.",
+            )
+            .color(MUTED)
+            .size(12.0),
+        );
+        let shown = self.shown_camera(&camera::thumb(frame));
+        let still = core.obs.fresh(clock()) && !core.guide.active() && self.run.is_none();
+        let q = core.live.as_ref().map(|l| l.q);
+        let why_not = match (shown, q) {
+            (None, _) => Some("the camera on the stream is not one that is set up"),
+            (Some(ci), _) if !self.cfg.cameras[ci].fit.as_ref().is_some_and(camera::believable) => {
+                Some("that camera is not worked out yet")
+            }
+            _ if !still => Some("wait until the robot stands still and its numbers are read"),
+            (_, None) => Some("the arm's joints are not worked out from the numbers yet"),
+            _ if self.arm_job.is_some() => Some("a camera is being worked out"),
+            _ => None,
+        };
+        ui.horizontal_wrapped(|ui| {
+            let find = ui
+                .add_enabled(why_not.is_none(), egui::Button::new("Find the plate"))
+                .on_hover_text("Its bolts and rim, in the picture now, round where the camera puts them")
+                .on_disabled_hover_text(why_not.unwrap_or_default());
+            if find.clicked()
+                && let (Some(ci), Some(q)) = (shown, q)
+            {
+                self.find_bolts(core, frame, ci, q);
+            }
+            if let Some(ci) = shown {
+                let cam = &mut self.cfg.cameras[ci];
+                let plate = |p: &camera::Point| matches!(p.mark, camera::Mark::Bolt | camera::Mark::Plate);
+                let n = cam.points.iter().filter(|p| plate(p)).count();
+                if n > 0 && ui.button(format!("Forget {n} plate points")).clicked() {
+                    cam.points.retain(|p| !plate(p));
+                    if camera::missing(&cam.points).is_none() && cam.fit.as_ref().is_none_or(|f| f.arm.is_none()) {
+                        cam.refit();
+                    }
+                    self.bolts = None;
+                }
+            }
+        });
+        if let Some((name, _, f, rim)) = &self.bolts {
+            let color = if f.believable() || rim.found.is_some() { TEXT } else { AMBER };
+            ui.label(RichText::new(format!("{name}: {} {}", f.describe(), rim.describe())).color(color));
+        }
+    }
+
+    /// Look for the plate's bolts and rim in `frame`, which camera `ci` shows with the arm at `q`.
+    fn find_bolts(&mut self, core: &mut Core, frame: &Frame, ci: usize, q: Joints) {
+        let cam = &self.cfg.cameras[ci];
+        let Some(fit) = cam.fit.clone() else { return };
+        let found = crate::flange::find(frame, &fit, &q);
+        let rim = crate::flange::find_rim(frame, &fit, &q);
+        let name = cam.name.clone();
+        let mut new: Vec<camera::Point> = if found.believable() { found.points(frame.w, frame.h) } else { vec![] };
+        new.extend(rim.point(frame.w, frame.h));
+        let said = format!("{} {}", found.describe(), rim.describe());
+        if new.is_empty() {
+            let more = if found.bolts.len() < crate::flange::LEAST_BOLTS {
+                " Turn the plate to face the camera, or bring it nearer."
+            } else {
+                ""
+            };
+            core.log(Level::Warn, format!("Camera “{name}”: {said}{more}"));
+            self.bolts = Some((name, [frame.w, frame.h], found, rim));
+            return;
+        }
+        let cam = &mut self.cfg.cameras[ci];
+        // Found again at the same pose, the newer points count.
+        cam.points.retain(|p| !(matches!(p.mark, camera::Mark::Bolt | camera::Mark::Plate) && p.q == Some(q)));
+        cam.points.extend(new);
+        let n = cam.points.iter().filter(|p| matches!(p.mark, camera::Mark::Bolt | camera::Mark::Plate)).count();
+        let then = if cam.fit.as_ref().is_some_and(|f| f.arm.is_some()) && self.arm_pics.contains_key(&cam.name) {
+            self.start_arm_job(ci);
+            "Working the camera out again with them and its pictures of the arm."
+        } else if camera::missing(&cam.points).is_none() && cam.fit.as_ref().is_none_or(|f| f.arm.is_none()) {
+            cam.refit();
+            "The camera is worked out again with them."
+        } else {
+            "They are used the next time the camera is worked out."
+        };
+        core.log(Level::Good, format!("Camera “{name}”: {said} {n} plate points in all. {then}"));
+        self.bolts = Some((name, [frame.w, frame.h], found, rim));
+    }
+
+    /// A click on the spike's tip to check the cameras with, at the panel's numbers now.
+    fn add_tip_check(&mut self, core: &mut Core, frame: &Frame, at: [f64; 2]) {
+        self.tip_check_click = false;
+        let Some(ci) = self.shown_camera(&camera::thumb(frame)) else {
+            core.log(Level::Warn, "No check click: the camera on the stream is not one that is set up.");
+            return;
+        };
+        let Some(p) = core.obs.pose.filter(|_| core.obs.fresh(clock()) && !core.guide.active()) else {
+            core.log(Level::Warn, "No check click: wait until the robot stands still and its numbers are read.");
+            return;
+        };
+        let tip = [p[0], p[1], p[2]];
+        // Clicked again in the same camera at the same place, the newer click counts.
+        self.tip_checks.retain(|s| !(s.0 == ci && s.2 == tip));
+        self.tip_checks.push((ci, at, tip));
+        let others =
+            self.tip_checks.iter().filter(|s| s.0 != ci && (0..3).all(|k| (s.2[k] - tip[k]).abs() < 0.05)).count();
+        let name = &self.cfg.cameras[ci].name;
+        let then = if others > 0 {
+            "Seen by another camera there too: the check is above.".to_owned()
+        } else {
+            "Now show another camera on the stream, with the arm still here, and click the tip there.".to_owned()
+        };
+        core.log(Level::Info, format!("Check click on camera “{name}”. {then}"));
+    }
+
+    /// How camera `i` lines up now, in words, if it has been looked at.
+    fn alignment_text(&self, i: usize) -> Option<(String, bool)> {
+        let cam = self.cfg.cameras.get(i)?;
+        let (share, at, streak) = self.alignment.get(&cam.name)?;
+        let ago = at.elapsed().as_secs();
+        let when = if ago < 60 { "just now".to_owned() } else { format!("{} min ago", ago / 60) };
+        let then = cam
+            .fit
+            .as_ref()
+            .and_then(|f| f.arm)
+            .map_or(String::new(), |t| format!(" ({:.0}% when calibrated)", t * 100.0));
+        Some((format!("Lines up: {:.0}% of the arm near yellow{then}, {when}", share * 100.0), *streak > 0))
     }
 
     fn tour_name(&self) -> &'static str {
@@ -4256,11 +5319,30 @@ impl App {
 
     /// Start or stop the picture tour as pressed, and go on from a stop once its picture is taken.
     fn tour_tick(&mut self, core: &mut Core) {
-        // Calibrating automatically: once the view is back where Reset Camera puts it, the tour.
-        const VIEW_SETTLES: Duration = Duration::from_secs(4);
-        if self.auto_reset.is_some_and(|t| t.elapsed() >= VIEW_SETTLES) {
-            self.auto_reset = None;
-            (self.tour_from, self.tour_click, self.tour_press) = (None, false, Some(true));
+        if self.camera_reset_wait {
+            if self.tour_press.take() == Some(false) {
+                core.cancel_camera_reset_sequence();
+                self.camera_reset_wait = false;
+                self.auto_cal = None;
+                core.log(Level::Info, "Camera reset for calibration stopped.");
+                return;
+            }
+            match core.take_camera_reset_result() {
+                None => return,
+                Some(Err(why)) => {
+                    self.camera_reset_wait = false;
+                    self.auto_cal = None;
+                    self.tour_press = None;
+                    let message = format!("Camera calibration stopped: the reset sequence failed: {why}.");
+                    core.log(Level::Bad, message.clone());
+                    crate::notify::send("Camera reset failed", &message, false);
+                    return;
+                }
+                Some(Ok(())) => {
+                    self.camera_reset_wait = false;
+                    self.prepare_auto_cal(core);
+                }
+            }
         }
         match self.tour_press.take() {
             Some(true) if self.tour_click && self.cam_sel.is_none_or(|i| i >= self.cfg.cameras.len()) => {
@@ -4320,7 +5402,7 @@ impl App {
         if !self.touring() {
             self.tour_wait = None;
             // The tour ended without its pictures being used: stopped, or not started.
-            if self.auto_cal.is_some() && self.auto_reset.is_none() && !self.auto_job {
+            if self.auto_cal.is_some() && !self.auto_job {
                 core.log(Level::Warn, "Calibrating the camera stopped.");
                 self.auto_cal = None;
             }
@@ -4380,8 +5462,7 @@ impl App {
     /// app, or else the newest saved ones of its view; with none, ask for it to be calibrated again. `what` says why,
     /// after the camera's name.
     fn rework(&mut self, core: &mut Core, i: usize, what: &str) {
-        let cam = &self.cfg.cameras[i];
-        let name = cam.name.clone();
+        let name = self.cfg.cameras[i].name.clone();
         let again = "press Calibrate camera with it on the stream to take new ones";
         if self.auto_cal.is_some() || self.arm_job.is_some() {
             core.log(
@@ -4390,7 +5471,41 @@ impl App {
             );
             return;
         }
+        let current_view =
+            if self.view_thumb.is_empty() { self.cfg.cameras[i].thumb.clone() } else { self.view_thumb.clone() };
+        let (fit_discarded, base_discarded, plate_discarded) = {
+            let cam = &mut self.cfg.cameras[i];
+            (
+                invalidate_fit_if_view_changed(cam, &current_view),
+                invalidate_base_if_view_changed(cam, &current_view),
+                invalidate_plate_if_view_changed(cam, &current_view),
+            )
+        };
+        if fit_discarded {
+            core.log(
+                Level::Warn,
+                format!("Camera “{name}”: its view changed, so the old fit and clicked points were discarded."),
+            );
+        }
+        if base_discarded {
+            let message = format!(
+                "Camera “{name}”: its view changed since the base was marked, so that outline was discarded. Trace the \
+                 base again in this view."
+            );
+            core.log(Level::Warn, message.clone());
+            crate::notify::send("Trace the base again", &message, false);
+        }
+        if plate_discarded {
+            let message = format!(
+                "Camera “{name}”: its view changed since the plate was marked, so that reference was discarded. Trace \
+                 the plate again in this view."
+            );
+            core.log(Level::Warn, message.clone());
+            crate::notify::send("Trace the plate again", &message, false);
+        }
+        let cam = &self.cfg.cameras[i];
         let here = self.arm_pics.get(&name).map(|p| p.0.clone()).filter(|p| p.len() >= camera::AUTO_PICTURES);
+        let here = here.filter(|pics| camera::view_likeness(pics, &current_view) >= camera::SAME_VIEW);
         let load = |dir: &std::path::Path| {
             let (pics, aspect, _) = camera::load_pictures(dir).ok()?;
             (pics.len() >= camera::AUTO_PICTURES && (aspect - cam.aspect).abs() < 0.01).then_some(pics)
@@ -4402,11 +5517,8 @@ impl App {
         let saved = || {
             saved_pictures_of(&name).into_iter().find_map(|dir| {
                 let pics = load(&dir)?;
-                if cam.pictures.as_ref() == Some(&dir) {
-                    return Some((pics, dir));
-                }
-                let own = camera::view_likeness(&pics, &cam.thumb);
-                let mine = own >= 0.4 && others.iter().all(|t| camera::view_likeness(&pics, t) < own);
+                let own = camera::view_likeness(&pics, &current_view);
+                let mine = own >= camera::SAME_VIEW && others.iter().all(|t| camera::view_likeness(&pics, t) < own);
                 mine.then_some((pics, dir))
             })
         };
@@ -4415,7 +5527,10 @@ impl App {
             None => match saved() {
                 Some((p, dir)) => (p, format!("the pictures saved in {}", dir.display())),
                 None => {
-                    core.log(Level::Warn, format!("Camera “{name}” {what}. It has no pictures, so {again}."));
+                    core.log(
+                        Level::Warn,
+                        format!("Camera “{name}” {what}. It has no pictures of this view, so {again}."),
+                    );
                     crate::notify::send("Calibrate the camera again", &format!("Camera “{name}”: {again}."), false);
                     return;
                 }
@@ -4427,9 +5542,10 @@ impl App {
         self.start_auto_job(core, &name, false);
     }
 
-    /// Start calibrating the camera on the stream automatically, making it if it is not set up yet. `frame` is the
-    /// picture now.
+    /// Start calibrating the camera automatically after resetting its view, making it if it is not set up yet. `frame`
+    /// is the picture now.
     fn start_auto_cal(&mut self, core: &mut Core, frame: &Frame) {
+        self.plate_corner_capture = None;
         let ci = match self.shown_camera(&camera::thumb(frame)) {
             Some(i) => i,
             None => {
@@ -4451,14 +5567,64 @@ impl App {
             }
         };
         let name = self.cfg.cameras[ci].name.clone();
+        if let Err(why) = core.start_camera_reset_sequence(clock()) {
+            let message = format!("Camera “{name}” not calibrated: {why}.");
+            core.log(Level::Warn, message.clone());
+            crate::notify::send("Camera calibration not started", &message, false);
+            return;
+        }
         self.cam_sel = Some(ci);
-        // Its pictures from before may be of another view.
-        self.arm_pics.remove(&name);
         self.auto_cal = Some(name.clone());
-        // The view that is worked out is the one Reset Camera comes back to.
-        core.manual_press("Reset Camera");
-        self.auto_reset = Some(Instant::now());
-        let lens = match self.cfg.cameras[ci].fov {
+        self.camera_reset_wait = true;
+        (self.tour_from, self.tour_click, self.tour_press) = (None, false, None);
+        core.log(Level::Info, format!("Calibrating camera “{name}”: resetting its view before moving the arm."));
+    }
+
+    fn prepare_auto_cal(&mut self, core: &mut Core) {
+        let Some(name) = self.auto_cal.clone() else { return };
+        let Some(ci) = self.cfg.cameras.iter().position(|cam| cam.name == name) else {
+            self.auto_cal = None;
+            return;
+        };
+        let current_view = core
+            .capture
+            .as_ref()
+            .and_then(Capture::frame)
+            .map(|frame| camera::thumb(&frame))
+            .filter(|thumb| !thumb.is_empty())
+            .unwrap_or_else(|| self.view_thumb.clone());
+        let cam = &mut self.cfg.cameras[ci];
+        let fit_discarded = invalidate_fit_if_view_changed(cam, &current_view);
+        let base_discarded = invalidate_base_if_view_changed(cam, &current_view);
+        let plate_discarded = invalidate_plate_if_view_changed(cam, &current_view);
+        if let Some(fov) = self.panel_cam.and_then(camera::reset_zoom_for_camera).map(camera::fov_of_zoom) {
+            cam.fov = Some(fov);
+        }
+        if fit_discarded {
+            core.log(
+                Level::Warn,
+                format!("Camera “{name}”: its view changed, so the old fit and clicked points were discarded."),
+            );
+        }
+        if base_discarded {
+            let message = format!(
+                "Camera “{name}”: its view changed since the base was marked, so that outline was discarded. Trace the \
+                 base again in this view."
+            );
+            core.log(Level::Warn, message.clone());
+            crate::notify::send("Trace the base again", &message, false);
+        }
+        if plate_discarded {
+            let message = format!(
+                "Camera “{name}”: its view changed since the plate was marked, so that reference was discarded. Trace \
+                 the plate again in this view."
+            );
+            core.log(Level::Warn, message.clone());
+            crate::notify::send("Trace the plate again", &message, false);
+        }
+        self.arm_pics.remove(&name);
+        self.tour_press = Some(true);
+        let lens = match cam.fov {
             Some(fov) => format!("at {:.2}× zoom", camera::zoom_of_fov(fov)),
             None => "with its zoom worked out too (set it next to Calibrate camera, if you know it, for a surer \
                      distance)"
@@ -4466,14 +5632,14 @@ impl App {
         };
         core.log(
             Level::Info,
-            format!("Calibrating camera “{name}” {lens}: Reset Camera pressed; the arm moves in a moment."),
+            format!("Calibrating camera “{name}” {lens} in the reset view: the arm moves in a moment."),
         );
     }
 
     /// Work camera `name` out from the tour's pictures, away from the window; and, if it was worked out before, make
     /// that better by them too: the one that puts the arm nearer the yellow is kept.
     fn start_auto_job(&mut self, core: &mut Core, name: &str, save: bool) {
-        let Some(cam) = self.cfg.cameras.iter().find(|c| c.name == name) else { return self.auto_cal = None };
+        let Some(ci) = self.cfg.cameras.iter().position(|c| c.name == name) else { return self.auto_cal = None };
         let pics = self.arm_pics.get(name).map(|p| p.0.clone()).unwrap_or_default();
         if pics.len() < camera::AUTO_PICTURES {
             core.log(
@@ -4488,10 +5654,34 @@ impl App {
             self.auto_cal = None;
             return;
         }
+        let (base_discarded, plate_discarded) = {
+            let cam = &mut self.cfg.cameras[ci];
+            (
+                invalidate_base_if_view_changed(cam, &self.view_thumb),
+                invalidate_plate_if_view_changed(cam, &self.view_thumb),
+            )
+        };
+        if base_discarded {
+            let message = format!(
+                "Camera “{name}”: its view changed since the base was marked, so that outline was discarded. Trace the \
+                 base again in this view.",
+            );
+            core.log(Level::Warn, message.clone());
+            crate::notify::send("Trace the base again", &message, false);
+        }
+        if plate_discarded {
+            let message = format!(
+                "Camera “{name}”: its view changed since the plate was marked, so that reference was discarded. Trace \
+                 the plate again in this view."
+            );
+            core.log(Level::Warn, message.clone());
+            crate::notify::send("Trace the plate again", &message, false);
+        }
+        let cam = &self.cfg.cameras[ci];
         let (tx, rx) = channel();
-        let (points, aspect, fov, base, ai_settings) =
-            (cam.points.clone(), cam.aspect, cam.fov, cam.base.clone(), self.cfg.settings.clone());
-        let had = cam.fit.clone().filter(camera::believable);
+        let (points, aspect, fov, base, plate, ai_settings) =
+            (cam.points.clone(), cam.aspect, cam.fov, cam.base.clone(), cam.plate, self.cfg.settings.clone());
+        let had = cam.fit.clone().filter(|fit| !cam.stale() && camera::believable(fit) && fit.matches_fov(fov));
         let job_points = points.clone();
         let used = pics.len();
         core.log(Level::Info, format!("Camera “{name}”: working it out from {used} pictures of the arm…"));
@@ -4517,9 +5707,14 @@ impl App {
             let share = if had.is_some() { 0.9 } else { 1.0 };
             let frames: Vec<_> = pics.iter().map(camera::ArmPicture::frame).collect();
             let detected = ai::detect_spike_tips(&frames, &ai_settings, &|f| tell(f * 0.15 * share));
-            let mut found = camera::solve_from_pictures_and_base(&pics, aspect, fov, base.as_deref(), &|f| {
-                tell((0.15 + f * 0.75) * share)
-            });
+            let mut found = camera::solve_from_pictures_and_base_and_plate(
+                &pics,
+                aspect,
+                fov,
+                base.as_deref(),
+                plate.as_ref(),
+                &|f| tell((0.15 + f * 0.75) * share),
+            );
             let detail = match detected {
                 Ok(tips) => {
                     let mut landmarks = Vec::new();
@@ -4529,9 +5724,12 @@ impl App {
                     let count = landmarks.len();
                     let mut all_points = points.clone();
                     all_points.extend(landmarks);
-                    let ai_fit = camera::solve_with_base(&all_points, aspect, fov, base.as_deref()).filter(|fit| {
-                        camera::believable(fit) && fit.rms * frames.first().map_or(0, |f| f.h) as f64 / 1000.0 <= 20.0
-                    });
+                    let ai_fit =
+                        camera::solve_with_base_and_plate(&all_points, aspect, fov, base.as_deref(), plate.as_ref())
+                            .filter(|fit| {
+                                camera::believable(fit)
+                                    && fit.rms * frames.first().map_or(0, |f| f.h) as f64 / 1000.0 <= 20.0
+                            });
                     match ai_fit {
                         Some(fit) => {
                             let near = camera::near_yellow_share(&fit, &pics, aspect);
@@ -4557,30 +5755,178 @@ impl App {
                 }
                 Err(e) => format!("Local vision was not used ({e:#}); used the arm-image fit."),
             };
+            let mut bolt_points = Vec::new();
+            let mut bolt_pictures = 0;
+            let seeds: Vec<_> = found.fit.iter().chain(had.iter()).cloned().collect();
+            for pic in &pics {
+                let Some(frame) = pic.source_frame() else { continue };
+                for seed in &seeds {
+                    let finding = crate::flange::find_excluding(frame, seed, &pic.q, pic.source_excluded());
+                    if finding.believable() {
+                        bolt_pictures += 1;
+                        bolt_points.extend(finding.points(frame.w, frame.h));
+                        break;
+                    }
+                }
+            }
+            let mut fit_points = points.clone();
+            let mut fitted_points = None;
+            if !bolt_points.is_empty() {
+                let mut with_bolts = points.clone();
+                with_bolts.retain(|p| {
+                    !(p.mark == camera::Mark::Bolt
+                        && p.q.is_some_and(|q| bolt_points.iter().any(|bolt| bolt.q == Some(q))))
+                });
+                with_bolts.extend(bolt_points.iter().cloned());
+                let candidate =
+                    camera::solve_with_base_and_plate(&with_bolts, aspect, fov, base.as_deref(), plate.as_ref())
+                        .filter(|fit| {
+                            camera::believable(fit)
+                                && fit.rms * frames.first().map_or(0, |frame| frame.h) as f64 / 1000.0 <= 20.0
+                        });
+                let score = |fit: &camera::Fit| {
+                    camera::arm_and_base_and_plate_off(
+                        fit,
+                        &with_bolts,
+                        &pics,
+                        aspect,
+                        fov,
+                        base.as_deref(),
+                        plate.as_ref(),
+                    )
+                };
+                let current = found.fit.as_ref().map_or(f64::INFINITY, score);
+                if let Some(fit) = candidate {
+                    let near = camera::near_yellow_share(&fit, &pics, aspect);
+                    if near >= 0.5 && score(&fit) < current {
+                        let off = camera::arm_off_score(&fit, &pics, aspect);
+                        found = camera::ArmTry {
+                            fit: Some(camera::Fit { arm: Some(near), ..fit }),
+                            before: found.before,
+                            after: (near, off),
+                        };
+                        fit_points = with_bolts;
+                        fitted_points = Some(fit_points.clone());
+                    }
+                }
+            }
+            let has_bolts = fitted_points.is_some();
+            let mut detail = if has_bolts {
+                format!(
+                    "{detail} The flange-bolt finder added {} landmarks from {bolt_pictures} calibration pictures.",
+                    bolt_points.len()
+                )
+            } else if !bolt_points.is_empty() {
+                format!(
+                    "{detail} The flange-bolt finder saw {} landmarks, but they did not improve the fit.",
+                    bolt_points.len()
+                )
+            } else {
+                detail
+            };
+            if !points.is_empty()
+                && let Some(seed) = found.fit.clone()
+            {
+                let anchored = camera::refine_with_arm_and_base_and_plate(
+                    &fit_points,
+                    &pics,
+                    aspect,
+                    fov,
+                    base.as_deref(),
+                    plate.as_ref(),
+                    &seed,
+                );
+                let score = |fit: &camera::Fit| {
+                    camera::arm_and_base_and_plate_off(
+                        fit,
+                        &fit_points,
+                        &pics,
+                        aspect,
+                        fov,
+                        base.as_deref(),
+                        plate.as_ref(),
+                    )
+                };
+                let before = score(&seed);
+                match anchored.fit {
+                    Some(fit) if score(&fit) < before => {
+                        let near = camera::near_yellow_share(&fit, &pics, aspect);
+                        let off = camera::arm_off_score(&fit, &pics, aspect);
+                        found = camera::ArmTry {
+                            fit: Some(camera::Fit { arm: Some(near), ..fit }),
+                            before: found.before,
+                            after: (near, off),
+                        };
+                        detail = format!(
+                            "{detail} Used the {} clicked camera landmarks to refine the arm-image fit.",
+                            points.len()
+                        );
+                    }
+                    _ => {
+                        detail = format!(
+                            "{detail} The {} clicked camera landmarks did not improve the arm-image fit.",
+                            points.len()
+                        );
+                    }
+                }
+            }
             let Some(had) = had else {
-                let _ = tx.send(CameraJobResult { tried: found, detail });
+                let _ = tx.send(CameraJobResult { tried: found, detail, points: fitted_points });
                 return;
             };
             // The camera from before, as it is or made better, against the one found afresh.
-            let better = camera::refine_with_arm_and_base(&points, &pics, aspect, fov, base.as_deref(), &had);
+            let better = camera::refine_with_arm_and_base_and_plate(
+                &fit_points,
+                &pics,
+                aspect,
+                fov,
+                base.as_deref(),
+                plate.as_ref(),
+                &had,
+            );
             tell(1.0);
             let had = camera::ArmTry {
                 fit: Some(camera::Fit { arm: Some(better.before.0), ..had }),
                 before: better.before,
                 after: better.before,
             };
-            let off = |t: &camera::ArmTry| if t.fit.is_some() { t.after.1 } else { f64::INFINITY };
+            // With the base marked, its corners count too, as the fit counts them; else the arm alone.
+            let off = |t: &camera::ArmTry| match &t.fit {
+                None => f64::INFINITY,
+                Some(fit) if has_bolts || base.is_some() || plate.is_some() => camera::arm_and_base_and_plate_off(
+                    fit,
+                    &fit_points,
+                    &pics,
+                    aspect,
+                    fov,
+                    base.as_deref(),
+                    plate.as_ref(),
+                ),
+                Some(_) => t.after.1,
+            };
             let (picked, pick) = [found, better, had]
                 .into_iter()
                 .enumerate()
-                .min_by(|(_, a), (_, b)| off(a).total_cmp(&off(b)))
+                .map(|(i, t)| (off(&t), i, t))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, i, t)| (i, t))
                 .expect("three candidates");
+            let references = if base.is_some() && plate.is_some() {
+                "the arm images, marked base and plate"
+            } else if base.is_some() {
+                "the arm images and marked base"
+            } else if plate.is_some() {
+                "the arm images and marked plate"
+            } else {
+                "the arm images"
+            };
+            let on = if has_bolts { format!("the flange bolts and {references}") } else { references.to_owned() };
             let detail = if picked == 0 {
                 detail
             } else {
-                format!("{detail} Kept the existing camera estimate because it scored better on the arm images.")
+                format!("{detail} Kept the existing camera estimate because it scored better on {on}.")
             };
-            let _ = tx.send(CameraJobResult { tried: pick, detail });
+            let _ = tx.send(CameraJobResult { tried: pick, detail, points: fitted_points });
         });
         self.arm_job = Some((name.to_owned(), job_points, used, rx));
         self.auto_job = true;
@@ -4591,20 +5937,34 @@ impl App {
         let cam = &self.cfg.cameras[ci];
         let (Some(fit), Some((pics, _))) = (cam.fit.clone(), self.arm_pics.get(&cam.name)) else { return };
         let (tx, rx) = channel();
-        let (points, pics, aspect, fov, base) =
-            (cam.points.clone(), pics.clone(), cam.aspect, cam.fov, cam.base.clone());
+        let (points, pics, aspect, fov, base, plate) =
+            (cam.points.clone(), pics.clone(), cam.aspect, cam.fov, cam.base.clone(), cam.plate);
         let used = pics.len();
         std::thread::spawn(move || {
-            let tried = camera::refine_with_arm_and_base(&points, &pics, aspect, fov, base.as_deref(), &fit);
-            let _ = tx.send(CameraJobResult { tried, detail: String::new() });
+            let tried = camera::refine_with_arm_and_base_and_plate(
+                &points,
+                &pics,
+                aspect,
+                fov,
+                base.as_deref(),
+                plate.as_ref(),
+                &fit,
+            );
+            let _ = tx.send(CameraJobResult { tried, detail: String::new(), points: None });
         });
         self.arm_job = Some((cam.name.clone(), cam.points.clone(), used, rx));
     }
 
     /// The spike's tip as read now, clicked at `at` in the picture, for the camera being worked out. Clicking again at
     /// the same pose moves that point.
-    fn add_camera_point(&mut self, core: &mut Core, frame: &Frame, at: [f64; 2]) {
-        let Some(i) = self.cam_sel.filter(|&i| i < self.cfg.cameras.len()) else { return };
+    fn add_camera_point(
+        &mut self,
+        core: &mut Core,
+        frame: &Frame,
+        at: [f64; 2],
+        mark: camera::Mark,
+    ) -> Option<[f64; 3]> {
+        let Some(i) = self.cam_sel.filter(|&i| i < self.cfg.cameras.len()) else { return None };
         // A click on another camera's picture is not a point of this one.
         if let Some(shown) = self.shown_camera(&camera::thumb(frame)).filter(|&s| s != i) {
             let (this, that) = (&self.cfg.cameras[i].name, &self.cfg.cameras[shown].name);
@@ -4612,18 +5972,17 @@ impl App {
                 Level::Warn,
                 format!("No point added to camera “{this}”: the stream shows camera “{that}”. Pick that one to click for it."),
             );
-            return;
+            return None;
         }
         let Some(p) = core.obs.pose.filter(|_| core.obs.fresh(clock()) && !core.guide.active()) else {
             core.log(Level::Warn, "No point added: wait until the robot stands still and its numbers are read.");
-            return;
+            return None;
         };
         let tip = [p[0], p[1], p[2]];
-        let mark = self.cam_mark;
         let q = core.live.as_ref().map(|l| l.q);
-        if mark != camera::Mark::Tip && q.is_none() {
+        if matches!(mark, camera::Mark::Shoulder | camera::Mark::Elbow | camera::Mark::Wrist) && q.is_none() {
             core.log(Level::Warn, "No point added: the arm's joints are not worked out from the numbers yet.");
-            return;
+            return None;
         }
         let click_tour = self.tour_click && self.touring() && self.tour_wait.is_some();
         let cam = &mut self.cfg.cameras[i];
@@ -4639,6 +5998,66 @@ impl App {
             let n = cam.points.len();
             let then = cam.fit.as_ref().map_or(String::new(), |f| format!(" The clicks are off by {:.0} px.", f.rms));
             core.log(Level::Good, format!("Click tour: point {n} for camera “{}”.{then} Going on.", cam.name));
+        }
+        Some(tip)
+    }
+
+    fn capture_plate_corner_point(
+        &mut self,
+        core: &mut Core,
+        frame: &Frame,
+        at: [f64; 2],
+        capture: PlateCornerCapture,
+    ) {
+        let Some(pose) = core.obs.pose.filter(|_| core.obs.fresh(clock()) && !core.guide.active()) else {
+            core.log(
+                Level::Warn,
+                "No plate corner point added: wait until the robot stands still and its numbers are read.",
+            );
+            return;
+        };
+        let Some(plate) = self.cfg.cameras.get(capture.cam).and_then(|cam| cam.plate) else {
+            self.plate_corner_capture = None;
+            core.log(Level::Warn, "No plate corner point added: trace the plate again before capturing its corners.");
+            return;
+        };
+        let corner = closest_plate_corner(at, &plate, frame.w as f64 / frame.h as f64);
+        if capture.first.is_some_and(|(_, first_corner)| first_corner == corner) {
+            core.log(Level::Warn, "Choose the other traced plate corner for the second point.");
+            return;
+        }
+        let tip = [pose[0], pose[1], pose[2]];
+        if capture.first.is_some_and(|(first_tip, _)| {
+            (0..3).map(|axis| (tip[axis] - first_tip[axis]).powi(2)).sum::<f64>().sqrt() < 1.0
+        }) {
+            core.log(
+                Level::Warn,
+                "Plate corner points must be distinct: move the tip at least 1 in before the second click.",
+            );
+            return;
+        }
+        let Some(tip) = self.add_camera_point(core, frame, at, camera::Mark::Tip) else { return };
+        if capture.first.is_none() {
+            self.plate_corner_capture = Some(PlateCornerCapture { first: Some((tip, corner)), ..capture });
+            core.log(
+                Level::Good,
+                format!(
+                    "Plate corner point 1 of 2 saved at the click, matched to traced corner {}. Move the spike tip to the other front corner and click it.",
+                    corner + 1
+                ),
+            );
+        } else {
+            self.plate_corner_capture = None;
+            if let Some((_, first_corner)) = capture.first {
+                core.log(
+                    Level::Good,
+                    format!(
+                    "Two plate corner clicks matched to traced corners {} and {}. Choose From earlier pictures to refit the camera with their precise image positions.",
+                        first_corner + 1,
+                        corner + 1
+                    ),
+                );
+            }
         }
     }
 
@@ -4668,30 +6087,37 @@ impl App {
             let at = |v: V3| fit.project(v, cam.aspect).map(screen);
             let fk = k::forward(&self.q_vis);
             let frames = model::part_frames(&fk);
-            let dot = Color32::from_rgba_unmultiplied(0xff, 0xd8, 0x30, 120);
-            for (part, v) in &self.cam_dots {
+            let s = &self.cfg.settings;
+            // As opaque as the twin over the camera's picture is set, but never quite gone while shown.
+            let fade = (s.overlay_alpha / crate::render::SEE_THROUGH).clamp(0.15, 2.0);
+            let dot = Color32::from_rgba_unmultiplied(0xff, 0xd8, 0x30, (120.0 * fade).min(255.0) as u8);
+            let bones = Color32::from_rgb(0x40, 0xd0, 0xff).gamma_multiply(fade.min(1.0));
+            for (part, v) in self.cam_dots.iter().filter(|_| s.overlay_robot) {
                 if let Some(s) = at((frames[*part] * v.push(1.0)).xyz()).filter(|s| rect.contains(*s)) {
                     p.circle_filled(s, 1.2, dot);
                 }
             }
             let flange = frames[6].fixed_view::<3, 1>(0, 3).into_owned();
             let chain: Vec<V3> = fk.joint_pos.iter().copied().chain([flange, fk.tip]).collect();
-            for w in chain.windows(2) {
+            for w in chain.windows(2).filter(|_| s.overlay_robot) {
                 if let (Some(a), Some(b)) = (at(w[0]), at(w[1])) {
-                    p.line_segment([a, b], Stroke::new(2.5, Color32::from_rgb(0x40, 0xd0, 0xff)));
+                    p.line_segment([a, b], Stroke::new(2.5, bones));
                 }
             }
             if let Some(tip) = at(fk.tip) {
-                for (k, c) in model::AXIS_COLORS.iter().enumerate() {
+                for (k, c) in model::AXIS_COLORS.iter().enumerate().filter(|_| s.show_axes) {
                     let mut end = fk.tip;
-                    end[k] += 0.25;
+                    end[k] += model::AXIS_LENGTH;
                     if let Some(e) = at(end) {
-                        p.line_segment([tip, e], Stroke::new(2.0, Color32::from_rgb(c[0], c[1], c[2])));
+                        let color = Color32::from_rgb(c[0], c[1], c[2]);
+                        p.line_segment([tip, e], Stroke::new(2.0, color));
+                        let away = if (e - tip).length() > 1.0 { (e - tip).normalized() * 8.0 } else { vec2(8.0, 0.0) };
+                        p.text(e + away, Align2::CENTER_CENTER, ["X", "Y", "Z"][k], FontId::proportional(12.0), color);
                     }
                 }
                 p.circle_stroke(tip, 6.0, Stroke::new(2.0, Color32::WHITE));
             }
-            for it in &self.cfg.items {
+            for it in self.cfg.items.iter().filter(|_| s.overlay_objects) {
                 let (a, b) = it.line();
                 if let (Some(a), Some(b)) =
                     (at(k::world_to_base([a.x, a.y, a.z])), at(k::world_to_base([b.x, b.y, b.z])))
@@ -4729,6 +6155,48 @@ impl App {
                 p.text(s + vec2(7.0, -7.0), Align2::LEFT_BOTTOM, format!("{}", j + 1), font.clone(), Color32::WHITE);
             }
         }
+        // The last look for the plate's bolts and rim, on its camera's picture while the arm is where it was.
+        if let Some((name, [w, h], f, rim)) = &self.bolts
+            && *name == cam.name
+            && f.q.iter().zip(&self.q_vis).all(|(a, b)| (a - b).abs() < 0.002)
+        {
+            let (model, marked) = marks_colors(self.cfg.settings.safe_colors);
+            let (w, h) = (*w as f64, *h as f64);
+            let scale = rect.height() / h as f32;
+            for b in &f.bolts {
+                let e = screen([b.expected[0] / w, b.expected[1] / h]);
+                let r = b.radius as f32 * scale;
+                let ring: Vec<egui::Pos2> = (0..=24)
+                    .map(|i| {
+                        e + vec2(
+                            (i as f32 / 24.0 * std::f32::consts::TAU).cos(),
+                            (i as f32 / 24.0 * std::f32::consts::TAU).sin(),
+                        ) * r
+                    })
+                    .collect();
+                p.extend(egui::Shape::dashed_line(&ring, Stroke::new(1.5, model), 3.0, 3.0));
+                if let Some(at) = b.found {
+                    let c = screen([at[0] / w, at[1] / h]);
+                    let arm = (r * 0.8).max(4.0);
+                    p.line_segment([c - vec2(arm, 0.0), c + vec2(arm, 0.0)], Stroke::new(1.5, marked));
+                    p.line_segment([c - vec2(0.0, arm), c + vec2(0.0, arm)], Stroke::new(1.5, marked));
+                }
+            }
+            let at = |q: &[f64; 2]| screen([q[0] / w, q[1] / h]);
+            if !rim.outline.is_empty() {
+                let mut ring: Vec<egui::Pos2> = rim.outline.iter().map(at).collect();
+                ring.push(ring[0]);
+                p.extend(egui::Shape::dashed_line(&ring, Stroke::new(1.5, model), 6.0, 4.0));
+            }
+            for e in &rim.edge {
+                p.circle_filled(at(e), 1.5, marked);
+            }
+            if let Some(m) = rim.found {
+                let c = at(&m);
+                p.line_segment([c - vec2(6.0, 6.0), c + vec2(6.0, 6.0)], Stroke::new(1.5, marked));
+                p.line_segment([c - vec2(6.0, -6.0), c + vec2(6.0, -6.0)], Stroke::new(1.5, marked));
+            }
+        }
     }
 
     /// The camera's lens: typed in, or worked out from the clicks.
@@ -4754,7 +6222,7 @@ impl App {
                         set = before.take().is_none_or(|(j, was)| j != i || was != cam.fov);
                     }
                     ui.label(RichText::new(format!("{fov:.1}° high")).color(MUTED));
-                    if ui.small_button("×").on_hover_text("Forget it: work the lens out").clicked() {
+                    if icon_button(ui, "×", "Forget it: work the lens out").clicked() {
                         cam.fov = None;
                         cam.refit();
                         set = true;
@@ -4846,12 +6314,12 @@ impl App {
         card(ui, "4. Cameras", |ui| {
             ui.label(
                 RichText::new(
-                    "Work out where each camera is, to draw the twin on the picture. Calibrate camera does it for the \
-                     camera on the stream: it presses Reset Camera, swings the arm to up to 14 poses, 42° each side of \
-                     the base and in and out of where it is now (never lower, clear of the joint limits; nothing else in the cell is \
-                     checked), takes a picture at each, and tries local vision to find the spike tip before fitting the \
+                    "Work out where each camera is, to draw the twin on the picture. Calibrate camera first resets the \
+                     camera (reset, left, up, reset), then swings the arm to up to 14 poses, 42° each side of the \
+                     base and in and out of where it is now (never lower, clear of the joint limits; nothing else in \
+                     the cell is checked), takes a picture at each, and tries local vision to find the spike tip before fitting the \
                      camera from those known positions. If no local vision model is available, it uses the yellow arm \
-                     in the pictures instead.",
+                     in the pictures instead. Set the PTZ view first and leave it still until calibration finishes.",
                 )
                 .color(MUTED)
                 .size(12.0),
@@ -4862,8 +6330,8 @@ impl App {
                     let (at, n) = self.run.as_ref().map_or((0, 0), |r| (r.at + 1, r.steps.len()));
                     let text = if self.auto_job {
                         format!("Working out camera “{name}” from the pictures…")
-                    } else if self.auto_reset.is_some() {
-                        format!("Calibrating “{name}”: waiting for the view to come back after Reset Camera…")
+                    } else if self.camera_reset_wait {
+                        format!("Calibrating “{name}”: resetting the camera before moving the arm…")
                     } else if self.tour_wait.is_some() {
                         format!("Calibrating “{name}”: taking the picture at pose {at} of {n}…")
                     } else {
@@ -4871,12 +6339,7 @@ impl App {
                     };
                     ui.colored_label(YELLOW, text);
                     if !self.auto_job && ui.button("Stop").clicked() {
-                        if self.auto_reset.take().is_some() {
-                            self.auto_cal = None;
-                            core.log(Level::Warn, "Calibrating the camera stopped.");
-                        } else {
-                            self.tour_press = Some(false);
-                        }
+                        self.tour_press = Some(false);
                     }
                 }
                 None => {
@@ -4886,20 +6349,32 @@ impl App {
                         Some("Waiting for the robot's numbers to be read.")
                     } else if core.guide.active() || self.run.is_some() || self.arm_job.is_some() {
                         Some("Waiting for the move going on to end.")
+                    } else if let Some(why) = core.press_blocker() {
+                        Some(why)
                     } else {
                         None
                     };
                     let button = egui::Button::new(RichText::new("Calibrate camera").strong());
                     if ui
                         .add_enabled(why.is_none(), button)
-                        .on_hover_text("Moves the arm by itself, pressing for you, then works the camera out.")
+                        .on_hover_text(
+                            "Resets the camera (reset, left, up, reset), waits for it to settle, moves the arm, then works \
+                             the camera out.",
+                        )
                         .clicked()
                     {
                         self.start_auto_cal(core, frame);
                     }
                     let shown = self.shown_camera(&self.view_thumb);
+                    let earlier_label = if shown.is_some_and(|i| {
+                        self.cfg.cameras[i].fit.is_some() && self.cfg.cameras[i].stale()
+                    }) {
+                        "Refit from earlier pictures"
+                    } else {
+                        "From earlier pictures"
+                    };
                     let earlier = ui
-                        .add_enabled(shown.is_some() && why.is_none(), egui::Button::new("From earlier pictures"))
+                        .add_enabled(shown.is_some() && why.is_none(), egui::Button::new(earlier_label))
                         .on_hover_text(
                             "Works the camera on the stream out again from pictures of the arm taken before: this \
                              time's, or the newest saved of its view. The arm does not move.",
@@ -4957,13 +6432,20 @@ impl App {
             let mut link = None;
             for (i, c) in self.cfg.cameras.iter().enumerate() {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                    if icon_button(ui, "×", "Delete").clicked() {
                         delete = Some(i);
                     }
                     if ui.selectable_label(self.cam_sel == Some(i), &c.name).clicked() {
-                        self.cam_sel = if self.cam_sel == Some(i) { None } else { Some(i) };
+                        let selected = if self.cam_sel == Some(i) { None } else { Some(i) };
+                        if selected != self.cam_sel {
+                            self.plate_corner_capture = None;
+                        }
+                        self.cam_sel = selected;
                     }
                     let text = match &c.fit {
+                        Some(_) if c.stale() => {
+                            "old fit: refit from current-view pictures or Calibrate camera".to_owned()
+                        }
                         Some(f) if c.points.is_empty() && camera::believable(f) => match f.arm {
                             Some(on) => format!("from pictures of the arm, {:.0}% of it near yellow", on * 100.0),
                             None => "from pictures of the arm".to_owned(),
@@ -5004,6 +6486,7 @@ impl App {
                 self.cfg.cameras.remove(i);
                 self.cam_sel = None;
                 self.cam_clicking = false;
+                self.plate_corner_capture = None;
             }
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.cam_name).hint_text("e.g. Front").desired_width(140.0));
@@ -5033,6 +6516,12 @@ impl App {
                     .default_open(clicked)
                     .show(ui, |ui| {
                         let name = self.cfg.cameras[i].name.clone();
+                        let plate_hint = if self.cfg.cameras[i].plate.is_some() {
+                            " Use the separate Capture plate corner points button above for measured points on the \
+                             steel plate; they are separate from these ordinary camera clicks."
+                        } else {
+                            ""
+                        };
                         ui.checkbox(&mut self.cam_clicking, format!("Clicks on the picture add points to “{name}”"));
                         ui.label(
                             RichText::new(format!(
@@ -5041,8 +6530,8 @@ impl App {
                                  the points out: near and far, left and right, high and low. {} at the tip and a few \
                                  more are enough, more make it better; clicking again at the same pose moves that \
                                  point. Clicks on the round cover in the middle of a joint help too: each counts for \
-                                 half a tip.",
-                                camera::MIN_TIPS
+                                 half a tip.{plate_hint}",
+                                camera::MIN_TIPS,
                             ))
                             .color(MUTED)
                             .size(12.0),
@@ -5065,7 +6554,7 @@ impl App {
                         }
                         for (j, pt) in c.points.iter().enumerate() {
                             ui.horizontal_wrapped(|ui| {
-                                if ui.small_button("×").on_hover_text("Remove this point").clicked() {
+                                if icon_button(ui, "×", "Remove this point").clicked() {
                                     remove = Some(j);
                                 }
                                 let xyz: Vec<String> =
@@ -5148,13 +6637,24 @@ impl App {
                 }
             }
             ui.separator();
-            ui.checkbox(&mut self.cfg.twin_on_picture, "Draw the twin on the picture")
-                .on_hover_text("By the camera whose view the picture shows, once it is worked out");
+            self.camera_checks(ui, core);
+            ui.separator();
+            self.bolts_ui(ui, core, frame);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.cfg.twin_on_picture, "Draw the twin on the picture")
+                    .on_hover_text("By the camera whose view the picture shows, once it is worked out");
+                ui.menu_button("Overlay", |ui| self.overlay_menu(ui))
+                    .response
+                    .on_hover_text("What is drawn over the camera's picture, and how");
+            });
         });
     }
 
     fn log_tab(&mut self, ui: &mut Ui, core: &Core) {
         self.copy_diagnostics(ui, core);
+        self.moves_list(ui, core);
+        beyond_list(ui, core);
         let title = format!("Where the robot refused ({})", core.refusals.len());
         egui::CollapsingHeader::new(title).id_salt("refusals").show(ui, |ui| {
             let file =
@@ -5360,6 +6860,8 @@ impl eframe::App for App {
             moving |= off.norm() > 0.005;
         }
         moving |= self.apply_pad(&core, dt);
+        moving |= self.advance_preview(dt);
+        self.watch_moves(&mut core, now);
         // A hidden window is not drawn. What was asked for meanwhile must not happen once it is shown again.
         let recent = |asked: Option<f64>| asked.is_some_and(|t| clock() - t < PAD_ASK_KEEP);
         if recent(core.pad.clear.take()) && !core.guide.active() {
@@ -5396,6 +6898,11 @@ impl eframe::App for App {
             }
         }
 
+        // Ctrl + and Ctrl − change the size by themselves; keep what they set for the next start.
+        let zoom = ui.ctx().zoom_factor();
+        if (zoom - self.cfg.settings.ui_scale).abs() > 1e-3 {
+            self.cfg.settings.ui_scale = zoom;
+        }
         chrome::resize_edges(ui.ctx());
         self.window_bar(ui, &mut core);
         if self.settings_open {
@@ -5407,13 +6914,17 @@ impl eframe::App for App {
             self.main_page(ui, &mut core, pose, &target, now);
         }
 
+        self.keys_help(ui.ctx());
+        self.focus_ring(ui.ctx());
+        self.undo_keys(ui.ctx(), &mut core, now);
         self.collect_arm(&mut core);
         self.relens(&mut core);
         self.tour_tick(&mut core);
         core.whole_picture = self.touring()
             || self.tab == Tab::Setup
             || self.cfg.camera_view
-            || self.ai_waits.is_some() && self.cfg.settings.ai_look;
+            || self.ai_waits.is_some() && self.cfg.settings.ai_look
+            || self.want_look;
         if let Some(gap) = core.measured_gap.take() {
             self.cfg.settings.press_gap = gap;
         }
@@ -5431,7 +6942,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.core.lock().unwrap().stop_job();
+        let mut core = self.core.lock().unwrap();
+        core.cancel_camera_reset_sequence();
+        core.stop_job();
+        drop(core);
         self.save_at = 0.0;
         self.save_if_changed(clock());
         ai::shut_down();
@@ -5487,6 +7001,91 @@ fn card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
             body(ui);
         });
     ui.add_space(8.0);
+}
+
+fn invalidate_base_if_view_changed(cam: &mut camera::Camera, view: &[u8]) -> bool {
+    let changed = cam.base.is_some()
+        && (cam.base_thumb.is_empty() || view.is_empty() || camera::alike(&cam.base_thumb, view) < camera::SAME_VIEW);
+    if changed {
+        cam.base = None;
+        cam.base_thumb.clear();
+        true
+    } else {
+        false
+    }
+}
+
+fn invalidate_plate_if_view_changed(cam: &mut camera::Camera, view: &[u8]) -> bool {
+    let changed = cam.plate.is_some()
+        && (cam.plate_thumb.is_empty() || view.is_empty() || camera::alike(&cam.plate_thumb, view) < camera::SAME_VIEW);
+    if changed {
+        cam.plate = None;
+        cam.plate_thumb.clear();
+    }
+    changed
+}
+
+fn invalidate_fit_if_view_changed(cam: &mut camera::Camera, view: &[u8]) -> bool {
+    let changed = !cam.thumb.is_empty() && !view.is_empty() && camera::alike(&cam.thumb, view) < camera::SAME_VIEW;
+    if changed {
+        cam.fit = None;
+        cam.points.clear();
+        cam.fov = None;
+        cam.thumb = view.to_vec();
+    }
+    changed
+}
+
+/// The colours of what the camera works out and of what was marked by hand, on a picture: pink and green, or orange
+/// and blue (Okabe and Ito's) that colour-blind eyes tell apart.
+fn marks_colors(safe: bool) -> (Color32, Color32) {
+    if safe {
+        (Color32::from_rgb(0xe6, 0x9f, 0x00), Color32::from_rgb(0x56, 0xb4, 0xe9))
+    } else {
+        (Color32::from_rgb(0xff, 0x60, 0xd0), GREEN)
+    }
+}
+
+/// The state's mark in the window bar: a shape for each colour, so that it does not rest on telling colours apart.
+/// Green a tick, yellow a dot, amber a pause, red a warning triangle, grey an empty ring.
+fn state_mark(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let dark = Stroke::new(1.6, Color32::from_black_alpha(200));
+    let r = 6.0;
+    if color == GREEN {
+        p.circle_filled(c, r, color);
+        p.line_segment([c + vec2(-3.0, 0.0), c + vec2(-0.8, 2.4)], dark);
+        p.line_segment([c + vec2(-0.8, 2.4), c + vec2(3.2, -2.6)], dark);
+    } else if color == RED {
+        let pts = vec![c + vec2(0.0, -r - 0.5), c + vec2(r + 0.5, r - 0.5), c + vec2(-r - 0.5, r - 0.5)];
+        p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        p.line_segment([c + vec2(0.0, -2.6), c + vec2(0.0, 1.6)], dark);
+        p.circle_filled(c + vec2(0.0, 3.4), 0.9, dark.color);
+    } else if color == AMBER {
+        p.rect_filled(egui::Rect::from_center_size(c, vec2(2.0 * r - 1.0, 2.0 * r - 1.0)), 2.0, color);
+        p.line_segment([c + vec2(-1.8, -2.8), c + vec2(-1.8, 2.8)], dark);
+        p.line_segment([c + vec2(1.8, -2.8), c + vec2(1.8, 2.8)], dark);
+    } else if color == MUTED {
+        p.circle_stroke(c, r - 1.0, Stroke::new(1.6, color));
+    } else {
+        p.circle_filled(c, r - 1.0, color);
+        p.circle_stroke(c, r - 1.0, Stroke::new(1.0, Color32::from_black_alpha(90)));
+    }
+}
+
+/// A small button showing a symbol, named for screen readers and on hover by what it does.
+fn icon_button(ui: &mut Ui, symbol: &str, name: &str) -> egui::Response {
+    icon_button_enabled(ui, true, symbol, name)
+}
+
+fn icon_button_enabled(ui: &mut Ui, enabled: bool, symbol: &str, name: &str) -> egui::Response {
+    let resp = ui.add_enabled(enabled, egui::Button::new(symbol).small());
+    chrome::named(&resp, name);
+    resp.on_hover_text(name)
+}
+
+/// A size for text and controls that keeps the window usable.
+fn ui_scale(f: f32) -> f32 {
+    if f.is_finite() { f.clamp(0.5, 2.5) } else { 1.0 }
 }
 
 fn style(ctx: &egui::Context) {
@@ -5696,9 +7295,149 @@ fn forget_old_pictures(dir: Option<&std::path::Path>) {
     }
 }
 
+/// Where the robot was seen past the model's limits, newest first.
+fn beyond_list(ui: &mut Ui, core: &Core) {
+    let b = &core.beyond;
+    let title = format!("Seen past the model's limits ({})", b.lines.len() + b.now.is_some() as usize);
+    egui::CollapsingHeader::new(title).id_salt("beyond").show(ui, |ui| {
+        let file = core
+            .refusal_file
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map_or("Not kept after the app closes: the settings' folder is not usable.".to_owned(), |d| {
+                format!("Each time is also kept in {}", d.join(crate::beyond::FILE).display())
+            });
+        ui.label(
+            RichText::new(format!(
+                "A joint past the limits this model has for the controller, or the tip outside the box it is taken \
+                 to keep it in. The twin follows the robot there. Each time, the furthest place is kept, to put the \
+                 limits right. {file}"
+            ))
+            .color(MUTED)
+            .size(12.0),
+        );
+        if let Some(e) = &b.now {
+            ui.colored_label(AMBER, format!("Past them now. Furthest so far: {}", e.what));
+        }
+        if b.lines.is_empty() && b.now.is_none() {
+            ui.label(RichText::new("Not seen past them.").color(MUTED));
+        }
+        for line in b.lines.iter().rev() {
+            ui.label(RichText::new(line).size(12.0));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::V3;
+
+    #[test]
+    fn a_plate_corner_click_uses_nearest_corner_in_image_pixels() {
+        let plate = [[0.3, 0.11], [0.5, 0.35], [0.9, 0.9], [0.1, 0.9]];
+        assert_eq!(super::closest_plate_corner([0.5, 0.1], &plate, 2.0), 1);
+    }
+
+    #[test]
+    fn a_changed_camera_view_cannot_keep_its_old_fit_or_clicks() {
+        let thumb: Vec<u8> = (0..32 * 18).map(|i| (i % 251) as u8).collect();
+        let other: Vec<u8> = (0..32 * 18).map(|i| ((i * 73) % 251) as u8).collect();
+        let mut cam = crate::camera::Camera {
+            thumb,
+            fov: Some(20.0),
+            fit: Some(crate::camera::Fit {
+                turn: [0.0; 3],
+                at: [1.0; 3],
+                focal: 100.0,
+                bend: 0.0,
+                misses: vec![],
+                rms: 0.0,
+                version: 5,
+                arm: Some(0.6),
+            }),
+            points: vec![crate::camera::Point { tip: [1.0; 3], at: [0.5; 2], mark: crate::camera::Mark::Tip, q: None }],
+            ..Default::default()
+        };
+
+        assert!(super::invalidate_fit_if_view_changed(&mut cam, &other));
+        assert!(cam.fit.is_none());
+        assert!(cam.points.is_empty());
+        assert!(cam.fov.is_none());
+        assert_eq!(cam.thumb, other);
+
+        assert!(!super::invalidate_fit_if_view_changed(&mut cam, &other));
+    }
+
+    #[test]
+    fn a_base_mark_is_discarded_when_its_camera_view_changes() {
+        let thumb: Vec<u8> = (0..32 * 18).map(|i| (i % 251) as u8).collect();
+        let other: Vec<u8> = (0..32 * 18).map(|i| ((i * 73) % 251) as u8).collect();
+        let mut cam = crate::camera::Camera {
+            thumb: other.clone(),
+            fov: Some(20.0),
+            base: Some(vec![[0.1, 0.1]; 5]),
+            base_thumb: thumb.clone(),
+            ..Default::default()
+        };
+
+        assert!(super::invalidate_base_if_view_changed(&mut cam, &other));
+        assert!(cam.base.is_none());
+
+        cam.base_thumb.clear();
+        cam.base = Some(vec![[0.1, 0.1]; 5]);
+        assert!(super::invalidate_base_if_view_changed(&mut cam, &thumb));
+        assert!(cam.base.is_none());
+
+        cam.base = Some(vec![[0.1, 0.1]; 5]);
+        cam.base_thumb = other.clone();
+        assert!(!super::invalidate_base_if_view_changed(&mut cam, &other));
+        assert!(cam.base.is_some());
+    }
+
+    #[test]
+    fn a_plate_mark_is_discarded_when_its_camera_view_changes() {
+        let thumb: Vec<u8> = (0..32 * 18).map(|i| (i % 251) as u8).collect();
+        let other: Vec<u8> = (0..32 * 18).map(|i| ((i * 73) % 251) as u8).collect();
+        let corners = [[0.1, 0.1], [0.8, 0.1], [0.8, 0.8], [0.1, 0.8]];
+        let mut cam = crate::camera::Camera {
+            thumb: other.clone(),
+            plate: Some(corners),
+            plate_thumb: thumb.clone(),
+            ..Default::default()
+        };
+
+        assert!(super::invalidate_plate_if_view_changed(&mut cam, &other));
+        assert!(cam.plate.is_none());
+        assert!(cam.plate_thumb.is_empty());
+
+        cam.plate = Some(corners);
+        assert!(super::invalidate_plate_if_view_changed(&mut cam, &other));
+        assert!(cam.plate.is_none(), "a mark without its saved view cannot be trusted");
+
+        cam.plate = Some(corners);
+        cam.plate_thumb = thumb.clone();
+        assert!(!super::invalidate_plate_if_view_changed(&mut cam, &thumb));
+        assert!(cam.plate.is_some());
+    }
+
+    #[test]
+    fn older_camera_settings_without_a_base_view_still_load() {
+        let camera = crate::camera::Camera {
+            base: Some(vec![[0.1, 0.1]; 5]),
+            plate: Some([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]),
+            ..Default::default()
+        };
+        let mut saved = serde_json::to_value(camera).unwrap();
+        saved.as_object_mut().unwrap().remove("base_thumb");
+        saved.as_object_mut().unwrap().remove("plate");
+        saved.as_object_mut().unwrap().remove("plate_thumb");
+
+        let camera: crate::camera::Camera = serde_json::from_value(saved).unwrap();
+        assert!(camera.base.is_some());
+        assert!(camera.base_thumb.is_empty());
+        assert!(camera.plate.is_none());
+        assert!(camera.plate_thumb.is_empty());
+    }
 
     #[test]
     fn corners_placed_in_any_order_go_along_the_base() {
@@ -5709,11 +7448,29 @@ mod tests {
         let (next, prev) = (corners[(k + 1) % 4], corners[(k + 3) % 4]);
         assert!((next == b && prev == d) || (next == d && prev == b), "{corners:?}");
         assert_eq!(corners[(k + 2) % 4], c);
-        // Two or three, as one or two sides show: left to right.
-        assert_eq!(super::ordered_corners(&[c, d, b]).expect("three"), vec![d, b, c]);
+        // Two are ordered left to right; three are ordered around the perimeter.
+        assert_eq!(super::ordered_corners(&[c, d, b]).expect("three"), vec![b, c, d]);
         assert_eq!(super::ordered_corners(&[b, a]).expect("two"), vec![a, b]);
         assert!(super::ordered_corners(&[a]).is_none());
         assert!(super::ordered_corners(&[a, a, c]).is_none());
+    }
+
+    #[test]
+    fn a_traced_outline_keeps_its_order_and_must_enclose_area() {
+        let outline = [[0.1, 0.1], [0.5, 0.1], [0.6, 0.3], [0.4, 0.5], [0.1, 0.4], [0.1, 0.1]];
+        let ordered = super::ordered_outline(&outline).expect("closed outline");
+        assert_eq!(ordered, outline[..5]);
+        assert!(super::ordered_outline(&[[0.1, 0.1]; 5]).is_none());
+        assert!(super::ordered_outline(&outline[..4]).is_none());
+    }
+
+    #[test]
+    fn a_plate_mark_must_be_a_convex_four_corner_outline() {
+        let rectangle = [[0.1, 0.1], [0.8, 0.1], [0.8, 0.7], [0.1, 0.7]];
+        assert_eq!(super::ordered_plate(&rectangle), Some(rectangle));
+        assert!(super::ordered_plate(&[rectangle[0], rectangle[2], rectangle[1], rectangle[3]]).is_none());
+        assert!(super::ordered_plate(&[rectangle[0], rectangle[1], rectangle[2]]).is_none());
+        assert!(super::ordered_plate(&[[f64::NAN, 0.1], rectangle[1], rectangle[2], rectangle[3]]).is_none());
     }
 
     #[test]

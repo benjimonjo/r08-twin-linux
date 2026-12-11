@@ -5,9 +5,10 @@
 //! bending. Points are in the base frame (metres); a spot in the picture is a fraction of its width and height, so a
 //! stream that changes quality keeps its calibration.
 use crate::kinematics::{Joints, forward, pose_of, world_to_base};
-use crate::reader::Frame;
+use crate::reader::{Frame, Region};
 use nalgebra::{DMatrix, DVector, Matrix3, Matrix3x4, Rotation3, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 type V3 = Vector3<f64>;
@@ -18,7 +19,7 @@ pub const MIN_TIPS: usize = 4;
 const MIN_NUMBERS: usize = 12;
 const BEND_NUMBERS: usize = 16;
 /// Fits made in an older way are worked out again.
-const FIT_VERSION: u32 = 2;
+const FIT_VERSION: u32 = 5;
 /// How far along a joint's axis its line in the picture is taken, each way (m).
 const AXIS_REACH: f64 = 0.4;
 /// Pictures of the arm standing still: how many clicks each counts as, how far off a point of the arm counts at most
@@ -33,6 +34,8 @@ const FAR_MOST: f32 = 40.0;
 /// NEAR_CELLS of it. Not all of it can be: the real arm has dark motors and covers where the model is yellow, and things
 /// hang on it.
 pub const AUTO_PICTURES: usize = 6;
+/// Full-resolution pictures kept for the flange-bolt landmarks during calibration.
+pub const BOLT_PICTURE_LIMIT: usize = 12;
 const AUTO_NEAR_YELLOW: f64 = 0.5;
 pub const NEAR_CELLS: f32 = 2.0;
 /// Pictures of the arm are kept this many rows high: half of a 720p stream, fine enough to tell a few pixels apart.
@@ -83,6 +86,10 @@ pub enum Mark {
     Shoulder,
     Elbow,
     Wrist,
+    /// A bolt on the tool plate, found in the picture: a point like the tip, at the bolt (see [`crate::flange`]).
+    Bolt,
+    /// The middle of the tool plate's face, found from its rim in the picture (see [`crate::flange`]).
+    Plate,
 }
 
 impl Mark {
@@ -94,13 +101,15 @@ impl Mark {
             Mark::Shoulder => "Shoulder (J2)",
             Mark::Elbow => "Elbow (J3)",
             Mark::Wrist => "Wrist (J5)",
+            Mark::Bolt => "Bolt on the tool plate",
+            Mark::Plate => "Middle of the tool plate",
         }
     }
 
     /// The joint, counted from 0.
     fn joint(self) -> Option<usize> {
         match self {
-            Mark::Tip => None,
+            Mark::Tip | Mark::Bolt | Mark::Plate => None,
             Mark::Shoulder => Some(1),
             Mark::Elbow => Some(2),
             Mark::Wrist => Some(4),
@@ -168,10 +177,19 @@ pub struct Camera {
     /// The folder its pictures of the arm were saved in when it was last calibrated, to work it out again from them.
     #[serde(default)]
     pub pictures: Option<std::path::PathBuf>,
-    /// The corners of the robot's base where it stands that the camera sees, as marked in the picture (0..1 across,
-    /// down), 2 to 4 of them in order along the base: it never moves, so it pins the camera whatever the arm does.
+    /// Marks in the picture (0..1 across, down): 2 to 4 base footprint corners, or more points tracing an edge on the
+    /// base mesh. The base never moves, so the marks pin the camera whatever the arm does.
     #[serde(default)]
     pub base: Option<Vec<[f64; 2]>>,
+    /// The view in which `base` was marked; calibration updates `thumb`, so the outline needs its own reference.
+    #[serde(default)]
+    pub base_thumb: Vec<u8>,
+    /// Four corners, in order, of a fixed rectangular plate whose edges follow the robot's base axes.
+    #[serde(default)]
+    pub plate: Option<[[f64; 2]; 4]>,
+    /// The view in which `plate` was marked.
+    #[serde(default)]
+    pub plate_thumb: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -202,7 +220,13 @@ impl Camera {
     /// Without clicks, a camera worked out from pictures of the arm is kept: calibrate again for those.
     pub fn refit(&mut self) {
         if !self.points.is_empty() {
-            self.fit = solve_with_base(&self.points, self.aspect, self.fov, self.base.as_deref());
+            self.fit = solve_with_base_and_plate(
+                &self.points,
+                self.aspect,
+                self.fov,
+                self.base.as_deref(),
+                self.plate.as_ref(),
+            );
         }
     }
 
@@ -239,6 +263,31 @@ impl Fit {
         2.0 * (UNIT_H / 2.0 / self.focal).atan().to_degrees()
     }
 
+    /// Whether this fit uses a known lens, if one is set.
+    pub fn matches_fov(&self, fov: Option<f64>) -> bool {
+        fov.is_none_or(|fov| (self.fov_deg() - fov).abs() < 0.1)
+    }
+
+    /// The line of sight through a spot of the picture (fractions across and down): where it starts, at the camera,
+    /// and which way it goes, in the base frame.
+    pub fn ray(&self, uv: [f64; 2], aspect: f64) -> (V3, V3) {
+        // Bent: as far from the middle as the picture shows it. Unbent by Newton's method on r (1 + k r²).
+        let x = (uv[0] * UNIT_H * aspect - UNIT_H * aspect / 2.0) / self.focal;
+        let y = (uv[1] * UNIT_H - UNIT_H / 2.0) / self.focal;
+        let (seen, k) = (x.hypot(y), self.bend);
+        let mut r = seen;
+        for _ in 0..30 {
+            let slope = 1.0 + 3.0 * k * r * r;
+            if slope.abs() < 1e-9 {
+                break;
+            }
+            r -= (r * (1.0 + k * r * r) - seen) / slope;
+        }
+        let scale = if seen > 1e-12 && r.is_finite() && r > 0.0 { r / seen } else { 1.0 };
+        let dir = self.rotation().inverse() * V3::new(x * scale, y * scale, 1.0);
+        (V3::from(self.at), dir.normalize())
+    }
+
     pub fn describe(&self) -> String {
         let at = (V3::from(self.at) - world_to_base([0.0; 3])) / crate::common::INCH;
         let ahead = self.rotation().inverse() * V3::z();
@@ -250,6 +299,96 @@ impl Fit {
             at.x, at.y, at.z
         )
     }
+}
+
+/// The point nearest to all these lines of sight (start, unit direction), and how far they pass from it on average;
+/// none for fewer than two, or lines too near parallel to cross anywhere certain.
+pub fn triangulate(rays: &[(V3, V3)]) -> Option<(V3, f64)> {
+    if rays.len() < 2 {
+        return None;
+    }
+    let (mut m, mut b) = (Matrix3::zeros(), V3::zeros());
+    for (o, d) in rays {
+        let across = Matrix3::identity() - d * d.transpose();
+        m += across;
+        b += across * o;
+    }
+    // Two lines crossing at a small angle leave one direction badly pinned: its eigenvalue is near nothing.
+    let least = m.symmetric_eigenvalues().min();
+    if least < 1e-4 * rays.len() as f64 {
+        return None;
+    }
+    let p = m.try_inverse()? * b;
+    let gap = rays.iter().map(|(o, d)| (p - o - d * d.dot(&(p - o))).norm()).sum::<f64>() / rays.len() as f64;
+    Some((p, gap))
+}
+
+/// The spike's tip seen by two cameras at the same place, against where the panel says it is: how well the cameras
+/// agree with each other and with the robot. Distances in millimetres; offsets along WORLD X, Y and Z.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TipCheck {
+    /// Places seen by two cameras.
+    pub places: usize,
+    /// How far the cameras put the tip from the panel's, as the root of the mean square, and the most.
+    pub off_mm: f64,
+    pub worst_mm: f64,
+    /// The average of those, along each axis: what they all share, such as a camera or the model being off as a whole.
+    pub bias_mm: [f64; 3],
+    /// How far the two lines of sight pass from where they nearly cross, on average.
+    pub gap_mm: f64,
+}
+
+/// A click on the spike's tip in a camera's picture (fractions), and where the panel said the tip was (WORLD inches).
+pub type TipSighting = (usize, [f64; 2], [f64; 3]);
+
+/// Check the cameras against each other with the spike's tip: each place clicked in two cameras' pictures, the clicks'
+/// lines of sight crossed. From the clicks the cameras were worked out from, at the tip, and `more` clicked for this.
+pub fn tip_check(cameras: &[Camera], more: &[TipSighting]) -> Option<TipCheck> {
+    const SAME_IN: f64 = 0.05;
+    let mut seen: Vec<TipSighting> = more.to_vec();
+    for (i, c) in cameras.iter().enumerate() {
+        seen.extend(c.points.iter().filter(|p| p.mark == Mark::Tip).map(|p| (i, p.at, p.tip)));
+    }
+    let fit = |i: usize| cameras.get(i).and_then(|c| c.fit.as_ref().filter(|f| believable(f)).map(|f| (f, c.aspect)));
+    let mut offs: Vec<(V3, f64)> = Vec::new();
+    let mut used = vec![false; seen.len()];
+    for a in 0..seen.len() {
+        if used[a] {
+            continue;
+        }
+        let tip = seen[a].2;
+        let near = |s: &TipSighting| (0..3).all(|k| (s.2[k] - tip[k]).abs() < SAME_IN);
+        // One sighting from each camera at this place: the newest, as clicks later on one camera take over.
+        let mut by_cam: Vec<(usize, [f64; 2])> = Vec::new();
+        for b in a..seen.len() {
+            if near(&seen[b]) {
+                used[b] = true;
+                let (cb, uv, _) = seen[b];
+                match by_cam.iter_mut().find(|(c, _)| *c == cb) {
+                    Some(e) => e.1 = uv,
+                    None => by_cam.push((cb, uv)),
+                }
+            }
+        }
+        let rays: Vec<(V3, V3)> =
+            by_cam.iter().filter_map(|&(c, uv)| fit(c).map(|(f, aspect)| f.ray(uv, aspect))).collect();
+        if let Some((p, gap)) = triangulate(&rays) {
+            offs.push((p - world_to_base(tip), gap));
+        }
+    }
+    if offs.is_empty() {
+        return None;
+    }
+    let n = offs.len() as f64;
+    let mm = |v: f64| v * 1000.0;
+    let bias = offs.iter().map(|(d, _)| *d).sum::<V3>() / n;
+    Some(TipCheck {
+        places: offs.len(),
+        off_mm: mm((offs.iter().map(|(d, _)| d.norm_squared()).sum::<f64>() / n).sqrt()),
+        worst_mm: mm(offs.iter().map(|(d, _)| d.norm()).fold(0.0, f64::max)),
+        bias_mm: [mm(bias.x), mm(bias.y), mm(bias.z)],
+        gap_mm: mm(offs.iter().map(|(_, g)| g).sum::<f64>() / n),
+    })
 }
 
 /// The parameters the fit varies: turn (3), position (3), focal length, bending.
@@ -271,8 +410,9 @@ fn project_params(p: &[f64; 8], x: V3, aspect: f64, in_front: bool) -> Option<[f
 /// What is missing before a camera can be worked out from these clicks, if anything.
 pub fn missing(points: &[Point]) -> Option<String> {
     let usable: Vec<&Point> = points.iter().filter(|p| p.seen().is_some()).collect();
-    let tips = usable.iter().filter(|p| p.mark == Mark::Tip).count();
-    let numbers = usable.iter().map(|p| if p.mark == Mark::Tip { 2 } else { 1 }).sum::<usize>();
+    // A bolt or the plate's middle, found in the picture, is a point as good as the tip.
+    let tips = usable.iter().filter(|p| p.mark.joint().is_none()).count();
+    let numbers = usable.iter().map(|p| if p.mark.joint().is_none() { 2 } else { 1 }).sum::<usize>();
     if tips < MIN_TIPS {
         Some(format!("{} more at the spike's tip", MIN_TIPS - tips))
     } else if numbers < MIN_NUMBERS {
@@ -294,20 +434,31 @@ struct Problem<'a> {
     reach: f32,
     /// The base's corners as marked, in the fit's units; none if it is not.
     base: Vec<[f64; 2]>,
+    /// A fixed plate's four corners, in the fit's units; its dimensions need not be known.
+    plate: Vec<[f64; 2]>,
 }
 
 impl Problem<'_> {
-    fn new<'a>(
+    fn new_with_plate<'a>(
         points: &[Point],
         pictures: &'a [ArmPicture],
         aspect: f64,
         fov: Option<f64>,
         base: Option<&[[f64; 2]]>,
+        plate: Option<&[[f64; 2]; 4]>,
     ) -> Problem<'a> {
         let clicks =
             points.iter().filter_map(|p| Some((p.seen()?, [p.at[0] * UNIT_H * aspect, p.at[1] * UNIT_H]))).collect();
         let focal = fov.map(focal_of);
-        Problem { clicks, pictures, aspect, focal, reach: ARM_FAR, base: in_units(base.unwrap_or_default(), aspect) }
+        Problem {
+            clicks,
+            pictures,
+            aspect,
+            focal,
+            reach: ARM_FAR,
+            base: in_units(base.unwrap_or_default(), aspect),
+            plate: in_units(plate.map_or(&[][..], |p| &p[..]), aspect),
+        }
     }
 
     fn numbers(&self) -> usize {
@@ -355,11 +506,22 @@ impl Problem<'_> {
         if !self.base.is_empty() {
             base_misses(p, &self.base, self.aspect, &mut r);
         }
+        if !self.plate.is_empty() {
+            plate_misses(p, &self.plate, self.aspect, &mut r);
+        }
         for pic in self.pictures {
             pic.misses(p, self.aspect, self.reach, &mut r);
             pic.uncovered(p, self.aspect, self.reach, &mut r);
         }
         DVector::from_vec(r)
+    }
+
+    fn fit_cost(&self, p: &[f64; 8]) -> f64 {
+        if self.base.is_empty() && self.plate.is_empty() {
+            arm_off(p, self.pictures, self.aspect)
+        } else {
+            self.residuals(p).norm_squared()
+        }
     }
 
     fn fit(&self, p: [f64; 8]) -> Option<Fit> {
@@ -395,8 +557,10 @@ impl Problem<'_> {
 /// The corners of the robot's base where it stands on its plate, in the base frame (m), going round. Measured from the
 /// base's mesh: 691 mm front to back and 605 mm across, with its corners cut off a little.
 const BASE_CORNERS: [[f64; 2]; 4] = [[0.348, 0.302], [-0.343, 0.302], [-0.343, -0.302], [0.348, -0.302]];
-/// How much each drawn corner counts against a click: the corners are drawn by eye, and the back ones guessed.
-const BASE_WEIGHT: f64 = 1.0;
+/// A fixed base corner must stay influential alongside many pictures of the moving arm.
+const BASE_WEIGHT: f64 = 4.0;
+const BASE_OUTLINE_WEIGHT: f64 = 12.0;
+const PLATE_AXIS_WEIGHT: f64 = 3.0;
 
 /// The base's corners, in the WORLD frame the fit uses.
 fn base_corners() -> [V3; 4] {
@@ -404,15 +568,353 @@ fn base_corners() -> [V3; 4] {
     BASE_CORNERS.map(|[x, y]| (frame * V3::new(x, y, 0.0).push(1.0)).xyz())
 }
 
+struct BaseFeatureEdge {
+    a: V3,
+    b: V3,
+    normals: Vec<V3>,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectedBaseEdge {
+    index: usize,
+    segment: [[f64; 2]; 2],
+}
+
+fn base_feature_edges() -> &'static [BaseFeatureEdge] {
+    static EDGES: LazyLock<Vec<BaseFeatureEdge>> = LazyLock::new(|| {
+        let vertices = crate::model::robot_parts()[0].clone();
+        let centre = vertices.iter().map(|v| V3::new(v.pos[0] as f64, v.pos[1] as f64, v.pos[2] as f64)).sum::<V3>()
+            / vertices.len().max(1) as f64;
+        let key = |p: [f32; 3]| p.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+        let mut edges: HashMap<([u32; 3], [u32; 3]), ([V3; 2], Vec<V3>)> = HashMap::new();
+        for triangle in vertices.chunks_exact(3) {
+            let points: [V3; 3] = std::array::from_fn(|i| {
+                V3::new(triangle[i].pos[0] as f64, triangle[i].pos[1] as f64, triangle[i].pos[2] as f64)
+            });
+            let Some(mut normal) = (points[1] - points[0]).cross(&(points[2] - points[0])).try_normalize(1e-12) else {
+                continue;
+            };
+            if normal.dot(&(points.iter().sum::<V3>() / 3.0 - centre)) < 0.0 {
+                normal = -normal;
+            }
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                let (ka, kb) = (key(triangle[i].pos), key(triangle[j].pos));
+                let (id, ends) =
+                    if ka <= kb { ((ka, kb), [points[i], points[j]]) } else { ((kb, ka), [points[j], points[i]]) };
+                edges.entry(id).or_insert_with(|| (ends, Vec::new())).1.push(normal);
+            }
+        }
+        let crease = 15_f64.to_radians().cos();
+        let mut edges: Vec<_> = edges
+            .into_values()
+            .filter_map(|(ends, normals)| {
+                let long_enough = (ends[1] - ends[0]).norm() >= 0.05;
+                let sharp = normals.len() == 1
+                    || normals.iter().enumerate().any(|(i, a)| normals.iter().skip(i + 1).any(|b| a.dot(b) < crease));
+                (long_enough && sharp).then_some(BaseFeatureEdge { a: ends[0], b: ends[1], normals })
+            })
+            .collect();
+        edges.sort_by(|a, b| {
+            a.a.x
+                .total_cmp(&b.a.x)
+                .then(a.a.y.total_cmp(&b.a.y))
+                .then(a.a.z.total_cmp(&b.a.z))
+                .then(a.b.x.total_cmp(&b.b.x))
+                .then(a.b.y.total_cmp(&b.b.y))
+                .then(a.b.z.total_cmp(&b.b.z))
+        });
+        edges
+    });
+    &EDGES
+}
+
+fn base_feature_neighbors() -> &'static [Vec<usize>] {
+    static NEIGHBORS: LazyLock<Vec<Vec<usize>>> = LazyLock::new(|| {
+        let edges = base_feature_edges();
+        let key = |v: V3| {
+            [v.x, v.y, v.z].map(|x| {
+                let x = x as f32;
+                if x == 0.0 { 0 } else { x.to_bits() }
+            })
+        };
+        let mut touching: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+        for (i, edge) in edges.iter().enumerate() {
+            touching.entry(key(edge.a)).or_default().push(i);
+            touching.entry(key(edge.b)).or_default().push(i);
+        }
+        let mut neighbors = vec![Vec::new(); edges.len()];
+        for touching in touching.values() {
+            for &i in touching {
+                neighbors[i].extend(touching.iter().copied().filter(|&j| j != i));
+            }
+        }
+        for adjacent in &mut neighbors {
+            adjacent.sort_unstable();
+            adjacent.dedup();
+        }
+        neighbors
+    });
+    &NEIGHBORS
+}
+
+fn base_feature_components() -> &'static [Vec<usize>] {
+    static COMPONENTS: LazyLock<Vec<Vec<usize>>> = LazyLock::new(|| {
+        let edges = base_feature_edges();
+        let key = |v: V3| {
+            [v.x, v.y, v.z].map(|x| {
+                let x = x as f32;
+                if x == 0.0 { 0 } else { x.to_bits() }
+            })
+        };
+        let mut touching: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+        for (i, edge) in edges.iter().enumerate() {
+            touching.entry(key(edge.a)).or_default().push(i);
+            touching.entry(key(edge.b)).or_default().push(i);
+        }
+        let mut seen = vec![false; edges.len()];
+        let mut components = Vec::new();
+        for start in 0..edges.len() {
+            if seen[start] {
+                continue;
+            }
+            let mut pending = vec![start];
+            let mut component = Vec::new();
+            seen[start] = true;
+            while let Some(i) = pending.pop() {
+                component.push(i);
+                for point in [edges[i].a, edges[i].b] {
+                    if let Some(neighbors) = touching.get(&key(point)) {
+                        for &j in neighbors {
+                            if !seen[j] {
+                                seen[j] = true;
+                                pending.push(j);
+                            }
+                        }
+                    }
+                }
+            }
+            components.push(component);
+        }
+        components
+    });
+    &COMPONENTS
+}
+
+fn project_base_edge(
+    p: &[f64; 8],
+    aspect: f64,
+    turn: &Rotation3<f64>,
+    at: V3,
+    edge: &BaseFeatureEdge,
+) -> Option<[[f64; 2]; 2]> {
+    let toward_camera = (at - (edge.a + edge.b) / 2.0).try_normalize(1e-12)?;
+    if !edge.normals.iter().any(|normal| normal.dot(&toward_camera) > 0.0) {
+        return None;
+    }
+    let in_front = |v: V3| (turn * (v - at)).z > 0.05;
+    if !in_front(edge.a) || !in_front(edge.b) {
+        return None;
+    }
+    Some([project_params(p, edge.a, aspect, false)?, project_params(p, edge.b, aspect, false)?])
+}
+
+fn projected_base_edge_components(p: &[f64; 8], aspect: f64) -> Vec<Vec<ProjectedBaseEdge>> {
+    let (edges, turn, at) =
+        (base_feature_edges(), Rotation3::new(V3::new(p[0], p[1], p[2])), V3::new(p[3], p[4], p[5]));
+    base_feature_components()
+        .iter()
+        .filter_map(|component| {
+            let projected: Vec<_> = component
+                .iter()
+                .filter_map(|&i| {
+                    project_base_edge(p, aspect, &turn, at, &edges[i])
+                        .map(|segment| ProjectedBaseEdge { index: i, segment })
+                })
+                .collect();
+            (projected.len() >= 3).then_some(projected)
+        })
+        .collect()
+}
+
 /// Corners marked in the picture (0..1 across, down) in the fit's units.
 fn in_units(b: &[[f64; 2]], aspect: f64) -> Vec<[f64; 2]> {
     b.iter().map(|&[x, y]| [x * UNIT_H * aspect, y * UNIT_H]).collect()
 }
 
-/// How far the base's corners are from those marked, two numbers each. The marked ones are next to each other along the
-/// base, as a camera sees one or two of its sides: they are matched to as many corners next to each other, from
-/// whichever corner and either way round, the one of the eight ways that fits best. Behind the camera counts as far off.
+fn sample_outline(outline: &[[f64; 2]], count: usize) -> Vec<[f64; 2]> {
+    let lengths: Vec<f64> = (0..outline.len())
+        .map(|i| {
+            let a = outline[i];
+            let b = outline[(i + 1) % outline.len()];
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .collect();
+    let perimeter = lengths.iter().sum::<f64>();
+    (0..count)
+        .map(|k| {
+            let mut distance = perimeter * k as f64 / count as f64;
+            for (i, &length) in lengths.iter().enumerate() {
+                if distance <= length || i + 1 == lengths.len() {
+                    let a = outline[i];
+                    let b = outline[(i + 1) % outline.len()];
+                    let t = if length > 1e-12 { distance / length } else { 0.0 };
+                    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                }
+                distance -= length;
+            }
+            outline[0]
+        })
+        .collect()
+}
+
+fn nearest_on_segment(point: [f64; 2], [a, b]: [[f64; 2]; 2]) -> [f64; 2] {
+    let edge = [b[0] - a[0], b[1] - a[1]];
+    let length2 = edge[0] * edge[0] + edge[1] * edge[1];
+    let along = if length2 > 1e-12 {
+        (((point[0] - a[0]) * edge[0] + (point[1] - a[1]) * edge[1]) / length2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [a[0] + along * edge[0], a[1] + along * edge[1]]
+}
+
+const OUTLINE_SAMPLES: usize = 32;
+const OUTLINE_CONTINUITY: f64 = 0.5;
+const OUTLINE_STARTS: usize = 8;
+
+fn ordered_outline_match(
+    samples: &[[f64; 2]],
+    edges: &[ProjectedBaseEdge],
+    neighbors: &[Vec<usize>],
+) -> Option<(f64, Vec<usize>, Vec<[f64; 2]>)> {
+    if samples.len() < 3 || edges.is_empty() {
+        return None;
+    }
+    let local_by_id: HashMap<usize, usize> = edges.iter().enumerate().map(|(i, edge)| (edge.index, i)).collect();
+    let adjacent: Vec<Vec<usize>> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, edge)| {
+            std::iter::once(i)
+                .chain(neighbors.get(edge.index).into_iter().flatten().filter_map(|id| local_by_id.get(id).copied()))
+                .collect()
+        })
+        .collect();
+    let projected: Vec<Vec<[f64; 2]>> = samples
+        .iter()
+        .map(|&point| edges.iter().map(|edge| nearest_on_segment(point, edge.segment)).collect())
+        .collect();
+    let point_cost = |i: usize, j: usize| {
+        (samples[i][0] - projected[i][j][0]).powi(2) + (samples[i][1] - projected[i][j][1]).powi(2)
+    };
+    let continuity_cost = |i: usize, before: usize, after: usize| {
+        let dx = projected[i][after][0] - projected[i - 1][before][0] - (samples[i][0] - samples[i - 1][0]);
+        let dy = projected[i][after][1] - projected[i - 1][before][1] - (samples[i][1] - samples[i - 1][1]);
+        OUTLINE_CONTINUITY * (dx * dx + dy * dy)
+    };
+    let mut starts: Vec<usize> = (0..edges.len()).collect();
+    starts.sort_by(|&a, &b| point_cost(0, a).total_cmp(&point_cost(0, b)));
+    starts.truncate(OUTLINE_STARTS);
+    let mut best: Option<(f64, Vec<usize>, Vec<[f64; 2]>)> = None;
+    for start in starts {
+        let mut costs = vec![f64::INFINITY; edges.len()];
+        costs[start] = point_cost(0, start);
+        let mut parent = vec![vec![usize::MAX; edges.len()]; samples.len()];
+        for i in 1..samples.len() {
+            let mut next = vec![f64::INFINITY; edges.len()];
+            for after in 0..edges.len() {
+                for &before in &adjacent[after] {
+                    let cost = costs[before] + point_cost(i, after) + continuity_cost(i, before, after);
+                    if cost < next[after] {
+                        next[after] = cost;
+                        parent[i][after] = before;
+                    }
+                }
+            }
+            costs = next;
+        }
+        for &end in &adjacent[start] {
+            let closure_dx = projected[0][start][0]
+                - projected[samples.len() - 1][end][0]
+                - (samples[0][0] - samples[samples.len() - 1][0]);
+            let closure_dy = projected[0][start][1]
+                - projected[samples.len() - 1][end][1]
+                - (samples[0][1] - samples[samples.len() - 1][1]);
+            let cost = costs[end] + OUTLINE_CONTINUITY * (closure_dx * closure_dx + closure_dy * closure_dy);
+            if best.as_ref().is_some_and(|(best_cost, _, _)| cost >= *best_cost) {
+                continue;
+            }
+            let mut path = vec![usize::MAX; samples.len()];
+            path[samples.len() - 1] = end;
+            for i in (1..samples.len()).rev() {
+                path[i - 1] = parent[i][path[i]];
+            }
+            if path[0] != start {
+                continue;
+            }
+            let matches = path.iter().enumerate().map(|(i, &j)| projected[i][j]).collect();
+            best = Some((cost, path.into_iter().map(|i| edges[i].index).collect(), matches));
+        }
+    }
+    best
+}
+
+fn best_outline_matches(p: &[f64; 8], marked: &[[f64; 2]], aspect: f64) -> Option<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
+    if marked.len() <= 4 {
+        return None;
+    }
+    let samples = sample_outline(marked, OUTLINE_SAMPLES);
+    let mut best: Option<(f64, Vec<[f64; 2]>)> = None;
+    for edges in projected_base_edge_components(p, aspect) {
+        let Some((cost, _, matches)) = ordered_outline_match(&samples, &edges, base_feature_neighbors()) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost) {
+            best = Some((cost, matches));
+        }
+    }
+    best.map(|(_, matches)| (samples, matches))
+}
+
+/// Each trace sample and its match on one closed path through connected projected mesh edges, in picture fractions.
+pub fn base_outline_matches(fit: &Fit, aspect: f64, outline: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 2]>> {
+    let (samples, matches) = best_outline_matches(&params(fit), &in_units(outline, aspect), aspect)?;
+    Some(
+        samples
+            .into_iter()
+            .zip(matches)
+            .map(|(point, nearest)| {
+                [
+                    [point[0] / (UNIT_H * aspect), point[1] / UNIT_H],
+                    [nearest[0] / (UNIT_H * aspect), nearest[1] / UNIT_H],
+                ]
+            })
+            .collect(),
+    )
+}
+
+/// How far the base's corners are from those marked, two numbers each. Two marked corners may be any pair; three or
+/// four must follow the base perimeter. More than four marks are fitted to prominent edges on the projected base mesh.
+/// Behind the camera counts as far off.
 fn base_misses(p: &[f64; 8], marked: &[[f64; 2]], aspect: f64, out: &mut Vec<f64>) {
+    if marked.len() > 4 {
+        let Some((samples, matches)) = best_outline_matches(p, marked, aspect) else {
+            out.extend(std::iter::repeat_n(1e4, 4 * OUTLINE_SAMPLES));
+            return;
+        };
+        let scale = BASE_OUTLINE_WEIGHT / (OUTLINE_SAMPLES as f64).sqrt();
+        let continuity_scale = scale * OUTLINE_CONTINUITY.sqrt();
+        for i in 0..OUTLINE_SAMPLES {
+            let point = samples[i];
+            let q = matches[i];
+            out.extend([(point[0] - q[0]) * scale, (point[1] - q[1]) * scale]);
+            let previous = (i + OUTLINE_SAMPLES - 1) % OUTLINE_SAMPLES;
+            let dx = q[0] - matches[previous][0] - (point[0] - samples[previous][0]);
+            let dy = q[1] - matches[previous][1] - (point[1] - samples[previous][1]);
+            out.extend([dx * continuity_scale, dy * continuity_scale]);
+        }
+        return;
+    }
     let turn = Rotation3::new(V3::new(p[0], p[1], p[2]));
     let at = V3::new(p[3], p[4], p[5]);
     let seen: Option<Vec<[f64; 2]>> = base_corners()
@@ -423,21 +925,99 @@ fn base_misses(p: &[f64; 8], marked: &[[f64; 2]], aspect: f64, out: &mut Vec<f64
         })
         .collect();
     let Some(seen) = seen else {
-        out.extend(std::iter::repeat_n(1e4, 2 * marked.len()));
+        let count = if marked.len() > 4 { 64 } else { marked.len() };
+        out.extend(std::iter::repeat_n(1e4, 2 * count));
         return;
     };
-    let way = |start: usize, step: usize| -> Vec<[f64; 2]> {
-        (0..marked.len())
-            .map(|i| {
-                let j = (start + step * i) % 4;
-                [seen[j][0] - marked[i][0], seen[j][1] - marked[i][1]]
-            })
-            .collect()
-    };
+    let mut ways = Vec::new();
+    if marked.len() == 2 {
+        for i in 0..4 {
+            for j in i + 1..4 {
+                ways.push(vec![i, j]);
+                ways.push(vec![j, i]);
+            }
+        }
+    } else {
+        for start in 0..4 {
+            for step in [1, 3] {
+                ways.push((0..marked.len()).map(|i| (start + step * i) % 4).collect());
+            }
+        }
+    }
     let cost = |d: &[[f64; 2]]| d.iter().map(|d| d[0] * d[0] + d[1] * d[1]).sum::<f64>();
-    let best =
-        (0..4).flat_map(|s| [way(s, 1), way(s, 3)]).min_by(|a, b| cost(a).total_cmp(&cost(b))).expect("eight ways");
+    let best = ways
+        .into_iter()
+        .map(|way| {
+            way.iter()
+                .enumerate()
+                .map(|(i, &j)| [seen[j][0] - marked[i][0], seen[j][1] - marked[i][1]])
+                .collect::<Vec<_>>()
+        })
+        .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+        .expect("at least one way");
     out.extend(best.iter().flat_map(|d| [d[0] * BASE_WEIGHT, d[1] * BASE_WEIGHT]));
+}
+
+fn undistort_mark(mark: [f64; 2], p: &[f64; 8], aspect: f64) -> Option<[f64; 2]> {
+    let distorted = [(mark[0] - UNIT_H * aspect / 2.0) / p[6], (mark[1] - UNIT_H / 2.0) / p[6]];
+    let rd = distorted[0].hypot(distorted[1]);
+    let mut ru = rd;
+    for _ in 0..10 {
+        let r2 = ru * ru;
+        let slope = 1.0 + 3.0 * p[7] * r2;
+        if !slope.is_finite() || slope.abs() < 1e-8 {
+            return None;
+        }
+        ru = (ru - (ru * (1.0 + p[7] * r2) - rd) / slope).max(0.0);
+    }
+    let scale = if rd > 1e-12 { ru / rd } else { 1.0 };
+    Some([distorted[0] * scale, distorted[1] * scale])
+}
+
+/// Plate edges parallel to each base axis must pass through that axis's vanishing point. This constrains camera
+/// orientation without needing the plate's size or where it sits around the robot's base.
+fn plate_misses(p: &[f64; 8], marked: &[[f64; 2]], aspect: f64, out: &mut Vec<f64>) {
+    if marked.len() != 4 {
+        return;
+    }
+    let Some(points): Option<Vec<[f64; 2]>> = marked.iter().map(|&m| undistort_mark(m, p, aspect)).collect() else {
+        out.extend([1e4; 4]);
+        return;
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| {
+        let mut l = [a[1] - b[1], b[0] - a[0], a[0] * b[1] - b[0] * a[1]];
+        let norm = l[0].hypot(l[1]).max(1e-12);
+        l.iter_mut().for_each(|v| *v /= norm);
+        l
+    };
+    let lines = [
+        line(points[0], points[1]),
+        line(points[1], points[2]),
+        line(points[2], points[3]),
+        line(points[3], points[0]),
+    ];
+    let frame = crate::model::part_frames(&forward(&[0.0; 6]))[0];
+    let axes = [frame.column(0).xyz(), frame.column(1).xyz()];
+    let turn = Rotation3::new(V3::new(p[0], p[1], p[2]));
+    let directions = axes.map(|axis| turn * axis);
+    let spans = [
+        (points[1][0] - points[0][0]).hypot(points[1][1] - points[0][1]),
+        (points[2][0] - points[1][0]).hypot(points[2][1] - points[1][1]),
+        (points[3][0] - points[2][0]).hypot(points[3][1] - points[2][1]),
+        (points[0][0] - points[3][0]).hypot(points[0][1] - points[3][1]),
+    ];
+    let residuals = |x_axis: usize| {
+        std::array::from_fn::<_, 4, _>(|i| {
+            let d = directions[if i % 2 == 0 { x_axis } else { 1 - x_axis }];
+            let incidence = lines[i][0] * d.x + lines[i][1] * d.y + lines[i][2] * d.z;
+            incidence * p[6] * spans[i] * PLATE_AXIS_WEIGHT
+        })
+    };
+    let x_first = residuals(0);
+    let y_first = residuals(1);
+    let cost = |r: &[f64; 4]| r.iter().map(|v| v * v).sum::<f64>();
+    let best = if cost(&x_first) <= cost(&y_first) { x_first } else { y_first };
+    out.extend(best);
 }
 
 /// Where camera `fit` sees the base's corners (0..1 across, down), going round, to draw them.
@@ -465,6 +1045,15 @@ pub fn zoom_of_fov(fov: f64) -> f64 {
     SENSOR_H_MM / 2.0 / (fov.to_radians() / 2.0).tan() / WIDEST_MM
 }
 
+/// Zoom used by Reset Camera for the standard front and side views.
+pub fn reset_zoom_for_camera(number: u32) -> Option<f64> {
+    match number {
+        1 => Some(1.0),
+        2 => Some(4.0),
+        _ => None,
+    }
+}
+
 /// The focal length, in the fit's units, of a lens that sees `fov` degrees high.
 pub fn focal_of(fov: f64) -> f64 {
     UNIT_H / 2.0 / (fov.to_radians() / 2.0).tan()
@@ -482,10 +1071,21 @@ pub fn solve_with(points: &[Point], aspect: f64, fov: Option<f64>) -> Option<Fit
 
 /// Likewise, with the base drawn round in the picture too, if it is.
 pub fn solve_with_base(points: &[Point], aspect: f64, fov: Option<f64>, base: Option<&[[f64; 2]]>) -> Option<Fit> {
+    solve_with_base_and_plate(points, aspect, fov, base, None)
+}
+
+/// Likewise, with the fixed plate's four corners in order; its dimensions need not be known.
+pub fn solve_with_base_and_plate(
+    points: &[Point],
+    aspect: f64,
+    fov: Option<f64>,
+    base: Option<&[[f64; 2]]>,
+    plate: Option<&[[f64; 2]; 4]>,
+) -> Option<Fit> {
     if missing(points).is_some() {
         return None;
     }
-    let problem = Problem::new(points, &[], aspect, fov, base);
+    let problem = Problem::new_with_plate(points, &[], aspect, fov, base, plate);
     let bend = problem.numbers() >= BEND_NUMBERS;
     // A few points can be fitted by cameras that cannot be: try from many places, keep the best, then finish it.
     // Cameras that cannot be real come first only when no real one fits.
@@ -531,6 +1131,19 @@ pub fn refine_with_arm_and_base(
     base: Option<&[[f64; 2]]>,
     start: &Fit,
 ) -> ArmTry {
+    refine_with_arm_and_base_and_plate(points, pictures, aspect, fov, base, None, start)
+}
+
+/// Likewise, including a fixed rectangular plate whose edges follow the robot's base axes.
+pub fn refine_with_arm_and_base_and_plate(
+    points: &[Point],
+    pictures: &[ArmPicture],
+    aspect: f64,
+    fov: Option<f64>,
+    base: Option<&[[f64; 2]]>,
+    plate: Option<&[[f64; 2]; 4]>,
+    start: &Fit,
+) -> ArmTry {
     let p0 = params(start);
     let before = (on_yellow(&p0, pictures, aspect), arm_off(&p0, pictures, aspect));
     if pictures.is_empty() {
@@ -538,13 +1151,46 @@ pub fn refine_with_arm_and_base(
     }
     // Near the camera already, all the yellow helps; the spots to cover keep the arm from shrinking onto some of it.
     let whole = whole_with_cover(pictures, &with_cover(pictures, aspect));
-    let problem = Problem::new(points, &whole, aspect, fov, base);
+    let problem = Problem::new_with_plate(points, &whole, aspect, fov, base, plate);
     // Without the lens bending: the pictures say little about it, and with a narrow lens it runs away.
     let (p, _) = refine(p0, &problem, false, 60);
     let (p, _) = without_hidden(p, &problem, &|_| {});
     let after = (on_yellow(&p, pictures, aspect), arm_off(&p, pictures, aspect));
-    let fit = problem.fit(p).filter(|f| believable(f) && after.1 < before.1 * 0.98);
+    // With the base marked the fit weighs it against the arm, so it is better when the two together are nearer.
+    let nearer = if problem.base.is_empty() && problem.plate.is_empty() {
+        after.1 < before.1 * 0.98
+    } else {
+        problem.residuals(&p).norm_squared() < problem.residuals(&p0).norm_squared() * 0.98
+    };
+    let fit = problem.fit(p).filter(|f| believable(f) && nearer);
     ArmTry { fit, before, after }
+}
+
+/// How far a camera puts the arm from the yellow and the base from its marked corners, weighed together as the fit
+/// weighs them: to choose between cameras when the base is marked. Smaller is better.
+pub fn arm_and_base_off(
+    fit: &Fit,
+    points: &[Point],
+    pictures: &[ArmPicture],
+    aspect: f64,
+    fov: Option<f64>,
+    base: &[[f64; 2]],
+) -> f64 {
+    arm_and_base_and_plate_off(fit, points, pictures, aspect, fov, Some(base), None)
+}
+
+/// How far a camera puts the arm, base and fixed plate from their marks, weighed as the fit weighs them.
+pub fn arm_and_base_and_plate_off(
+    fit: &Fit,
+    points: &[Point],
+    pictures: &[ArmPicture],
+    aspect: f64,
+    fov: Option<f64>,
+    base: Option<&[[f64; 2]]>,
+    plate: Option<&[[f64; 2]; 4]>,
+) -> f64 {
+    let whole = whole_with_cover(pictures, &with_cover(pictures, aspect));
+    Problem::new_with_plate(points, &whole, aspect, fov, base, plate).residuals(&params(fit)).norm_squared()
 }
 
 /// Find a camera from pictures of the arm standing still alone, with no clicks: from at least [`AUTO_PICTURES`], at
@@ -568,6 +1214,18 @@ pub fn solve_from_pictures_and_base(
     base: Option<&[[f64; 2]]>,
     progress: &dyn Fn(f32),
 ) -> ArmTry {
+    solve_from_pictures_and_base_and_plate(pictures, aspect, fov, base, None, progress)
+}
+
+/// Likewise, with the fixed plate's four corners in order; its dimensions need not be known.
+pub fn solve_from_pictures_and_base_and_plate(
+    pictures: &[ArmPicture],
+    aspect: f64,
+    fov: Option<f64>,
+    base: Option<&[[f64; 2]]>,
+    plate: Option<&[[f64; 2]; 4]>,
+    progress: &dyn Fn(f32),
+) -> ArmTry {
     let none = ArmTry { fit: None, before: (0.0, ARM_FAR as f64), after: (0.0, ARM_FAR as f64) };
     let Some(first) = pictures.first() else { return none };
     if pictures.len() < AUTO_PICTURES || pictures.iter().any(|p| (p.cols, p.rows) != (first.cols, first.rows)) {
@@ -588,7 +1246,9 @@ pub fn solve_from_pictures_and_base(
     }
     let focal = fov.map(focal_of);
     let base = in_units(base.unwrap_or_default(), aspect);
-    let guess = Problem { clicks, pictures: &[], aspect, focal, reach: ARM_FAR, base: base.clone() };
+    let plate = in_units(plate.map_or(&[][..], |p| &p[..]), aspect);
+    let guess =
+        Problem { clicks, pictures: &[], aspect, focal, reach: ARM_FAR, base: base.clone(), plate: plate.clone() };
     // The first guesses are about a fifth of the work, fitting the best of them to the pictures the rest.
     let first_guesses = starts(&guess);
     let mut tried: Vec<([f64; 8], f64)> =
@@ -608,8 +1268,24 @@ pub fn solve_from_pictures_and_base(
         }
     }
     let covering = with_cover(pictures, aspect);
-    let wide = Problem { clicks: vec![], pictures: &covering, aspect, focal, reach: FAR_MOST, base: base.clone() };
-    let near = Problem { clicks: vec![], pictures: &covering, aspect, focal, reach: ARM_FAR, base: base.clone() };
+    let wide = Problem {
+        clicks: vec![],
+        pictures: &covering,
+        aspect,
+        focal,
+        reach: FAR_MOST,
+        base: base.clone(),
+        plate: plate.clone(),
+    };
+    let near = Problem {
+        clicks: vec![],
+        pictures: &covering,
+        aspect,
+        focal,
+        reach: ARM_FAR,
+        base: base.clone(),
+        plate: plate.clone(),
+    };
     // Which camera is best is told by the moving yellow; how good it is, by all the yellow, as the arm also stands
     // where it was in most pictures.
     let score = |p: &[f64; 8]| (near_yellow(p, pictures, aspect, NEAR_CELLS), arm_off(p, &covering, aspect));
@@ -654,6 +1330,7 @@ pub fn solve_from_pictures_and_base(
                     focal: held,
                     reach: FAR_MOST,
                     base: base.clone(),
+                    plate: plate.clone(),
                 },
                 &Problem {
                     clicks: vec![],
@@ -662,6 +1339,7 @@ pub fn solve_from_pictures_and_base(
                     focal: held,
                     reach: ARM_FAR,
                     base: base.clone(),
+                    plate: plate.clone(),
                 },
             )
         },
@@ -670,18 +1348,25 @@ pub fn solve_from_pictures_and_base(
     let best = refined
         .into_iter()
         .filter(|p| p.iter().all(|v| v.is_finite()) && believable_params(p))
-        .min_by(|a, b| score(a).1.total_cmp(&score(b).1));
+        .min_by(|a, b| near.fit_cost(a).total_cmp(&near.fit_cost(b)));
     let before = picked.first().map_or(none.before, score);
     let Some(p) = best else { return ArmTry { before, ..none } };
     // Last, all the yellow and the whole arm, from where the moving yellow put it: the parts that hardly move can tell
-    // distance from zoom. Kept only when the arm is then clearly nearer the yellow: a far, narrow camera can slide a
-    // long way along its line of sight for nothing, and the first answer is as good then.
+    // distance from zoom. Keep the polish only when it clearly improves the fit objective.
     let whole = whole_with_cover(pictures, &covering);
-    let all = Problem { clicks: vec![], pictures: &whole, aspect, focal, reach: ARM_FAR, base: base.clone() };
+    let all = Problem {
+        clicks: vec![],
+        pictures: &whole,
+        aspect,
+        focal,
+        reach: ARM_FAR,
+        base: base.clone(),
+        plate: plate.clone(),
+    };
     let (polished, _) = refine(p, &all, false, 60);
     let kept = polished.iter().all(|v| v.is_finite())
         && believable_params(&polished)
-        && arm_off(&polished, &whole, aspect) <= arm_off(&p, &whole, aspect) * 0.97;
+        && all.fit_cost(&polished) <= all.fit_cost(&p) * 0.97;
     let p = if kept { polished } else { p };
     let (p, _) = without_hidden(p, &all, &|f| progress(0.97 + 0.03 * f));
     progress(1.0);
@@ -711,7 +1396,7 @@ fn hidden_points(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64) -> Option<V
 
 /// Camera `p` fitted again to `problem`'s pictures without the arm's points that are hidden on the real robot, which
 /// otherwise pull it towards yellow they cannot reach; twice, as a better camera shows better what is hidden. Kept
-/// only when it stays believable and the arm that shows lands nearer the yellow. Also the points left out.
+/// only when it stays believable and improves the fit objective. Also the points left out.
 fn without_hidden(mut p: [f64; 8], problem: &Problem, progress: &dyn Fn(f32)) -> ([f64; 8], Option<Vec<bool>>) {
     let mut left_out = None;
     for round in 0..2 {
@@ -725,12 +1410,11 @@ fn without_hidden(mut p: [f64; 8], problem: &Problem, progress: &dyn Fn(f32)) ->
             focal: problem.focal,
             reach: problem.reach,
             base: problem.base.clone(),
+            plate: problem.plate.clone(),
         };
         let (q, _) = refine(p, &fewer, false, 40);
         progress((round + 1) as f32 / 2.0);
-        if !(q.iter().all(|v| v.is_finite()) && believable_params(&q))
-            || arm_off(&q, &shown, problem.aspect) >= arm_off(&p, &shown, problem.aspect)
-        {
+        if !(q.iter().all(|v| v.is_finite()) && believable_params(&q)) || fewer.fit_cost(&q) >= fewer.fit_cost(&p) {
             break;
         }
         (p, left_out) = (q, Some(hidden));
@@ -788,6 +1472,9 @@ struct Saved {
     /// The panel's reported tip position in each picture, in WORLD inches.
     #[serde(default)]
     tips: Vec<[f64; 3]>,
+    /// Known stream overlays in the reduced picture coordinate system.
+    #[serde(default)]
+    excluded: Vec<Vec<Region>>,
 }
 
 /// Save pictures of the arm in `dir`, small, with the arm's joints in each, to look at and to work the camera out from
@@ -809,6 +1496,7 @@ pub fn save_pictures(
         fov,
         joints: pictures.iter().map(|p| p.q).collect(),
         tips: pictures.iter().map(|p| p.tip).collect(),
+        excluded: pictures.iter().map(|p| p.excluded.clone()).collect(),
     };
     let json = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("pictures.json"), json).map_err(|e| e.to_string())
@@ -828,16 +1516,25 @@ pub fn load_pictures(dir: &std::path::Path) -> Result<(Vec<ArmPicture>, f64, Opt
             [pose[0], pose[1], pose[2]]
         });
         // Too little yellow is left out, as when it was taken.
-        out.extend(ArmPicture::new_with_tip(&Frame { w, h, bgra }, *q, tip));
+        let excluded = saved.excluded.get(i).map_or(&[][..], Vec::as_slice);
+        if let Some(mut pic) = ArmPicture::new_with_tip_excluding(&Frame { w, h, bgra }, *q, tip, excluded) {
+            pic.forget_source();
+            out.push(pic);
+        }
     }
     Ok((out, saved.aspect, saved.fov))
 }
 
 /// Which cells are yellow in nearly every picture: something standing there, not the arm moving.
 fn still_yellow(pictures: &[ArmPicture]) -> Vec<bool> {
-    let n = pictures.len();
     (0..pictures.first().map_or(0, |p| p.yellow.len()))
-        .map(|i| pictures.iter().filter(|p| p.yellow.get(i) == Some(&true)).count() * 4 >= n * 3)
+        .map(|i| {
+            let (yellow, valid) = pictures.iter().fold((0, 0), |(yellow, valid), p| {
+                let seen = p.valid.get(i) == Some(&true);
+                (yellow + (seen && p.yellow.get(i) == Some(&true)) as usize, valid + seen as usize)
+            });
+            valid > 0 && yellow * 4 >= valid * 3
+        })
         .collect()
 }
 
@@ -1106,7 +1803,7 @@ fn is_yellow([r, g, b]: [u8; 3]) -> bool {
 
 /// A picture of the arm standing still at known joints, kept small: how far each cell is from yellow in it, and where
 /// the arm's yellow points were.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ArmPicture {
     pub q: Joints,
     /// The spike's position from the panel's WORLD read-out, in inches.
@@ -1115,6 +1812,13 @@ pub struct ArmPicture {
     rows: usize,
     /// The small picture's colours, to save it, and which cells are yellow. Shared between copies: they are large.
     rgb: Arc<Vec<[u8; 3]>>,
+    /// Cells hidden by stream UI overlays; they cannot be used as evidence for or against the fit.
+    valid: Arc<Vec<bool>>,
+    /// The excluded rectangles in this reduced picture's pixel coordinates, for saving and refitting later.
+    excluded: Vec<Region>,
+    /// Full-resolution source, kept only for recent live pictures so flange bolts can be found accurately.
+    source: Option<Arc<Frame>>,
+    source_excluded: Vec<Region>,
     yellow: Arc<Vec<bool>>,
     /// How far each cell is from yellow, in this picture's own cells.
     far: Arc<Vec<f32>>,
@@ -1126,12 +1830,29 @@ pub struct ArmPicture {
     cover: Vec<[f64; 2]>,
 }
 
+impl std::fmt::Debug for ArmPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArmPicture")
+            .field("q", &self.q)
+            .field("tip", &self.tip)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("source", &self.source.is_some())
+            .field("excluded", &self.excluded)
+            .finish_non_exhaustive()
+    }
+}
+
 /// How far each cell is from the nearest yellow one, in two sweeps, at most FAR_MOST of [`CELL_ROWS`]' cells.
-fn distances(yellow: &[bool], cols: usize, rows: usize) -> Vec<f32> {
+fn distances(yellow: &[bool], valid: &[bool], cols: usize, rows: usize) -> Vec<f32> {
     let most = FAR_MOST * rows as f32 / CELL_ROWS as f32;
     let mut far: Vec<f32> = yellow.iter().map(|&y| if y { 0.0 } else { most }).collect();
     const D: f32 = std::f32::consts::SQRT_2;
-    let near = |far: &mut Vec<f32>, i: usize, j: usize, d: f32| far[i] = far[i].min(far[j] + d);
+    let near = |far: &mut Vec<f32>, i: usize, j: usize, d: f32| {
+        if valid[i] && valid[j] {
+            far[i] = far[i].min(far[j] + d);
+        }
+    };
     for y in 0..rows {
         for x in 0..cols {
             let i = y * cols + x;
@@ -1169,6 +1890,28 @@ fn distances(yellow: &[bool], cols: usize, rows: usize) -> Vec<f32> {
     far
 }
 
+fn reduced_regions(frame: &Frame, cols: usize, rows: usize, regions: &[Region]) -> Vec<Region> {
+    let span = |start: i64, end: i64, source: usize, output: usize| {
+        let sample = |i: usize| ((2 * i + 1) * source / (2 * output)).min(source.saturating_sub(1)) as i64;
+        let first = (0..output).find(|&i| sample(i) >= start).unwrap_or(output);
+        let past = (0..output).find(|&i| sample(i) >= end).unwrap_or(output);
+        (first, past)
+    };
+    regions
+        .iter()
+        .filter_map(|r| {
+            let (left, right) = span(r.left as i64, r.left as i64 + r.width as i64, frame.w, cols);
+            let (top, bottom) = span(r.top as i64, r.top as i64 + r.height as i64, frame.h, rows);
+            (right > left && bottom > top).then_some(Region {
+                left: left as i32,
+                top: top as i32,
+                width: (right - left) as u32,
+                height: (bottom - top) as u32,
+            })
+        })
+        .collect()
+}
+
 impl ArmPicture {
     /// None if there is too little yellow in the picture to go by.
     pub fn new(frame: &Frame, q: Joints) -> Option<ArmPicture> {
@@ -1178,31 +1921,77 @@ impl ArmPicture {
 
     /// As [`ArmPicture::new`], keeping the panel's measured tip position instead of deriving it from the joint model.
     pub fn new_with_tip(frame: &Frame, q: Joints, tip: [f64; 3]) -> Option<ArmPicture> {
+        Self::new_with_tip_excluding(frame, q, tip, &[])
+    }
+
+    /// As [`ArmPicture::new_with_tip`], ignoring known stream overlays in source-frame pixel coordinates.
+    pub fn new_with_tip_excluding(frame: &Frame, q: Joints, tip: [f64; 3], excluded: &[Region]) -> Option<ArmPicture> {
         let rows = ARM_ROWS.min(frame.h);
         let cols = (rows * frame.w / frame.h.max(1)).max(1);
-        let mut rgb = Vec::with_capacity(cols * rows);
+        let (mut rgb, mut valid) = (Vec::with_capacity(cols * rows), Vec::with_capacity(cols * rows));
         for y in 0..rows {
             for x in 0..cols {
                 let px = ((2 * x + 1) * frame.w / (2 * cols)).min(frame.w - 1);
                 let py = ((2 * y + 1) * frame.h / (2 * rows)).min(frame.h - 1);
-                rgb.push(frame.pixel(px, py));
+                let excluded = excluded.iter().any(|r| {
+                    let (px, py) = (px as i64, py as i64);
+                    let (left, top) = (r.left as i64, r.top as i64);
+                    px >= left && py >= top && px < left + r.width as i64 && py < top + r.height as i64
+                });
+                valid.push(!excluded);
+                rgb.push(if excluded { [0, 0, 0] } else { frame.pixel(px, py) });
             }
         }
-        let yellow: Vec<bool> = rgb.iter().map(|&c| is_yellow(c)).collect();
-        if yellow.iter().filter(|&&y| y).count() * 500 < cols * rows {
+        let valid_count = valid.iter().filter(|&&v| v).count();
+        if valid_count == 0 {
             return None;
         }
-        let far = Arc::new(distances(&yellow, cols, rows));
+        let reduced_excluded = reduced_regions(frame, cols, rows, excluded);
+        let yellow: Vec<bool> = rgb.iter().map(|&c| is_yellow(c)).collect();
+        if yellow.iter().zip(&valid).filter(|(y, v)| **y && **v).count() * 500 < valid_count {
+            return None;
+        }
+        let far = Arc::new(distances(&yellow, &valid, cols, rows));
         let frames = crate::model::part_frames(&forward(&q));
         let arm = ARM.iter().map(|&(k, x)| (frames[k] * x.push(1.0)).xyz()).collect();
-        let (rgb, yellow, which) = (Arc::new(rgb), Arc::new(yellow), (0..ARM.len()).collect());
-        Some(ArmPicture { q, tip, cols, rows, rgb, yellow, far, arm, which, cover: vec![] })
+        let (rgb, valid, yellow, which) = (Arc::new(rgb), Arc::new(valid), Arc::new(yellow), (0..ARM.len()).collect());
+        Some(ArmPicture {
+            q,
+            tip,
+            cols,
+            rows,
+            rgb,
+            valid,
+            excluded: reduced_excluded,
+            source: Some(Arc::new(frame.clone())),
+            source_excluded: excluded.to_vec(),
+            yellow,
+            far,
+            arm,
+            which,
+            cover: vec![],
+        })
     }
 
     /// The reduced RGB image used by calibration, as a frame for vision models.
     pub fn frame(&self) -> Frame {
         let bgra = self.rgb.iter().flat_map(|[r, g, b]| [*b, *g, *r, 255]).collect();
         Frame { w: self.cols, h: self.rows, bgra }
+    }
+
+    /// The original picture, if this is a recent live calibration picture.
+    pub fn source_frame(&self) -> Option<&Frame> {
+        self.source.as_deref()
+    }
+
+    /// Stream overlays in the original picture's pixel coordinates.
+    pub fn source_excluded(&self) -> &[Region] {
+        &self.source_excluded
+    }
+
+    /// Drop the full-resolution image once it is no longer needed for bolt detection.
+    pub fn forget_source(&mut self) {
+        self.source = None;
     }
 
     /// This picture's cells per [`CELL_ROWS`]' cell.
@@ -1238,16 +2027,17 @@ impl ArmPicture {
         for _ in 0..(self.fine().round() as usize).max(1) {
             near_still = (0..near_still.len()).map(|i| near_still[i] || around(i, &|j| near_still[j]) > 0).collect();
         }
-        let loose: Vec<bool> = self.yellow.iter().zip(&near_still).map(|(y, s)| *y && !s).collect();
+        let loose: Vec<bool> =
+            self.yellow.iter().zip(&near_still).zip(self.valid.iter()).map(|((y, s), v)| *y && !s && *v).collect();
         // The arm is solid; a lone yellow cell is a twinkling light or noise.
         let moving: Vec<bool> = (0..loose.len()).map(|i| loose[i] && around(i, &|j| loose[j]) >= 3).collect();
         let cells: Vec<usize> = (0..moving.len()).filter(|&i| moving[i]).collect();
         let every = cells.len().div_ceil(MOST).max(1);
         let cover = cells.iter().step_by(every).map(|&i| self.spot(i, aspect)).collect();
-        if cells.len() * 2000 < self.cols * self.rows {
+        if cells.len() * 2000 < self.valid.iter().filter(|&&v| v).count() {
             return ArmPicture { cover, ..self.clone() };
         }
-        let far = Arc::new(distances(&moving, self.cols, self.rows));
+        let far = Arc::new(distances(&moving, &self.valid, self.cols, self.rows));
         // The arm's points that stay put are where yellow stands still, which is left out: they are left out too.
         let kept = ArmPicture { cover, far, yellow: Arc::new(moving), ..self.clone() };
         kept.keeping(moving_points)
@@ -1284,7 +2074,7 @@ impl ArmPicture {
             sy += (i / self.cols) as f64 + 0.5;
             n += 1;
         }
-        (n * 2000 >= self.cols * self.rows)
+        (n * 2000 >= self.valid.iter().filter(|&&v| v).count())
             .then(|| [sx / n as f64 / self.cols as f64 * UNIT_H * aspect, sy / n as f64 / self.rows as f64 * UNIT_H])
     }
 
@@ -1297,6 +2087,13 @@ impl ArmPicture {
             return None;
         }
         let (x, y) = (gx as usize, gy as usize);
+        if !self.valid[y * self.cols + x]
+            || !self.valid[y * self.cols + x + 1]
+            || !self.valid[(y + 1) * self.cols + x]
+            || !self.valid[(y + 1) * self.cols + x + 1]
+        {
+            return None;
+        }
         let (fx, fy) = ((gx - x as f64) as f32, (gy - y as f64) as f32);
         let at = |x: usize, y: usize| self.far[y * self.cols + x];
         let top = at(x, y) * (1.0 - fx) + at(x + 1, y) * fx;
@@ -1529,21 +2326,128 @@ mod tests {
             assert_eq!(r.len(), 2 * marked.len());
             r.iter().all(|m| m.abs() < 1e-6)
         };
-        // All four, from any corner either way round; or two or three next to each other, either way along.
+        // All four from any corner either way round, any pair, or three consecutive corners either way along.
         for marked in [
             vec![seen[0], seen[1], seen[2], seen[3]],
             vec![seen[2], seen[3], seen[0], seen[1]],
             vec![seen[3], seen[2], seen[1], seen[0]],
             vec![seen[1], seen[2], seen[3]],
             vec![seen[0], seen[3], seen[2]],
-            vec![seen[3], seen[0]],
-            vec![seen[1], seen[2]],
         ] {
             assert!(zero(&marked), "{marked:?}");
         }
-        // Moved, or two corners that are across the base from each other, they are off.
+        for i in 0..4 {
+            for j in i + 1..4 {
+                assert!(zero(&[seen[i], seen[j]]), "{i}, {j}");
+            }
+        }
+        // A moved corner is still off.
         assert!(!zero(&seen.map(|[x, y]| [x + 0.02, y])));
-        assert!(!zero(&[seen[0], seen[2]]));
+    }
+
+    #[test]
+    fn a_traced_base_outline_shows_only_its_mesh_matches() {
+        let (truth, aspect) = (true_fit(), 16.0 / 9.0);
+        let edge = projected_base_edge_components(&params(&truth), aspect)
+            .into_iter()
+            .flatten()
+            .next()
+            .expect("visible base edges");
+        let outline: Vec<[f64; 2]> = (0..5)
+            .map(|k| {
+                let t = k as f64 / 4.0;
+                let [a, b] = edge.segment;
+                [(a[0] + (b[0] - a[0]) * t) / (UNIT_H * aspect), (a[1] + (b[1] - a[1]) * t) / UNIT_H]
+            })
+            .collect();
+        let mut exact = Vec::new();
+        base_misses(&params(&truth), &in_units(&outline, aspect), aspect, &mut exact);
+        assert_eq!(exact.len(), 4 * OUTLINE_SAMPLES);
+        assert!(exact.iter().all(|m| m.abs() < 1e-6));
+        let preview = base_outline_matches(&truth, aspect, &outline).expect("a connected feature is visible");
+        let project_to_picture = |[a, b]: [[f64; 2]; 2]| {
+            [[a[0] / (UNIT_H * aspect), a[1] / UNIT_H], [b[0] / (UNIT_H * aspect), b[1] / UNIT_H]]
+        };
+        let components: Vec<Vec<_>> = projected_base_edge_components(&params(&truth), aspect)
+            .into_iter()
+            .map(|c| c.into_iter().map(|edge| project_to_picture(edge.segment)).collect())
+            .collect();
+        let samples = sample_outline(&in_units(&outline, aspect), 32);
+        assert_eq!(preview.len(), samples.len());
+        for (pair, sample) in preview.iter().zip(samples) {
+            let marked = [sample[0] / (UNIT_H * aspect), sample[1] / UNIT_H];
+            assert!((pair[0][0] - marked[0]).abs() < 1e-12 && (pair[0][1] - marked[1]).abs() < 1e-12);
+            assert!(
+                components.iter().flatten().any(|&[a, b]| {
+                    let nearest = nearest_on_segment(pair[1], [a, b]);
+                    (nearest[0] - pair[1][0]).hypot(nearest[1] - pair[1][1]) < 1e-9
+                }),
+                "each preview match must land on a projected mesh edge"
+            );
+            assert!(
+                (pair[0][0] - pair[1][0]).hypot(pair[0][1] - pair[1][1]) < 1e-6,
+                "the trace lies on this edge, so its mesh match should coincide"
+            );
+        }
+
+        let shifted: Vec<[f64; 2]> = outline.iter().map(|[x, y]| [x + 0.01, *y]).collect();
+        let mut off = Vec::new();
+        base_misses(&params(&truth), &in_units(&shifted, aspect), aspect, &mut off);
+        assert!(off.iter().any(|m| m.abs() > 1.0));
+    }
+
+    #[test]
+    fn an_outline_match_cannot_jump_between_unconnected_edges() {
+        let samples = sample_outline(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 32);
+        let edges = [
+            ProjectedBaseEdge { index: 0, segment: [[0.0, 0.0], [1.0, 0.0]] },
+            ProjectedBaseEdge { index: 1, segment: [[1.0, 0.0], [1.0, 1.0]] },
+            ProjectedBaseEdge { index: 2, segment: [[1.0, 1.0], [0.0, 1.0]] },
+            ProjectedBaseEdge { index: 3, segment: [[0.0, 1.0], [0.0, 0.0]] },
+            ProjectedBaseEdge { index: 4, segment: [[0.0, 0.0], [1.0, 1.0]] },
+        ];
+        let neighbors = vec![vec![1, 3], vec![0, 2], vec![1, 3], vec![0, 2], vec![]];
+        let (cost, path, matches) = ordered_outline_match(&samples, &edges, &neighbors).expect("closed edge path");
+        assert!(cost < 1e-12, "a connected square fits exactly: {cost}");
+        assert_eq!(matches.len(), samples.len());
+        assert!(!path.contains(&4), "the tempting disconnected diagonal cannot form the outline");
+        assert!(
+            path.iter().enumerate().all(|(i, &edge)| {
+                let next = path[(i + 1) % path.len()];
+                edge == next || neighbors[edge].contains(&next)
+            }),
+            "each successive match, including closure, must touch in the mesh"
+        );
+    }
+
+    #[test]
+    fn a_marked_base_counts_when_scoring_camera_fits() {
+        let (truth, aspect) = (true_fit(), 16.0 / 9.0);
+        let seen = base_seen(&truth, aspect).expect("in view");
+        let problem = Problem::new_with_plate(&[], &[], aspect, None, Some(&seen[..2]), None);
+        let moved = Fit { at: [truth.at[0] + 0.5, truth.at[1], truth.at[2]], ..truth.clone() };
+        let (right, wrong) = (params(&truth), params(&moved));
+
+        assert_eq!(arm_off(&right, &[], aspect), arm_off(&wrong, &[], aspect));
+        assert!(problem.fit_cost(&right) < problem.fit_cost(&wrong));
+    }
+
+    #[test]
+    fn a_plate_mark_scores_its_axis_directions_and_undoes_lens_bend() {
+        let (truth, aspect) = (true_fit(), 16.0 / 9.0);
+        let frame = crate::model::part_frames(&forward(&[0.0; 6]))[0];
+        let corners = [[-0.6, -0.5, 0.0], [0.6, -0.5, 0.0], [0.6, 0.5, 0.0], [-0.6, 0.5, 0.0]];
+        let seen = corners.map(|[x, y, z]| {
+            truth.project((frame * V3::new(x, y, z).push(1.0)).xyz(), aspect).expect("plate corner in view")
+        });
+        let problem = Problem::new_with_plate(&[], &[], aspect, None, None, Some(&seen));
+        let plate_cost = |fit: &Fit| problem.residuals(&params(fit)).rows(2, 4).norm_squared();
+        let right = plate_cost(&truth);
+        let wrong_fit = Fit { turn: [truth.turn[0], truth.turn[1], truth.turn[2] + 0.05], ..truth.clone() };
+        let wrong = plate_cost(&wrong_fit);
+
+        assert!(right < 1e-8, "known camera should fit its plate edges: {right}");
+        assert!(wrong > right + 1e-5, "a changed orientation should miss the plate edges: {wrong}");
     }
 
     #[test]
@@ -1566,6 +2470,67 @@ mod tests {
                 off(&with),
                 off(&alone)
             );
+        }
+    }
+
+    #[test]
+    fn a_line_of_sight_goes_back_through_what_the_camera_sees() {
+        let (fit, aspect) = (true_fit(), 16.0 / 9.0);
+        for x in [V3::new(1.5, 0.0, 0.3), V3::new(1.2, 0.6, 1.1), V3::new(2.0, -0.7, 0.0)] {
+            let uv = fit.project(x, aspect).expect("in front");
+            let (o, d) = fit.ray(uv, aspect);
+            let off = (x - o - d * d.dot(&(x - o))).norm();
+            assert!(off < 1e-6, "{x:?} is {off} m off its line of sight");
+        }
+    }
+
+    #[test]
+    fn two_cameras_find_the_tip_and_say_how_far_the_panel_is() {
+        let aspect = 16.0 / 9.0;
+        let front = true_fit();
+        // A second camera off to the side, looking at the same spot.
+        let at = V3::new(1.0, -6.0, 2.5);
+        let look = (V3::new(1.5, 0.0, 0.3) - at).normalize();
+        let right = look.cross(&V3::z()).normalize();
+        let down = look.cross(&right);
+        let side = Fit {
+            turn: turn_of(&Matrix3::from_rows(&[right.transpose(), down.transpose(), look.transpose()])).into(),
+            at: at.into(),
+            bend: 0.0,
+            ..front.clone()
+        };
+        let cams: Vec<Camera> =
+            [front, side].into_iter().map(|f| Camera { aspect, fit: Some(f), ..Default::default() }).collect();
+        let inches = |x: V3| -> [f64; 3] { ((x - world_to_base([0.0; 3])) / crate::common::INCH).into() };
+        let places = [V3::new(1.5, 0.0, 0.3), V3::new(1.2, 0.4, 0.9), V3::new(1.8, -0.3, 0.5)];
+        // The panel says the tip is 10 mm higher than where both cameras see it.
+        let mut seen = Vec::new();
+        for x in places {
+            let said = inches(x + V3::new(0.0, 0.0, 0.010));
+            for (i, c) in cams.iter().enumerate() {
+                seen.push((i, c.fit.as_ref().unwrap().project(x, aspect).unwrap(), said));
+            }
+        }
+        let check = tip_check(&cams, &seen).expect("seen twice");
+        assert_eq!(check.places, 3);
+        assert!((check.off_mm - 10.0).abs() < 0.01 && check.gap_mm < 0.01, "{check:?}");
+        assert!(check.bias_mm[2] + 10.0 < 0.01 && check.bias_mm[0].abs() < 0.01, "{check:?}");
+        // Seen by one camera only, a place says nothing.
+        assert_eq!(tip_check(&cams, &seen[..1]), None);
+    }
+
+    #[test]
+    fn a_camera_that_puts_the_base_where_it_was_marked_scores_better() {
+        let (truth, aspect) = (true_fit(), 16.0 / 9.0);
+        let clicks: Vec<Point> = points(&truth, aspect, 0.0).into_iter().take(6).collect();
+        let seen = base_seen(&truth, aspect).expect("in view");
+        let moved = Fit { at: [truth.at[0] + 4.0, truth.at[1] - 3.0, truth.at[2] + 2.0], ..truth.clone() };
+        for marked in [&seen[..], &seen[1..3]] {
+            let (right, wrong) = (
+                arm_and_base_off(&truth, &clicks, &[], aspect, None, marked),
+                arm_and_base_off(&moved, &clicks, &[], aspect, None, marked),
+            );
+            assert!(right * 100.0 < wrong, "{} corners: {right} against {wrong}", marked.len());
         }
     }
 
@@ -1790,6 +2755,36 @@ mod tests {
     }
 
     #[test]
+    fn two_clicked_plate_corner_landmarks_refine_the_arm_image_fit() {
+        let (truth, aspect) = (true_fit(), 16.0 / 9.0);
+        let pictures: Vec<_> =
+            POSES.iter().map(|q| ArmPicture::new(&picture_of_arm(&truth, q), *q).expect("yellow arm")).collect();
+        let frame = crate::model::part_frames(&forward(&[0.0; 6]))[0];
+        let corners = [[-0.8, -0.5], [0.8, -0.5], [0.8, 0.5], [-0.8, 0.5]];
+        let world: Vec<_> = corners.iter().map(|[x, y]| (frame * V3::new(*x, *y, 0.0).push(1.0)).xyz()).collect();
+        let plate = world.iter().map(|&p| truth.project(p, aspect).expect("plate corner in view")).collect::<Vec<_>>();
+        let inches = |p: V3| -> [f64; 3] { ((p - world_to_base([0.0; 3])) / crate::common::INCH).into() };
+        let points: Vec<_> = [0, 1]
+            .into_iter()
+            .map(|i| Point { tip: inches(world[i]), at: plate[i], mark: Mark::Tip, q: None })
+            .collect();
+        let plate: [[f64; 2]; 4] = plate.try_into().expect("four plate corners");
+        let rough = Fit {
+            turn: [truth.turn[0] + 0.01, truth.turn[1] - 0.008, truth.turn[2] + 0.015],
+            at: [truth.at[0] + 0.18, truth.at[1] - 0.12, truth.at[2] + 0.08],
+            focal: truth.focal * 1.04,
+            ..truth.clone()
+        };
+        let cost = |fit: &Fit| arm_and_base_and_plate_off(fit, &points, &pictures, aspect, None, None, Some(&plate));
+        let before = cost(&rough);
+
+        let tried = refine_with_arm_and_base_and_plate(&points, &pictures, aspect, None, None, Some(&plate), &rough);
+
+        let fit = tried.fit.expect("two clicked points plus the arm images and plate constrain the fit");
+        assert!(cost(&fit) < before * 0.98, "fit cost did not improve: {before} -> {}", cost(&fit));
+    }
+
+    #[test]
     fn a_measured_lens_is_kept_and_pins_the_camera_down() {
         // The first try on the stream again: six tips close together, clicked a few pixels off.
         let at = world_to_base([440.0, -350.0, 120.0]);
@@ -1882,6 +2877,10 @@ mod tests {
             cols: 2,
             rows: 2,
             rgb: Arc::new(vec![[0; 3]; 4]),
+            valid: Arc::new(vec![true; 4]),
+            excluded: vec![],
+            source: None,
+            source_excluded: vec![],
             yellow: Arc::new(vec![false; 4]),
             far: Arc::new(vec![FAR_MOST; 4]),
             arm: vec![V3::new(10.0, 0.0, 1.0)],
@@ -1892,6 +2891,34 @@ mod tests {
         pic.misses(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1000.0, 0.0], 1.0, ARM_FAR, &mut misses);
         assert_eq!(misses.len(), 1);
         assert!(misses[0] > 0.0);
+    }
+
+    #[test]
+    fn stream_overlays_are_excluded_from_arm_pixels_and_tip_images() {
+        let yellow = [0, 220, 255, 255];
+        let frame = Frame { w: 32, h: 18, bgra: yellow.repeat(32 * 18) };
+        let overlay = [Region { left: 0, top: 0, width: 16, height: 18 }];
+        let pic = ArmPicture::new_with_tip_excluding(&frame, [0.0; 6], [0.0; 3], &overlay).expect("visible yellow");
+        let aspect = frame.w as f64 / frame.h as f64;
+
+        assert_eq!(pic.source_frame().expect("full-resolution source").pixel(24, 4), [255, 220, 0]);
+        assert_eq!(pic.source_excluded(), overlay.as_slice());
+        assert_eq!(pic.frame().pixel(4, 4), [0, 0, 0], "the AI must not see overlay pixels");
+        assert_eq!(pic.frame().pixel(24, 4), [255, 220, 0]);
+        assert_eq!(pic.far_at([0.1 * UNIT_H * aspect, 0.5 * UNIT_H], aspect), None);
+        assert_eq!(pic.far_at([0.75 * UNIT_H * aspect, 0.5 * UNIT_H], aspect), Some(0.0));
+
+        let mut overlay_only = frame.clone();
+        for y in 0..overlay_only.h {
+            for x in 16..overlay_only.w {
+                let i = (y * overlay_only.w + x) * 4;
+                overlay_only.bgra[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        assert!(
+            ArmPicture::new_with_tip_excluding(&overlay_only, [0.0; 6], [0.0; 3], &overlay).is_none(),
+            "yellow found only in the overlay cannot qualify as an arm picture"
+        );
     }
 
     #[test]
@@ -1952,6 +2979,13 @@ mod tests {
         for z in [1.0, 2.0, 4.0, 12.5] {
             assert!((zoom_of_fov(fov_of_zoom(z)) - z).abs() < 1e-9);
         }
+        assert!(true_fit().matches_fov(None));
+        assert!(Fit { focal: focal_of(fov_of_zoom(1.0)), ..true_fit() }.matches_fov(Some(fov_of_zoom(1.0))));
+        assert!(!true_fit().matches_fov(Some(fov_of_zoom(1.0))));
+        assert_eq!(
+            (reset_zoom_for_camera(1), reset_zoom_for_camera(2), reset_zoom_for_camera(3)),
+            (Some(1.0), Some(4.0), None)
+        );
         // Fully zoomed out is within what a camera is believed to see.
         assert!(fov_of_zoom(1.0) <= FOV_DEG.1);
     }
@@ -1963,7 +2997,13 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, q)| {
-                ArmPicture::new_with_tip(&picture_of_arm(&truth, q), *q, [i as f64, -2.0, 3.0]).expect("yellow")
+                ArmPicture::new_with_tip_excluding(
+                    &picture_of_arm(&truth, q),
+                    *q,
+                    [i as f64, -2.0, 3.0],
+                    &[Region { left: 0, top: 0, width: 24, height: 24 }],
+                )
+                .expect("yellow")
             })
             .collect();
         let dir = std::env::temp_dir().join(format!("r08-saved-pictures-{}", std::process::id()));
@@ -1972,17 +3012,19 @@ mod tests {
         assert_eq!((back.len(), aspect, fov), (pics.len(), 16.0 / 9.0, Some(30.0)));
         for (a, b) in pics.iter().zip(&back) {
             assert_eq!(
-                (a.q, a.tip, a.cols, a.rows, &a.yellow, &a.far),
-                (b.q, b.tip, b.cols, b.rows, &b.yellow, &b.far)
+                (a.q, a.tip, a.cols, a.rows, &a.valid, &a.excluded, &a.yellow, &a.far),
+                (b.q, b.tip, b.cols, b.rows, &b.valid, &b.excluded, &b.yellow, &b.far)
             );
         }
         let saved_path = dir.join("pictures.json");
         let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved_path).unwrap()).unwrap();
         saved.as_object_mut().unwrap().remove("tips");
+        saved.as_object_mut().unwrap().remove("excluded");
         std::fs::write(&saved_path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let (legacy, _, _) = load_pictures(&dir).unwrap();
         let pose = pose_of(&pics[0].q);
         assert_eq!(legacy[0].tip, [pose[0], pose[1], pose[2]]);
+        assert!(legacy[0].excluded.is_empty(), "old saved pictures have no overlay mask");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

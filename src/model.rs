@@ -268,7 +268,7 @@ pub fn floor_lines() -> Vec<Vertex> {
 }
 
 /// Length of each axis drawn at the spike's tip, metres.
-const AXIS_LENGTH: f64 = 0.25;
+pub const AXIS_LENGTH: f64 = 0.25;
 pub const AXIS_COLORS: [[u8; 3]; 3] = [[235, 90, 90], [90, 205, 120], [100, 160, 255]];
 
 /// The panel's X, Y and Z, from the origin: drawn at the spike's tip, they show which way each jogs it. The WORLD

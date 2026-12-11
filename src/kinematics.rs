@@ -147,10 +147,15 @@ fn rotation_error(cur: &Matrix3<f64>, target: &Matrix3<f64>) -> V3 {
     V3::new(r[(2, 1)] - r[(1, 2)], r[(0, 2)] - r[(2, 0)], r[(1, 0)] - r[(0, 1)]) * (angle / (2.0 * angle.sin()))
 }
 
-/// J4 and J6 turn without end, so only the others are held to their limits.
-fn clamp_joints(mut q: Joints) -> Joints {
+/// How far past the controller's limits (degrees) a joint may be found when the robot is seen there: the limits are
+/// read from its settings, and it has been seen past them.
+pub const SEEN_BEYOND_DEG: f64 = 45.0;
+
+/// Held to the limits widened by `wider` degrees each way. J4 and J6 turn without end, so only the others are held.
+fn clamp_joints_by(mut q: Joints, wider: f64) -> Joints {
     for i in (0..6).filter(|i| !UNWRAP_JOINTS.contains(i)) {
-        q[i] = q[i].clamp(ROBOT.limits.min_deg[i].to_radians(), ROBOT.limits.max_deg[i].to_radians());
+        q[i] =
+            q[i].clamp((ROBOT.limits.min_deg[i] - wider).to_radians(), (ROBOT.limits.max_deg[i] + wider).to_radians());
     }
     q
 }
@@ -184,7 +189,11 @@ impl IkSolution {
 }
 
 fn solve_once(target: &ToolTarget, seed: &Joints) -> IkSolution {
-    let mut q = clamp_joints(*seed);
+    solve_once_by(target, seed, 0.0)
+}
+
+fn solve_once_by(target: &ToolTarget, seed: &Joints, wider: f64) -> IkSolution {
+    let mut q = clamp_joints_by(*seed, wider);
     let max_step = IK_MAX_STEP_DEG.to_radians();
     let errors = |fk: &Fk| (target.position - fk.tip, rotation_error(&fk.flange_rotation(), &target.rotation));
     for _ in 0..IK_MAX_ITERATIONS {
@@ -212,7 +221,7 @@ fn solve_once(target: &ToolTarget, seed: &Joints) -> IkSolution {
         for i in 0..6 {
             q[i] += dq[i];
         }
-        q = clamp_joints(q);
+        q = clamp_joints_by(q, wider);
     }
     let (pe, re) = errors(&forward(&q));
     IkSolution { q, pos_err_m: pe.norm(), rot_err_rad: re.norm() }
@@ -246,8 +255,23 @@ const SEEDS: [[f64; 5]; 8] = [
 
 /// Damped least squares. Tries `previous` first so the arm stays continuous, then searches from several seeds.
 pub fn solve_ik(target: &ToolTarget, previous: Option<&Joints>) -> IkSolution {
+    solve_ik_by(target, previous, 0.0)
+}
+
+/// The joints of a pose the robot was seen at: within the limits if they reach it, else past them by up to
+/// [`SEEN_BEYOND_DEG`], so the twin is drawn where the robot is. Not for planning moves.
+pub fn solve_seen(target: &ToolTarget, previous: Option<&Joints>) -> IkSolution {
+    let within = solve_ik(target, previous);
+    if within.reachable() {
+        return within;
+    }
+    let beyond = solve_ik_by(target, previous, SEEN_BEYOND_DEG);
+    if beyond.reachable() { beyond } else { within }
+}
+
+fn solve_ik_by(target: &ToolTarget, previous: Option<&Joints>, wider: f64) -> IkSolution {
     let solve = |seed: &Joints| {
-        let mut s = solve_once(target, seed);
+        let mut s = solve_once_by(target, seed, wider);
         s.q = unwrap_to(s.q, previous);
         s
     };
@@ -294,5 +318,23 @@ mod tests {
         let back = solve_ik(&t, Some(&q));
         assert!(back.reachable());
         assert!((0..6).all(|i| (back.q[i] - q[i]).abs() < 1e-3), "{:?} vs {q:?}", back.q);
+    }
+
+    #[test]
+    fn a_pose_seen_past_a_limit_is_drawn_there() {
+        // J1 8° past its limit, as the robot has been seen.
+        let (min, _) = joint_limits_deg();
+        let q: Joints = [min[0] - 8.0, 10.0, -5.0, 20.0, -50.0, 10.0].map(f64::to_radians);
+        let t = pose_to_target(&pose_of(&q));
+        let within = solve_ik(&t, None);
+        assert!(!within.reachable(), "within the limits it cannot be reached: {:?}", within.q.map(f64::to_degrees));
+        assert!(within.q[0].to_degrees() >= min[0] - 1e-9, "planning keeps to the limits");
+        let seen = solve_seen(&t, Some(&within.q));
+        assert!(seen.reachable());
+        assert!((seen.q[0] - q[0]).abs() < 1e-3, "J1 at {:.2}°", seen.q[0].to_degrees());
+        // Within the limits, it is the same as solving for a plan.
+        let inside: Joints = [10.0, 10.0, -5.0, 20.0, -50.0, 10.0].map(f64::to_radians);
+        let t = pose_to_target(&pose_of(&inside));
+        assert_eq!(solve_seen(&t, Some(&inside)).q, solve_ik(&t, Some(&inside)).q);
     }
 }

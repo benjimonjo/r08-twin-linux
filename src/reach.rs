@@ -18,6 +18,11 @@ const ARC_STEP_DEG: f64 = 5.0;
 /// Rows of the profile between circles round J1.
 const ARC_EVERY_CELLS: usize = 10;
 
+/// The base and turntable, as a round column about the J1 axis: radius and top, metres, measured from their meshes
+/// (0.50 and 0.55 across, the turntable's top at 0.90), with a little room. The tip and the flange cannot be inside it,
+/// though the joint limits would let the arm fold back under itself there.
+const BODY: (f64, f64) = (0.58, 0.92);
+
 const ENVELOPE: [f32; 3] = [0.30, 0.78, 0.62];
 const CONTROLLER_BOX: [f32; 3] = [0.95, 0.60, 0.20];
 
@@ -70,7 +75,13 @@ pub fn profile() -> Profile {
             if !(lo[4].to_radians()..=hi[4].to_radians()).contains(&q5) {
                 continue;
             }
-            let tip = forward(&[0.0, q2, q3, 0.0, q5, 0.0]).tip;
+            let fk = forward(&[0.0, q2, q3, 0.0, q5, 0.0]);
+            let flange = fk.frames[6].fixed_view::<3, 1>(0, 3).into_owned();
+            let inside = |p: &nalgebra::Vector3<f64>| p.x.hypot(p.y) < BODY.0 && p.z < BODY.1;
+            if inside(&fk.tip) || inside(&flange) {
+                continue;
+            }
+            let tip = fk.tip;
             let (i, j) = (((tip.x - R_RANGE.0) / CELL).floor(), ((tip.z - Z_RANGE.0) / CELL).floor());
             if i >= 0.0 && j >= 0.0 && (i as usize) < cols && (j as usize) < rows {
                 filled[j as usize * cols + i as usize] = true;
@@ -225,6 +236,10 @@ mod tests {
         }
         assert!(!at([150.0, 0.0, 0.0]), "12 ft out is too far");
         assert!(!at([10.0, 0.0, 100.0]), "straight up over the base, too high");
+        // Folded back under the arm, the tip would be in the base or the turntable.
+        for (out, up) in [(0.3, 0.5), (0.0, 0.2), (0.45, -0.3)] {
+            assert!(!reaches(&p, out, up), "({out}, {up}) m is inside the robot's own base");
+        }
         let lines = lines();
         assert!(lines.len() > 1000 && lines.len().is_multiple_of(2), "{} ends", lines.len());
         assert!(!outline(&p).is_empty());

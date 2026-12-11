@@ -493,6 +493,7 @@ fn move_to(core: &SharedCore, waypoints: &[Waypoint], args: &Value) -> Result<St
         }
         let what = target_text(&target);
         c.log(Level::Info, format!("AI tool: moving to {what}."));
+        c.next_by = Some("an AI tool");
         c.start_job(target, Mode::Auto);
         if !c.guide.active() {
             let (title, detail) = &c.guide.banner;
@@ -698,7 +699,7 @@ fn watch_video(core: &SharedCore, args: &Value) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kinematics::{pose_to_target, solve_ik};
+    use crate::kinematics::{pose_to_target, solve_seen};
     use crate::sim::Sim;
 
     const START: Pose = [60.0, 0.0, -18.0, 180.0, -3.0, 0.0];
@@ -719,7 +720,7 @@ mod tests {
                     // As the app's own thread does: the joints for the pose read.
                     if let Some(p) = c.obs.pose.filter(|p| solved != Some(*p)) {
                         solved = Some(p);
-                        c.set_live(solve_ik(&pose_to_target(&p), None));
+                        c.set_live(solve_seen(&pose_to_target(&p), None));
                     }
                 }
                 std::thread::sleep(Duration::from_millis(20));

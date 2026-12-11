@@ -172,6 +172,18 @@ pub struct Settings {
     pub press_ahead: bool,
     /// The least time between two presses that the bot takes both of (s). Measured with [`crate::gap`].
     pub press_gap: f64,
+    /// How big text and controls are drawn, 1 being as the desktop sets it. Ctrl + and Ctrl − change it too.
+    pub ui_scale: f32,
+    /// How opaque the twin is drawn over a camera's picture, 0 to 0.95.
+    pub overlay_alpha: f32,
+    /// Over a camera's picture: the robot itself, the objects and items, and the base's outline.
+    pub overlay_robot: bool,
+    pub overlay_objects: bool,
+    pub overlay_base: bool,
+    /// Colours told apart with the common kinds of colour blindness (Okabe and Ito's), where colours mean something.
+    pub safe_colors: bool,
+    /// The notification when the app turns red plays a warning sound.
+    pub alarm_sound: bool,
 }
 
 impl Default for Settings {
@@ -206,6 +218,13 @@ impl Default for Settings {
             mcp_moves: false,
             press_ahead: true,
             press_gap: 1.1,
+            ui_scale: 1.0,
+            overlay_alpha: crate::render::SEE_THROUGH,
+            overlay_robot: true,
+            overlay_objects: true,
+            overlay_base: true,
+            safe_colors: false,
+            alarm_sound: true,
         }
     }
 }

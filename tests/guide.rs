@@ -760,3 +760,39 @@ fn a_robot_that_goes_the_other_way_is_looked_at_again_then_stopped() {
     // Once to look again, once more to be sure.
     assert_eq!(r.pressed.iter().filter(|b| b.starts_with("X")).count(), 2, "{}", r.log);
 }
+
+#[test]
+fn a_turn_tolerance_finer_than_the_panel_shows_still_ends() {
+    // The panel shows turns in whole degrees: a tolerance of 0.5° cannot always be seen to be met.
+    for mode in [Mode::Assist, Mode::Auto] {
+        for turn in [0.6, 1.0, 1.4, 2.6, 7.0, -3.4] {
+            let mut r = Rig::new();
+            r.s.ang_tol = 0.5;
+            r.s.pos_tol = 0.25;
+            r.start([None, None, None, None, None, Some(turn)], mode);
+            r.run();
+            let case = format!("{mode:?} {turn}\n{}", r.log);
+            assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+            assert!(r.log.matches("Re-planned").count() <= 3, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_tilted_tool_that_ends_a_degree_off_as_shown_ends_the_job() {
+    // As on the picture tour: the tool tilted 59°, Za one degree off as the panel shows it, at 0.25 in / 0.5°.
+    let start = [54.0, -28.6, 21.6, -147.0, -59.0, -36.0];
+    for mode in [Mode::Assist, Mode::Auto] {
+        for (xa, za) in [(-146.0, -37.0), (-147.0, -37.0), (-146.0, -36.0), (-145.0, -38.0)] {
+            let mut r = Rig::new();
+            r.sim = r08_twin::sim::Sim::new(start, 4);
+            r.sim.tick(r.now, &mut r.obs);
+            r.s.ang_tol = 0.5;
+            r.s.pos_tol = 0.25;
+            r.start([Some(54.0), Some(-28.7), Some(21.6), Some(xa), Some(-59.0), Some(za)], mode);
+            r.run();
+            let case = format!("{mode:?} {xa} {za}\n{}", r.log);
+            assert_eq!(r.guide.banner.0, "Target reached", "{case}");
+        }
+    }
+}

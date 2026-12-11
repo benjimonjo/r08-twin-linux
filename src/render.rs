@@ -18,10 +18,15 @@ pub struct Scene {
     pub reach: bool,
     /// Over a camera's picture: no floor, and the robot, objects and tarp see-through in one colour.
     pub see_through: bool,
+    /// How opaque the twin is over a camera's picture, 0 to 0.95 (1 would draw it in its own colours).
+    pub twin_alpha: f32,
+    /// Draw the robot and its tarp; off, only the objects (and the target, axes) are drawn.
+    pub robot: bool,
 }
 
-/// How opaque the twin is over a camera's picture, and its one colour there, so that it stands out from the yellow robot.
-const SEE_THROUGH: f32 = 0.45;
+/// How opaque the twin is over a camera's picture unless set, and its one colour there, so that it stands out from the
+/// yellow robot.
+pub const SEE_THROUGH: f32 = 0.45;
 const TWIN: [f32; 3] = [0.25, 0.85, 1.0];
 
 const VERTEX: &str = "#version 330
@@ -181,9 +186,11 @@ impl Renderer {
                     set_model(&Matrix4::identity());
                     draw(&self.objects, glow::TRIANGLES);
                 }
-                draw_robot(&scene.joints);
-                set_model(&fk.frames[1]);
-                draw(&self.sheet, glow::TRIANGLES);
+                if scene.robot {
+                    draw_robot(&scene.joints);
+                    set_model(&fk.frames[1]);
+                    draw(&self.sheet, glow::TRIANGLES);
+                }
             };
             if scene.see_through {
                 // Depth first, so only the nearest surface shows over the picture, then see-through in one colour.
@@ -193,7 +200,7 @@ impl Renderer {
                 gl.depth_func(glow::LEQUAL);
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                gl.uniform_4_f32(at("tint").as_ref(), TWIN[0], TWIN[1], TWIN[2], SEE_THROUGH);
+                gl.uniform_4_f32(at("tint").as_ref(), TWIN[0], TWIN[1], TWIN[2], scene.twin_alpha.clamp(0.0, 0.95));
                 solid();
                 gl.disable(glow::BLEND);
                 gl.depth_func(glow::LESS);

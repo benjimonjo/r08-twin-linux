@@ -9,7 +9,7 @@
 //! last press on the same axis, by [`crate::timing`]. The final check then plans the rest, one press at a time.
 //!
 //! No I/O here: [`Guide::tick`] gets observations and panel events and returns [`Action`]s.
-use crate::common::{AXES, Pose, Settings, Target, UNITS, axis_delta, fmt_axis, jog_moved, to_go, whole_orientation};
+use crate::common::{AXES, Pose, Settings, Target, UNITS, fmt_axis, jog_moved, to_go, whole_orientation};
 use crate::kinematics::Joints;
 use crate::latency::{UNMEASURED, visible};
 use crate::limits;
@@ -831,9 +831,21 @@ impl Guide {
             return self.replan(now, pose, s, "the refused turn", false);
         }
         let goal = self.detour.front().copied().unwrap_or(self.target);
+        // The turns as the tool is really turned from the target, about the WORLD axes as the planner and the panel's
+        // keys turn: with the tool tilted, two of the shown angles can each be a degree off while it is within a
+        // fraction of one of its target.
+        // Turns off as the planner counts them, in the whole degrees the panel shows: only those it would press for.
+        let go = to_go(pose, &goal);
+        let off = |a: usize, e: f64| {
+            if a < 3 {
+                e.abs() > s.pos_tol
+            } else {
+                e.abs() > s.ang_tol + 1e-6 && e.round_ties_even().abs() > s.ang_tol.floor()
+            }
+        };
         let worst = (0..6)
-            .filter_map(|a| Some((a, axis_delta(a, pose[a], goal[a]?))))
-            .filter(|(a, e)| e.abs() > if *a < 3 { s.pos_tol } else { s.ang_tol })
+            .filter_map(|a| Some((a, go[a]?)))
+            .filter(|&(a, e)| off(a, e))
             .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
         match worst {
             Some((a, e)) => {
@@ -879,6 +891,16 @@ impl Guide {
         let plan = limits::plan(pose, &target, self.panel.level, s, self.joints.as_ref());
         if let Some(why) = plan.blocked(s) {
             return self.fail(&format!("Stopped to stay within the joint limits: {why}"));
+        }
+        // Off by more than the tolerance, yet nothing to press that brings it nearer: as near as the presses go.
+        if counts && plan.presses.is_empty() && self.detour.is_empty() && self.postponed.is_none() {
+            let at: Vec<String> = (0..6)
+                .filter(|&a| self.target[a].is_some())
+                .map(|a| format!("{} {}", AXES[a], fmt_axis(a, pose[a])))
+                .collect();
+            let text = format!("as near as the presses go ({why}): {}", at.join("  "));
+            self.log(Level::Info, format!("No press brings it nearer: {why}."));
+            return self.end("Target reached", &text, Level::Good);
         }
         self.warn_of_limits(&plan, s);
         // Corrections go one press at a time, so that each is checked.

@@ -83,6 +83,97 @@ pub fn check_legs(start: Option<Pose>, stops: &[Pose], level: usize, s: &Setting
         .collect()
 }
 
+// ------------------------------------------------------------------ preview
+
+/// One moment of a route played on the twin: from `t` seconds into it, the robot stands at `pose`, joints `q` if the
+/// model can follow, on the way to stop `stop` (counted from 0).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moment {
+    pub t: f64,
+    pub pose: Pose,
+    pub q: Option<crate::kinematics::Joints>,
+    pub stop: usize,
+}
+
+/// A route played press by press, how long it should take, and what to look out for on the way.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Preview {
+    pub moments: Vec<Moment>,
+    pub total: f64,
+    /// Each with the time it is at.
+    pub warnings: Vec<(f64, String)>,
+}
+
+impl Preview {
+    /// Where the robot is at `t` seconds in: the last moment begun by then.
+    pub fn at(&self, t: f64) -> Option<&Moment> {
+        let i = self.moments.partition_point(|m| m.t <= t);
+        self.moments.get(i.saturating_sub(1))
+    }
+}
+
+/// How near (inches, degrees) a place where the robot refused a press counts as near.
+const REFUSED_NEAR: (f64, f64) = (2.0, 10.0);
+
+/// Play the route from `start` (or its first stop) through `stops`, press by press as the planner would press them,
+/// timed by the robot's speeds with at least the bot's time between two presses. On the way: legs too close to a joint
+/// limit, poses the model cannot follow, and places near where the robot refused a press before (`refused`: when,
+/// which button, where).
+pub fn preview(
+    start: Option<Pose>,
+    stops: &[Pose],
+    level: usize,
+    s: &Settings,
+    refused: &[(String, String, Pose)],
+) -> Preview {
+    let Some(first) = start.or_else(|| stops.first().copied()) else { return Preview::default() };
+    let mut out = Preview::default();
+    let mut pose = first;
+    let mut q =
+        crate::limits::follow(&pose, &crate::kinematics::solve_ik(&crate::kinematics::pose_to_target(&pose), None).q);
+    let (mut t, mut level) = (0.0, level);
+    out.moments.push(Moment { t, pose, q, stop: 0 });
+    let mut warned_refusal: Vec<usize> = Vec::new();
+    let mut lost = false;
+    for (stop, to) in stops.iter().enumerate() {
+        let plan = limits::plan(&pose, &to.map(Some), level, s, q.as_ref());
+        if let Some(c) = &plan.check
+            && let Some(why) = &c.stop
+        {
+            out.warnings.push((t, format!("Leg to stop {}: too close to a joint limit: {why}", stop + 1)));
+        }
+        let moves = crate::timing::joint_moves(&pose, q.as_ref(), &plan.presses);
+        for (press, moved) in plan.presses.iter().zip(&moves) {
+            match *press {
+                crate::planner::Press::Step { level: l, .. } => level = l,
+                crate::planner::Press::Jog { axis, positive, level: l } => {
+                    level = l;
+                    let by = crate::planner::step_value(l, axis) * if positive { 1.0 } else { -1.0 };
+                    pose = crate::common::jogged(&pose, axis, by);
+                    q = q.and_then(|q| crate::limits::follow(&pose, &q));
+                    if q.is_none() && !lost {
+                        lost = true;
+                        out.warnings
+                            .push((t, format!("On the way to stop {}: the model cannot follow the arm", stop + 1)));
+                    }
+                }
+            }
+            t += crate::timing::estimate(press, moved.as_ref()).max(s.press_gap);
+            out.moments.push(Moment { t, pose, q, stop });
+            for (k, (when, button, at)) in refused.iter().enumerate() {
+                let near = (0..3).all(|i| (pose[i] - at[i]).abs() <= REFUSED_NEAR.0)
+                    && (3..6).all(|i| crate::common::wrap180(pose[i] - at[i]).abs() <= REFUSED_NEAR.1);
+                if near && !warned_refusal.contains(&k) {
+                    warned_refusal.push(k);
+                    out.warnings.push((t, format!("Near where the robot refused {button} on {when} UTC")));
+                }
+            }
+        }
+    }
+    out.total = t;
+    out
+}
+
 // ------------------------------------------------------------------ files
 
 /// Waypoints, routes and objects, as they go into a file.
@@ -319,6 +410,27 @@ pub fn sweep_stops(p: Pose, level: usize, s: &Settings) -> Vec<Pose> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_plays_press_by_press_to_its_last_stop() {
+        let s = Settings::default();
+        let home = [60.0, 0.0, -18.0, 180.0, -3.0, 0.0];
+        let stops = [[66.0, 0.0, -18.0, 180.0, -3.0, 0.0], [66.0, 4.0, -12.0, 180.0, -3.0, 0.0]];
+        let p = preview(Some(home), &stops, 1, &s, &[]);
+        assert!(p.total > 0.0 && p.moments.windows(2).all(|w| w[0].t <= w[1].t), "{p:?}");
+        let last = p.moments.last().unwrap();
+        assert!((0..3).all(|i| (last.pose[i] - stops[1][i]).abs() < 0.2), "ends at {:?}", last.pose);
+        assert_eq!(last.stop, 1);
+        assert!(p.moments.iter().all(|m| m.q.is_some()), "the model follows it all");
+        assert_eq!(p.at(-1.0).map(|m| m.pose), Some(home));
+        assert_eq!(p.at(p.total + 1.0), Some(last));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        // Where the robot once refused a press, on the way.
+        let refused = [("2026-12-08 21:38:12".to_owned(), "Y+".to_owned(), [66.0, 2.0, -15.0, 180.0, -3.0, 0.0])];
+        let p = preview(Some(home), &stops, 1, &s, &refused);
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+        assert!(p.warnings[0].1.contains("refused Y+ on 2026-12-08 21:38:12"), "{:?}", p.warnings);
+    }
 
     #[test]
     fn the_sweep_goes_well_round_the_base_never_lower() {

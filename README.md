@@ -167,6 +167,10 @@ tick **Vote for myself when I lack the Stream Controller role** in the settings.
 setting and works only for streams on the robot's server. It votes in the stream the app reads, or else in a stream on the
 robot's server.
 
+When the plugin explicitly reports that your account lacks the role, the window bar turns yellow and offers **Vote for me**.
+That button sends `/vote` without starting a robot move. It also requires the plugin's **allowPress** setting and a
+voice channel on the robot's server.
+
 The same second press is asked for when somebody else in the stream's voice channel has the Stream Controller role (bots
 do not count); the message names them. Then the second press only starts the move. Turn
 this off with **Ask first when another Stream Controller is in the voice chat**.
@@ -274,6 +278,15 @@ it is checked again then. When a move reaches its target, the next stop is fille
 at its stop, to try again or **Skip this stop**. **End the route** stops following it. A route names its waypoints, so a
 waypoint that is deleted has to be removed from the route too.
 
+**Preview** plays the chosen route on the twin first, as a blue arm, press by press as it would be pressed from where the
+robot is now: **Play** or **Pause**, drag the slider to any moment, and play it 1 to 64 times as fast. It says about how
+long the route takes at the robot controller's speeds (without the stream's delay or votes), and lists what to look out
+for on the way, each with its moment: a leg too close to a joint limit, a pose the model cannot follow, and places near
+where the robot refused a press before (from `refusals.txt`).
+
+**Undo** and **Redo** next to the route, or **Ctrl Z** and **Ctrl Shift Z** (or **Ctrl Y**), take back changes to the
+waypoints, routes and mapped objects: typing a name or dragging something is one step. Not while a route or move runs.
+
 **Reach**, above the 3D view, draws where the robot can reach as a wireframe. Green is where the spike's tip can go
 pointing straight down within the joint limits: its outline every 10° round J1, from one limit to the other, joined by
 circles round J1. Orange is the box the robot's controller keeps the tip in. The tip can go where it is inside both. It
@@ -330,10 +343,12 @@ surface, its joints as a blue line, the panel's X, Y and Z at the spike's tip, a
 model and the tool fit the real robot.
 
 On the **Setup** tab, with the picture shared and the arm somewhere the camera sees it well, press **Calibrate camera**
-under **4. Cameras**. It needs nothing else from you:
+under **4. Cameras**. It first presses **Reset Camera**, **Cam Left**, **Cam Up**, then **Reset Camera** again, waiting
+between each press and for the view to settle. It then:
 
-1. It presses **Reset Camera** on the panel, as the view it comes back to is the one that is worked out, and makes an
-   entry for the camera on the stream if there is none yet, linked to the panel's camera number.
+1. It uses that reset view for calibration. Leave the camera still until calibration finishes. If that view differs from
+   the previous fit, its zoom is worked out again. It makes an entry for the camera on the stream if there is none yet,
+   linked to the panel's camera number.
 2. It moves the arm by itself, pressing for you, to up to 14 poses swung round the base to 42° each side (as far as
    J1's limits allow with room to spare) and in and out of where it is now, never lower, so the camera is worked out
    over the whole of where the arm goes. Only the joint limits are checked, not other things in the cell, so start it
@@ -346,8 +361,15 @@ under **4. Cameras**. It needs nothing else from you:
    moving yellow, and covers it, in all the pictures. Last, all the yellow is used to settle it, when that clearly fits
    better. Then the points of the model's arm that land off the yellow in most pictures, such as parts the real robot
    has covered or painted black, are left out and the camera is fitted again, when that brings the rest nearer the
-   yellow. If the camera was worked out before, the better of the old and the new is kept. This takes a minute or two;
-   the window bar shows how far along it is.
+   yellow. When the J6 tool plate's bolts are visible, their known flange positions are also found in the full-resolution
+   pictures and used as camera landmarks. If the camera was worked out before, the better of the old and the new is
+   kept. This takes a minute or two; the window bar shows how far along it is.
+
+The marked number-table and status-banner regions are excluded from the calibration pictures, including the local vision
+model's input, flange-bolt detection and later refits from saved pictures.
+
+The reset sequence needs the Discord plugin to be connected and allowed to press. If a camera command is refused or
+times out, calibration stops before moving the arm.
 
 The pictures are kept 360 rows high, half a 720p stream, so the fit can tell a few pixels apart. The Log and a
 notification say how much of the model's arm lands within 2 cells (a cell is 1/144 of the picture's height, so 2 cells
@@ -372,14 +394,22 @@ or its marks do not fit a believable camera, calibration falls back to the yello
 
 **Mark base** pins the camera by the robot's base, which never moves, whatever the arm does. The calibration from the
 yellow arm cannot see the base well, as it is grey and half under its cover, so a camera from it can stand the robot a
-little too high or low in the picture. Press it, then click the corners of the base that you can see, where it meets
-the plate under it, in any order: usually the two or three along the one or two sides that face the camera, or all four
-if they show. Leave out ones hidden behind it rather than guess them. Drag a corner to move it, **Undo** takes the last
-one away, and **Done** takes them, from two on: the camera is then worked out again with them, from its pictures or
-fitted to its clicks. In the model, the base stands on a rectangle 691 mm front to back and 605 mm across; the corners
-marked are matched to as many of its corners next to each other, from whichever corner and either way along. The
-corners marked are green on the picture, and where the camera puts the model's base pink; × next to **base marked**
-forgets them.
+little too high or low in the picture. Click **Mark base** and mark any two or more visible corners where the base meets
+the plate; leave out hidden corners rather than guess. Or click **Trace outline** and drag around a visible edge or face
+boundary on the base body, following a sharp seam represented in the reference model (not its shadow), or click outline
+points in order. The trace is fitted to a closed, connected path through projected base-mesh edges. Pink points show the
+exact mesh locations matched to the trace; the links show their distance from it. Drag a corner or traced point to
+move it, **Undo** removes the last point, and **Done** takes the marks: the camera is then worked out again from its
+pictures or fitted to its clicks. The model's footprint is approximately 691 mm front to back and 605 mm across. The
+marks are green on the picture, and the matched mesh locations are pink; × next to **base marked** forgets them.
+Base marks are tied to the camera's image view: set its pan, tilt and zoom before tracing. If that view changes before
+calibration, the old trace is discarded and the app asks you to trace it again.
+
+If the rectangular metal plate under the robot is easier to see than its base, **Trace plate** and click its four visible
+corners in order around the edge. Its opposite straight edges constrain the camera's orientation because they are
+parallel to the robot's base axes; the plate's dimensions do not need to be known. The robot model and arm pictures still
+provide scale and position, so the plate is a reference for alignment rather than a complete calibration by itself.
+Plate marks are tied to the camera's image view too and are discarded if its pan, tilt or zoom changes.
 
 To mark or click exactly, scroll on the picture to zoom in about the pointer, up to 12×; drag with the right button to
 move it, and click the middle button to see all of it again.
@@ -390,12 +420,18 @@ and again: jog the spike somewhere, wait until it stands still, and click the ti
 longest spike in the picture. Spread the points out, near and far, left and right, high and low. After 6 points the
 camera is worked out; from 8 on, its lens bending is too. Each point says how many pixels its click is from where the
 camera puts the tip, and the picture shows that as a red line. Remove a point that is far off, or click again at the same
-pose to move it. Do the same for the other camera.
+pose to move it. With a plate marked, **Capture plate corner points** is a separate two-click action beside the plate
+controls. Put the spike tip on each of the plate's front corners, zoom in if needed, and click the physical corner
+itself in the camera picture. The nearest traced corner identifies which corner you are capturing; the robot's
+measured position is paired with your precise, zoomed click location. Then choose **From earlier pictures**: those
+correspondences refine the fit together with the plate edges and saved arm pictures. Do the same for the other camera.
 
 **Lens** is the camera's zoom, which is how high it sees. The stream's cameras have a 1/2.8" sensor (3.15 mm high for a
 16:9 picture) behind a 4.7–94 mm zoom lens: at 1× they see 37° high, at 2× 19°, at 4× 9.6°. After Reset Camera, the
 front camera is at 1× and the side camera at 4×. Set it next to **Calibrate camera** for the camera on the stream (for
 one that is not set up yet, tick **known** and type it), or under the camera; the fit then keeps to it, and × forgets it.
+Calibration keeps the current PTZ position. If the zoom is unknown or has changed since the previous fit, it is estimated
+from the pictures; set it next to **Calibrate camera** if you know it for a surer distance.
 It matters: a camera far away and zoomed in looks much like one nearer and wider, so without the zoom the camera's
 distance comes from small differences and may be some way off. Unknown, it is worked out, never wider than 1×; where a lens left free
 slides to a narrow one far beyond where any stream camera stands, the fit keeps the lens it started from instead. When the zoom of a
@@ -446,8 +482,36 @@ trusting the twin on the picture.
 
 **On camera**, above the 3D view, shows the stream's picture there instead, with the 3D twin see-through over it as that
 camera sees it: the arm, the target's arm when a target is filled in, mapped objects, items and the axes. Use it to check
-a move on the real picture before starting it. While it is on, the reader gets the whole picture from Discord, which comes
-as often as **Scans per second** says, at most 15 times a second.
+a move on the real picture before starting it. While it is on, the reader gets the whole picture from Discord, requested
+at **Scans per second** up to 30 times a second. Whole pictures are uncompressed, so Discord or a backed-up local transfer
+may deliver fewer.
+
+**Overlay**, next to it and on the Setup tab, sets what is drawn over the picture: how see-through the twin is (lower it to
+see the real robot through it), the robot, the objects and items, the base's outline (where the camera puts the base and
+corners marked for it; for a traced outline, pink points show matched mesh locations and links show the fit error), the
+tip's axes, each with its letter, and the trail.
+**Colour-blind-safe colours** draws the base's outline in orange and blue instead of pink and green.
+
+**How well they line up**, under **4. Cameras**: each time the arm stands still in view of a camera that is worked out,
+the app looks at how much of the arm the twin covers there, and shows it, also on the camera's picture in the 3D view. A
+camera that lines up badly at three poses in a row has likely moved or zoomed: the log and a notification say so.
+
+**Check with two cameras** crosses two cameras' lines of sight to the spike's tip, where the arm was at the same place in
+both, and compares where they meet with where the panel says the tip is: how far off, the most, the offset all the places
+share along X, Y and Z, and how far apart the lines of sight pass. The tip clicks the cameras were worked out from count;
+**Click the tip to check** adds clicks for this alone, which do not change the cameras. Click the tip in one camera's
+picture, show the other camera on the stream with the arm still there, and click it again. Much the same offset everywhere
+points at the model or the panel's numbers; offsets that vary, or lines of sight far apart, at a camera that is off.
+
+**Find the plate** looks for the tool plate in the picture now: its bolts and its rim. The bolts sit in the flange's
+holes, 30° apart on a 125 mm circle as FANUC draws the flange (ten tapped holes; the two dowel holes, across from each
+other, hold none), so where each one is follows from the joints. The whole pattern is looked for round where the camera
+puts it, then each bolt on its own; a dark spot that does not fit with the rest, such as a chip in the paint, is left out.
+The rim is looked for at any size from 160 to 300 mm across, as an edge either way, and gives the plate's middle and how
+big the plate looks. Four bolts or more, and the middle, are kept as the camera's points, each as good as a click at the
+tip, and the camera is worked out again. Over the picture, dashed rings are where the camera put the bolts and the rim,
+crosses where they were found, and dots the rim's edge. Face the plate to the camera, near enough that the bolts show,
+and look at a few poses; **Forget plate points** takes them away.
 
 ## Updates
 
@@ -486,6 +550,21 @@ the settings' folder (on Linux `~/.config/r08-twin/refusals.txt`). It has the ti
 size, the whole position (X, Y and Z in inches, Xa, Ya and Za in degrees), the model's joint angles there, and whether the
 robot showed MOVING and stopped (a refusal) or nothing happened at all (which may also be a lost press). The file is only
 ever added to. The Log tab shows the newest 200 under **Where the robot refused**, with **Copy them all**.
+
+## What the robot did
+
+Every move the robot makes, seen on the stream, is kept: when it began, how long it took, where from and to, and who asked
+for it: you, the controller, an AI tool, a route, or somebody else on the stream (or the panel by hand) when no move of
+this app's was going on. The Log tab lists this session's newest 50 under **What the robot did**; **Replay** plays one
+again on the twin, in blue, from the joints seen on the way. Each move is also added to `moves.txt` in the settings'
+folder, one line each.
+
+The robot has been seen past the limits this model has for it, such as J1 beyond ±50°. The twin then follows it there,
+up to 45° past a joint's limit, instead of stopping at the limit, and the window says how far past it is. Moves are still
+planned within the limits. Each time it goes past them, a joint by half a degree or more, or the tip half an inch or
+more outside the box the controller is taken to keep it in, the furthest place is kept: the log says so, the Log tab
+lists them under **Seen past the model's limits**, and `beyond.txt` in the settings' folder keeps them, one line each,
+with the pose and joints, so the limits can be put right.
 
 ## Stream tab
 
@@ -591,7 +670,17 @@ Touchpad and Mute need SDL's direct access to the controller, which needs the ud
 ## Settings
 
 When the app turns red (a move that needs attention, the robot in another state, or the read-out lost), a desktop notification
-says so, once each time, also while the window is minimised.
+says so, once each time, also while the window is minimised, and the window bar says why. **Play a sound when the app turns
+red**, under **Window**, gives that notification a warning sound, where the desktop plays notification sounds.
+
+**Size of text and controls**, under **Window**, makes everything bigger or smaller; **Ctrl +** and **Ctrl −** do too, and
+**Ctrl 0** sets it back. The size is kept for the next start.
+
+The state in the window bar has a shape as well as a colour: a tick when idle, a dot while moving, a pause sign while the
+app waits for you, and a warning triangle when red. **?** in the window bar, or **F1**, lists every key and mouse action.
+With **Tab** and **Shift Tab** the keyboard goes from control to control, the one it is on outlined in yellow, and
+**Enter** or **Space** presses it. The app can be used with a screen reader: its buttons and controls have names, and the
+drawn ones say what they do.
 
 **Back up…** under **Backup** in the settings saves everything in one `.zip` file: the settings, waypoints, routes, mapped
 objects, controller bindings and learned digits. Take it to another computer, or keep it before trying something. **Restore…**

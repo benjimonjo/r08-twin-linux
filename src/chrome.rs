@@ -45,7 +45,14 @@ fn button(ui: &mut Ui, icon: Icon, tip: &str) -> bool {
             p.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
         }
     }
+    named(&resp, tip);
     resp.on_hover_text(tip).clicked()
+}
+
+/// Tell screen readers what a button is, when it shows a drawn symbol or one character instead of words.
+pub fn named(resp: &egui::Response, name: &str) {
+    let enabled = resp.enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
 }
 
 /// How far the pointer moves with the button down before the window follows it.
@@ -154,6 +161,7 @@ pub fn cog(ui: &mut Ui, tip: &str) -> bool {
     }
     p.circle_stroke(c, 5.0, Stroke::new(2.0, color));
     p.circle_filled(c, 1.6, color);
+    named(&resp, tip);
     resp.on_hover_text(tip).clicked()
 }
 

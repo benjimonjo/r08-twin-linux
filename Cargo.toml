@@ -18,7 +18,7 @@ bundled-sdl = ["sdl3/build-from-source-static"]
 ab_glyph = "0.2.32"
 anyhow = "1.0.105"
 base64 = "0.23.1"
-eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "links"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "glow", "wayland", "x11", "default_fonts", "clipboard", "links"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 nalgebra = "0.35.0"
 pollster = "1.0.3"

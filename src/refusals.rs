@@ -143,6 +143,29 @@ fn axis_of(button: &str) -> Option<(usize, f64)> {
     Some((AXES.iter().position(|a| *a == name)?, sign))
 }
 
+/// What a line of the file says: when (as written), the button, and where the robot stood. None for a line that is not
+/// a refusal, or one whose move went through late after all.
+pub fn parse(line: &str) -> Option<(String, String, Pose)> {
+    if line.contains("went through late") {
+        return None;
+    }
+    let mut parts = line.split("  ·  ");
+    let head = parts.next()?;
+    let at = parts.next()?;
+    let (when, rest) = head.split_once(" UTC  ")?;
+    let button = rest.split(" refused").next()?.trim().to_owned();
+    let mut pose = [0.0; 6];
+    let mut found = [false; 6];
+    for item in at.split(", ") {
+        let (name, value) = item.trim().split_once(' ')?;
+        let i = AXES.iter().position(|a| *a == name)?;
+        let number: String = value.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.')).collect();
+        pose[i] = number.parse().ok()?;
+        found[i] = true;
+    }
+    found.iter().all(|f| *f).then(|| (when.to_owned(), button, pose))
+}
+
 /// The newest `n` lines of the file, oldest first.
 pub fn recent(path: &Path, n: usize) -> Vec<String> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -151,7 +174,7 @@ pub fn recent(path: &Path, n: usize) -> Vec<String> {
 }
 
 /// Seconds since 1970 as a date and time, UTC.
-fn utc(secs: u64) -> String {
+pub fn utc(secs: u64) -> String {
     let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
     // Days to a date in the proleptic Gregorian calendar (H. Hinnant's civil_from_days).
     let z = days + 719_468;
@@ -169,6 +192,18 @@ fn utc(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_read_back() {
+        let r = no_effect();
+        let (when, button, pose) = parse(&r.line()).expect("a refusal");
+        assert_eq!((when.as_str(), button.as_str()), (utc(r.when).as_str(), r.button.as_str()));
+        for i in 0..6 {
+            assert!((pose[i] - r.pose[i]).abs() < 0.51, "{pose:?} against {:?}", r.pose);
+        }
+        assert_eq!(parse(&r.late_line(2.0)), None);
+        assert_eq!(parse("not a refusal"), None);
+    }
 
     #[test]
     fn dates_are_written_in_utc() {
