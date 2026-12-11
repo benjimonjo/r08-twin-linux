@@ -19,6 +19,10 @@ pub struct Waypoint {
     pub pose: Pose,
 }
 
+fn setup_wizard_done_for_existing_config() -> bool {
+    true
+}
+
 /// A stream that is read through the Discord plugin. Its regions are separate from those of a screen share.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -35,6 +39,9 @@ pub struct DiscordStream {
 #[serde(default)]
 pub struct Config {
     pub settings: Settings,
+    /// False until the first-run setup wizard is finished or skipped.
+    #[serde(default = "setup_wizard_done_for_existing_config")]
+    pub setup_wizard_done: bool,
     /// Number table and status banner, in pixels of the captured picture.
     pub table: Option<Region>,
     pub banner: Option<Region>,
@@ -74,6 +81,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             settings: Settings::default(),
+            setup_wizard_done: false,
             table: None,
             banner: None,
             level: 2,
@@ -167,6 +175,7 @@ impl Config {
         let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
         Ok(Self {
             settings: serde_json::from_value(settings)?,
+            setup_wizard_done: false,
             table: serde_json::from_value(v["region"].clone()).ok(),
             banner: serde_json::from_value(v["status"].clone()).ok(),
             level: v["level"].as_u64().unwrap_or(2).min(5) as usize,
@@ -202,6 +211,16 @@ mod tests {
         let back: serde_json::Value = serde_json::to_value(&c).unwrap();
         assert_eq!(back["later"][0]["name"], "x");
         assert_eq!(Config::from_json(serde_json::to_string(&c).unwrap().as_bytes()).unwrap(), c);
+    }
+
+    #[test]
+    fn setup_wizard_is_pending_only_for_new_or_explicitly_pending_configs() {
+        assert!(!Config::default().setup_wizard_done);
+        assert!(Config::from_json(b"{}").unwrap().setup_wizard_done);
+
+        let pending = Config { setup_wizard_done: false, ..Config::default() };
+        let json = serde_json::to_vec(&pending).unwrap();
+        assert!(!Config::from_json(&json).unwrap().setup_wizard_done);
     }
 
     #[test]

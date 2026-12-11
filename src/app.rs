@@ -19,6 +19,7 @@ use crate::model::{self, Camera, Vertex};
 use crate::objects::{Object, parse_points};
 use crate::pad_view::PadView;
 use crate::planner::{describe_plan, fmt_step, plan_presses};
+use crate::plugin_setup;
 use crate::reader::{Frame, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
 use crate::routes::{self, Leg, Route, Setup};
@@ -76,6 +77,76 @@ struct Import {
     route: usize,
     /// Name for a new route.
     name: String,
+}
+
+#[derive(Default)]
+struct SetupWizard {
+    page: u8,
+    client: Option<plugin_setup::Client>,
+    staged: Option<PathBuf>,
+    note: Option<(String, bool)>,
+    path_copied: bool,
+    plugin_video: bool,
+}
+
+struct OllamaCheck {
+    url: String,
+    model: String,
+    result: Option<Result<ai::OllamaStatus, String>>,
+}
+
+fn ollama_check_matches(check: Option<&OllamaCheck>, settings: &Settings) -> bool {
+    check.is_some_and(|check| check.url == settings.ai_url && check.model == settings.ai_model)
+}
+
+fn ollama_check_ui(ui: &mut Ui, check: Option<&OllamaCheck>, settings: &Settings) {
+    let Some(check) = check else { return };
+    if !ollama_check_matches(Some(check), settings) {
+        ui.colored_label(AMBER, "The model or address changed since this check. Check again in Settings → Local AI.");
+        return;
+    }
+    match &check.result {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking Ollama and installed models…");
+            });
+        }
+        Some(Err(error)) => {
+            ui.colored_label(RED, error);
+        }
+        Some(Ok(status)) if status.models.is_empty() => {
+            ui.colored_label(
+                AMBER,
+                "Ollama is running, but no models are installed. Install one with `ollama pull qwen3.5:4b`.",
+            );
+        }
+        Some(Ok(status)) => {
+            ui.colored_label(GREEN, "Ollama is running.");
+            ui.label(RichText::new(format!("Installed models: {}", status.models.join(", "))).color(MUTED).size(12.0));
+            if !status.selected_model_installed {
+                ui.colored_label(
+                    AMBER,
+                    format!(
+                        "The selected model “{}” is not installed. Camera calibration needs an installed vision model.",
+                        check.model
+                    ),
+                );
+            } else if status.selected_model_supports_vision == Some(false) {
+                ui.colored_label(
+                    AMBER,
+                    format!(
+                        "The selected model “{}” cannot process images. Camera calibration will look for an installed vision model.",
+                        check.model
+                    ),
+                );
+            } else if status.selected_model_supports_vision == Some(true) {
+                ui.label(RichText::new("The selected model can process images.").color(MUTED).size(12.0));
+            } else {
+                ui.colored_label(AMBER, "Could not verify whether the selected model can process images.");
+            }
+        }
+    }
 }
 
 fn free_route_name(routes: &[Route], wanted: &str) -> String {
@@ -414,6 +485,9 @@ pub struct App {
     route_legs: Option<(LegsFor, Vec<Option<Leg>>)>,
     route_job: Option<Receiver<(LegsFor, Vec<Option<Leg>>)>>,
     setup_file: Option<Receiver<anyhow::Result<files::Done<Setup>>>>,
+    setup_wizard: Option<SetupWizard>,
+    ollama_check: Option<OllamaCheck>,
+    ollama_check_job: Option<Receiver<Result<ai::OllamaStatus, String>>>,
     /// What happened to the last export or import, and whether it went well.
     setup_note: (String, bool),
     /// A file with routes, waiting to be told where its route goes.
@@ -649,6 +723,9 @@ impl App {
             core.lock().unwrap().log(Level::Warn, format!("AI tools cannot reach the app: {e}"));
         }
         let history = crate::undo::History::new((cfg.waypoints.clone(), cfg.routes.clone(), cfg.objects.clone()));
+        let setup_wizard = (dir.is_some() && !opts.sim && !cfg.setup_wizard_done)
+            .then(|| SetupWizard { plugin_video: cfg.use_discord, ..SetupWizard::default() });
+        let tab = if setup_wizard.is_some() { Tab::Setup } else { Tab::Move };
         Ok(Self {
             core,
             bank,
@@ -661,7 +738,7 @@ impl App {
             sheet: (Arc::new(cloth.vertices()), cloth.version),
             cloth,
             camera: Camera::default(),
-            tab: Tab::Move,
+            tab,
             settings_open: false,
             port_text: String::new(),
             q_vis: [0.0, 0.0, 0.0, 0.0, -0.6, 0.0],
@@ -692,6 +769,9 @@ impl App {
             route_legs: None,
             route_job: None,
             setup_file: None,
+            setup_wizard,
+            ollama_check: None,
+            ollama_check_job: None,
             setup_note: Default::default(),
             import: None,
             selected: None,
@@ -3344,6 +3424,7 @@ impl App {
             self.cameras_card(ui, core, frame);
         }
 
+        let mut open_plugin_setup = false;
         card(ui, "Discord plugin", |ui| {
             match &core.plugin {
                 None if core.bridge.is_none() => ui.colored_label(MUTED, "Not listening (see Log)."),
@@ -3383,7 +3464,15 @@ impl App {
                 });
                 ui.collapsing("Panel text", |ui| ui.label(if p.text.is_empty() { "(empty)" } else { &p.text }));
             }
+            if ui.button("Plugin setup guide…").clicked() {
+                open_plugin_setup = true;
+            }
         });
+        if open_plugin_setup {
+            self.cfg.setup_wizard_done = false;
+            self.setup_wizard = Some(SetupWizard { plugin_video: self.cfg.use_discord, ..Default::default() });
+            self.settings_open = false;
+        }
 
         card(ui, "Time between presses", |ui| {
             ui.label(
@@ -3433,6 +3522,248 @@ impl App {
                 RichText::new("How moves are carried out is under the cog at the top right.").color(MUTED).size(12.0),
             );
         });
+    }
+
+    fn start_ollama_check(&mut self, ctx: egui::Context) {
+        let (url, model) = (self.cfg.settings.ai_url.clone(), self.cfg.settings.ai_model.clone());
+        let (tx, rx) = channel();
+        self.ollama_check = Some(OllamaCheck { url: url.clone(), model: model.clone(), result: None });
+        self.ollama_check_job = Some(rx);
+        std::thread::spawn(move || {
+            let result = ai::check_local_ollama(&url, &model).map_err(|error| format!("{error:#}"));
+            if tx.send(result).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn collect_ollama_check(&mut self) {
+        let result = match self.ollama_check_job.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => Some(result),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                Some(Err("The Ollama check stopped unexpectedly.".into()))
+            }
+            _ => None,
+        };
+        if let Some(result) = result {
+            self.ollama_check_job = None;
+            if let Some(check) = self.ollama_check.as_mut() {
+                check.result = Some(result);
+            }
+        }
+    }
+
+    fn setup_wizard_ui(&mut self, ui: &mut Ui) {
+        let mut stage_client = None;
+        let mut finish = false;
+        let mut check_ollama = false;
+        let check_ctx = ui.ctx().clone();
+        {
+            let (wizard, cfg, ollama_check) = (&mut self.setup_wizard, &mut self.cfg, &self.ollama_check);
+            let Some(wizard) = wizard.as_mut() else { return };
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.set_max_width(720.0);
+                        ui.add_space(18.0);
+                        ui.heading("Welcome to R08 Twin");
+                        ui.label(
+                            RichText::new(format!("First-run setup · step {} of 3", wizard.page + 1)).color(MUTED),
+                        );
+                        ui.add_space(12.0);
+
+                        egui::Frame::group(ui.style()).show(ui, |ui| match wizard.page {
+                            0 => {
+                                ui.heading("Choose your Discord client");
+                                ui.label("The plugin connects Discord to R08 Twin on this computer.");
+                                ui.add_space(8.0);
+                                let mut changed = false;
+                                changed |= ui
+                                    .radio_value(&mut wizard.client, Some(plugin_setup::Client::Equicord), "Equicord")
+                                    .changed();
+                                ui.label(
+                                    RichText::new(
+                                        "Custom plugins require an Equicord source checkout and a local pnpm build. \
+                                     This wizard prepares the plugin files and guides you through the steps.",
+                                    )
+                                    .color(MUTED)
+                                    .size(12.0),
+                                );
+                                ui.add_space(8.0);
+                                changed |= ui
+                                    .radio_value(
+                                        &mut wizard.client,
+                                        Some(plugin_setup::Client::Sunbird),
+                                        "Sunbird (Discord Phoenix)",
+                                    )
+                                    .changed();
+                                ui.label(
+                                    RichText::new(
+                                        "Sunbird imports one plugin file and asks you to approve its permissions. It \
+                                     cannot provide the stream picture, so share the Discord window or screen.",
+                                    )
+                                    .color(MUTED)
+                                    .size(12.0),
+                                );
+                                if changed {
+                                    wizard.staged = None;
+                                    wizard.note = None;
+                                    wizard.path_copied = false;
+                                }
+                            }
+                            1 => {
+                                ui.heading("Prepare the plugin");
+                                match wizard.client {
+                                    Some(plugin_setup::Client::Equicord) => {
+                                        ui.label(
+                                            "After preparing the files, copy the r08Twin folder into your Equicord \
+                                         checkout at src/userplugins/r08Twin. From that checkout run pnpm build; if \
+                                         Discord does not use it yet, run pnpm inject. Restart Discord, enable \
+                                         R08Twin under Equicord → Plugins, and open the robot's control channel.",
+                                        );
+                                    }
+                                    Some(plugin_setup::Client::Sunbird) => {
+                                        ui.label(
+                                            "Install the prepared file from Discord Phoenix → Settings → Sunbird. \
+                                         Approve the gateway, discord and http permissions, then open the robot's \
+                                         control channel.",
+                                        );
+                                    }
+                                    None => {
+                                        ui.label("Go back and choose Equicord or Sunbird.");
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                if wizard.staged.is_none()
+                                    && wizard.client.is_some()
+                                    && ui.button("Prepare plugin files").clicked()
+                                {
+                                    stage_client = wizard.client;
+                                }
+                                if let Some(path) = wizard.staged.clone() {
+                                    ui.label(RichText::new(path.display().to_string()).monospace().size(12.0));
+                                    if ui.button("Copy path").clicked() {
+                                        ui.ctx().copy_text(path.display().to_string());
+                                        wizard.path_copied = true;
+                                    }
+                                    if wizard.path_copied {
+                                        ui.label(RichText::new("Path copied.").color(GREEN).size(12.0));
+                                    }
+                                }
+                                if let Some((note, good)) = &wizard.note {
+                                    ui.colored_label(if *good { GREEN } else { RED }, note);
+                                }
+                                ui.label(
+                                    RichText::new("You can continue now and install the plugin later.")
+                                        .color(MUTED)
+                                        .size(12.0),
+                                );
+                            }
+                            _ => {
+                                ui.heading("Optional choices");
+                                ui.label("You can change these later in Setup or Settings.");
+                                let ai_option = ui.checkbox(
+                                    &mut cfg.settings.camera_ai_calibration,
+                                    "Use local AI to find the spike tip during camera calibration",
+                                )
+                                .on_hover_text(
+                                    "Off by default: normal calibration uses yellow arm images. Local AI is tried only \
+                                 when this is enabled.",
+                                );
+                                if ai_option.changed() && cfg.settings.camera_ai_calibration {
+                                    check_ollama = true;
+                                }
+                                if cfg.settings.camera_ai_calibration {
+                                    check_ollama |= !ollama_check_matches(ollama_check.as_ref(), &cfg.settings);
+                                    ollama_check_ui(ui, ollama_check.as_ref(), &cfg.settings);
+                                }
+                                ui.checkbox(
+                                    &mut cfg.settings.vote_on_go,
+                                    "Offer to vote for me if I lack the Stream Controller role",
+                                )
+                                .on_hover_text(
+                                    "The app asks for a second press before it sends a vote. Off by default.",
+                                );
+                                ui.checkbox(&mut cfg.settings.color_bar, "Colour the window bar by status");
+                                ui.checkbox(&mut cfg.settings.alarm_sound, "Play a sound when the app turns red");
+                                ui.separator();
+                                if wizard.client == Some(plugin_setup::Client::Equicord) {
+                                    ui.label("How do you want to read the stream picture?");
+                                    ui.radio_value(
+                                        &mut wizard.plugin_video,
+                                        true,
+                                        "Use the Discord plugin video (choose a stream later in Setup)",
+                                    );
+                                    ui.radio_value(
+                                        &mut wizard.plugin_video,
+                                        false,
+                                        "Share a Discord window or screen instead",
+                                    );
+                                } else {
+                                    ui.label(
+                                    RichText::new(
+                                        "Sunbird does not expose video to plugins. Share a Discord window or screen \
+                                         from Setup.",
+                                    )
+                                    .color(MUTED)
+                                    .size(12.0),
+                                );
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if wizard.page > 0 && ui.button("Back").clicked() {
+                                wizard.page -= 1;
+                            }
+                            if ui.button("Skip setup").clicked() {
+                                finish = true;
+                            }
+                            if wizard.page < 2 {
+                                let can_continue = wizard.page != 0 || wizard.client.is_some();
+                                if ui.add_enabled(can_continue, egui::Button::new("Next")).clicked() {
+                                    wizard.page += 1;
+                                }
+                            } else if ui.button("Finish").clicked() {
+                                finish = true;
+                            }
+                        });
+                    });
+                });
+            });
+        }
+
+        if check_ollama {
+            self.start_ollama_check(check_ctx);
+        }
+        if let Some(client) = stage_client {
+            let staged = self.dir.as_deref().map(|dir| plugin_setup::stage(client, dir));
+            if let Some(wizard) = self.setup_wizard.as_mut() {
+                match staged {
+                    Some(Ok(path)) => {
+                        wizard.staged = Some(path);
+                        wizard.note = Some(("Plugin files prepared.".into(), true));
+                    }
+                    Some(Err(e)) => wizard.note = Some((format!("Could not prepare plugin files: {e:#}"), false)),
+                    None => {
+                        wizard.note = Some(("The settings folder is not writable.".into(), false));
+                    }
+                }
+            }
+        }
+        if finish {
+            if let Some(wizard) = self.setup_wizard.take() {
+                if let Some(plugin_setup::Client::Equicord) = wizard.client {
+                    self.cfg.use_discord = wizard.plugin_video;
+                } else if wizard.client == Some(plugin_setup::Client::Sunbird) {
+                    self.cfg.use_discord = false;
+                }
+            }
+            self.cfg.setup_wizard_done = true;
+            self.settings_open = false;
+            self.tab = Tab::Setup;
+        }
     }
 
     /// The window bar, drawn by the app: ABORT, settings, minimise, maximise and close, whatever page is open.
@@ -3631,7 +3962,7 @@ impl App {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     ui.add_space(8.0);
-                    if chrome::cog(ui, "Settings") {
+                    if self.setup_wizard.is_none() && chrome::cog(ui, "Settings") {
                         self.settings_open = !self.settings_open;
                     }
                     let help =
@@ -4131,6 +4462,8 @@ impl App {
             });
         });
 
+        let mut check_ollama = false;
+        let check_ctx = ui.ctx().clone();
         card(ui, "Local AI", |ui| {
             let s = &mut self.cfg.settings;
             ui.horizontal(|ui| {
@@ -4141,7 +4474,16 @@ impl App {
                 ui.label("Address");
                 ui.add(egui::TextEdit::singleline(&mut s.ai_url).desired_width(240.0));
             });
+            if ui.button("Check Ollama and models").clicked() {
+                check_ollama = true;
+            }
+            if s.camera_ai_calibration || self.ollama_check.is_some() {
+                ollama_check_ui(ui, self.ollama_check.as_ref(), s);
+            }
         });
+        if check_ollama {
+            self.start_ollama_check(check_ctx);
+        }
 
         self.backup_card(ui, core);
         self.updates_card(ui, core);
@@ -4645,17 +4987,7 @@ impl App {
         let what = if base.is_some() { "has its base marked" } else { "has its base forgotten" };
         cam.base_thumb = if base.is_some() { self.view_thumb.clone() } else { Vec::new() };
         cam.base = base;
-        let name = cam.name.clone();
-        // A camera from pictures of the arm is worked out again from them, though it may have a few clicks too.
-        let from_pictures = cam.fit.as_ref().is_some_and(|f| f.arm.is_some());
-        if from_pictures {
-            self.rework(core, i, what);
-        } else if !cam.points.is_empty() {
-            cam.refit();
-            core.log(Level::Info, format!("Camera “{name}” {what}: fitted again to its clicks."));
-        } else {
-            core.log(Level::Info, format!("Camera “{name}” {what}. Calibrate it, or click points, to work it out."));
-        }
+        self.finish_reference_change(core, i, what);
     }
 
     fn set_plate(&mut self, core: &mut Core, i: usize, plate: Option<[[f64; 2]; 4]>) {
@@ -4664,12 +4996,21 @@ impl App {
         let what = if plate.is_some() { "has its plate marked" } else { "has its plate forgotten" };
         cam.plate_thumb = if plate.is_some() { self.view_thumb.clone() } else { Vec::new() };
         cam.plate = plate;
-        let name = cam.name.clone();
-        let from_pictures = cam.fit.as_ref().is_some_and(|f| f.arm.is_some());
+        self.finish_reference_change(core, i, what);
+    }
+
+    fn finish_reference_change(&mut self, core: &mut Core, i: usize, what: &str) {
+        let Some((name, from_pictures, has_points)) =
+            self.cfg.cameras.get(i).map(|cam| {
+                (cam.name.clone(), cam.fit.as_ref().is_some_and(|f| f.arm.is_some()), !cam.points.is_empty())
+            })
+        else {
+            return;
+        };
         if from_pictures {
             self.rework(core, i, what);
-        } else if !cam.points.is_empty() {
-            cam.refit();
+        } else if has_points {
+            self.cfg.cameras[i].refit();
             core.log(Level::Info, format!("Camera “{name}” {what}: fitted again to its clicks."));
         } else {
             core.log(Level::Info, format!("Camera “{name}” {what}. Calibrate it, or click points, to work it out."));
@@ -5119,7 +5460,6 @@ impl App {
 
     /// Look for the tool plate's bolts in the picture, and keep them as points of the camera.
     fn bolts_ui(&mut self, ui: &mut Ui, core: &mut Core, frame: &Frame) {
-        ui.label(RichText::new("The tool plate").strong());
         ui.label(
             RichText::new(
                 "The plate's bolts sit in the flange's holes, 30° apart on a 125 mm circle as FANUC draws it, and its \
@@ -5706,7 +6046,6 @@ impl App {
             // With a camera from before to make better too, that is the last tenth of the work.
             let share = if had.is_some() { 0.9 } else { 1.0 };
             let frames: Vec<_> = pics.iter().map(camera::ArmPicture::frame).collect();
-            let detected = ai::detect_spike_tips(&frames, &ai_settings, &|f| tell(f * 0.15 * share));
             let mut found = camera::solve_from_pictures_and_base_and_plate(
                 &pics,
                 aspect,
@@ -5715,45 +6054,54 @@ impl App {
                 plate.as_ref(),
                 &|f| tell((0.15 + f * 0.75) * share),
             );
-            let detail = match detected {
-                Ok(tips) => {
-                    let mut landmarks = Vec::new();
-                    for (pic, at) in pics.iter().zip(tips).filter_map(|(pic, at)| Some((pic, at?))) {
-                        landmarks.push(camera::Point { tip: pic.tip, at, mark: camera::Mark::Tip, q: None });
-                    }
-                    let count = landmarks.len();
-                    let mut all_points = points.clone();
-                    all_points.extend(landmarks);
-                    let ai_fit =
-                        camera::solve_with_base_and_plate(&all_points, aspect, fov, base.as_deref(), plate.as_ref())
-                            .filter(|fit| {
-                                camera::believable(fit)
-                                    && fit.rms * frames.first().map_or(0, |f| f.h) as f64 / 1000.0 <= 20.0
-                            });
-                    match ai_fit {
-                        Some(fit) => {
-                            let near = camera::near_yellow_share(&fit, &pics, aspect);
-                            let off = camera::arm_off_score(&fit, &pics, aspect);
-                            let image_off = found.after.1;
-                            if near >= 0.5 && (found.fit.is_none() || off < image_off) {
-                                found = camera::ArmTry {
-                                    fit: Some(camera::Fit { arm: Some(near), ..fit }),
-                                    before: found.before,
-                                    after: (near, off),
-                                };
-                                format!("Local vision found {count} spike-tip landmarks; fitted from those points.")
-                            } else {
-                                format!(
-                                    "Local vision found {count} spike-tip landmarks, but the arm-image fit was better; kept that fit."
-                                )
-                            }
+            let detail = if ai_settings.camera_ai_calibration {
+                match ai::detect_spike_tips(&frames, &ai_settings, &|f| tell(f * 0.15 * share)) {
+                    Ok(tips) => {
+                        let mut landmarks = Vec::new();
+                        for (pic, at) in pics.iter().zip(tips).filter_map(|(pic, at)| Some((pic, at?))) {
+                            landmarks.push(camera::Point { tip: pic.tip, at, mark: camera::Mark::Tip, q: None });
                         }
-                        None => format!(
-                            "Local vision found {count} spike-tip landmarks, but they did not pass the fit checks; used the arm-image fit."
-                        ),
+                        let count = landmarks.len();
+                        let mut all_points = points.clone();
+                        all_points.extend(landmarks);
+                        let ai_fit = camera::solve_with_base_and_plate(
+                            &all_points,
+                            aspect,
+                            fov,
+                            base.as_deref(),
+                            plate.as_ref(),
+                        )
+                        .filter(|fit| {
+                            camera::believable(fit)
+                                && fit.rms * frames.first().map_or(0, |f| f.h) as f64 / 1000.0 <= 20.0
+                        });
+                        match ai_fit {
+                            Some(fit) => {
+                                let near = camera::near_yellow_share(&fit, &pics, aspect);
+                                let off = camera::arm_off_score(&fit, &pics, aspect);
+                                let image_off = found.after.1;
+                                if near >= 0.5 && (found.fit.is_none() || off < image_off) {
+                                    found = camera::ArmTry {
+                                        fit: Some(camera::Fit { arm: Some(near), ..fit }),
+                                        before: found.before,
+                                        after: (near, off),
+                                    };
+                                    format!("Local vision found {count} spike-tip landmarks; fitted from those points.")
+                                } else {
+                                    format!(
+                                        "Local vision found {count} spike-tip landmarks, but the arm-image fit was better; kept that fit."
+                                    )
+                                }
+                            }
+                            None => format!(
+                                "Local vision found {count} spike-tip landmarks, but they did not pass the fit checks; used the arm-image fit."
+                            ),
+                        }
                     }
+                    Err(e) => format!("Local vision was not used ({e:#}); used the arm-image fit."),
                 }
-                Err(e) => format!("Local vision was not used ({e:#}); used the arm-image fit."),
+            } else {
+                "Local vision is off; used the normal arm-image fit.".to_owned()
             };
             let mut bolt_points = Vec::new();
             let mut bolt_pictures = 0;
@@ -6311,19 +6659,37 @@ impl App {
 
     /// Work out the stream's cameras from the spike's tip clicked in the picture.
     fn cameras_card(&mut self, ui: &mut Ui, core: &mut Core, frame: &Frame) {
+        let ai_enabled = self.cfg.settings.camera_ai_calibration;
+        let mut check_ollama = ai_enabled && !ollama_check_matches(self.ollama_check.as_ref(), &self.cfg.settings);
+        let check_ctx = ui.ctx().clone();
         card(ui, "4. Cameras", |ui| {
             ui.label(
                 RichText::new(
-                    "Work out where each camera is, to draw the twin on the picture. Calibrate camera first resets the \
-                     camera (reset, left, up, reset), then swings the arm to up to 14 poses, 42° each side of the \
-                     base and in and out of where it is now (never lower, clear of the joint limits; nothing else in \
-                     the cell is checked), takes a picture at each, and tries local vision to find the spike tip before fitting the \
-                     camera from those known positions. If no local vision model is available, it uses the yellow arm \
-                     in the pictures instead. Set the PTZ view first and leave it still until calibration finishes.",
+                    "Automatic calibration resets the PTZ and moves the robot through up to 14 poses. Keep the PTZ \
+                     still and make sure the path is clear; only joint limits are checked.",
                 )
                 .color(MUTED)
                 .size(12.0),
             );
+            let ai_option = ui.add_enabled(
+                self.auto_cal.is_none() && self.arm_job.is_none(),
+                egui::Checkbox::new(
+                    &mut self.cfg.settings.camera_ai_calibration,
+                    "Use local AI to find the spike tip during calibration",
+                ),
+            )
+            .on_hover_text(
+                "Off by default: uses the normal yellow-arm image fit. When on, local vision landmarks are tried and \
+                 accepted only if they pass the camera fit checks; otherwise it falls back to the normal fit. This \
+                 setting is locked while a calibration is running.",
+            );
+            if ai_option.changed() && self.cfg.settings.camera_ai_calibration {
+                check_ollama = true;
+            }
+            if self.cfg.settings.camera_ai_calibration {
+                check_ollama |= !ollama_check_matches(self.ollama_check.as_ref(), &self.cfg.settings);
+                ollama_check_ui(ui, self.ollama_check.as_ref(), &self.cfg.settings);
+            }
             ui.horizontal_wrapped(|ui| match &self.auto_cal {
                 Some(name) => {
                     ui.spinner();
@@ -6636,10 +7002,20 @@ impl App {
                     }
                 }
             }
-            ui.separator();
-            self.camera_checks(ui, core);
-            ui.separator();
-            self.bolts_ui(ui, core, frame);
+            let has_checks = !self.alignment.is_empty() || !self.tip_checks.is_empty();
+            egui::CollapsingHeader::new("Camera alignment checks")
+                .id_salt("camera alignment checks")
+                .default_open(has_checks)
+                .show(ui, |ui| self.camera_checks(ui, core));
+            let has_plate_points =
+                self.bolts.is_some()
+                    || self.cfg.cameras.iter().any(|cam| {
+                        cam.points.iter().any(|p| matches!(p.mark, camera::Mark::Bolt | camera::Mark::Plate))
+                    });
+            egui::CollapsingHeader::new("Tool plate bolt finder")
+                .id_salt("tool plate bolt finder")
+                .default_open(has_plate_points)
+                .show(ui, |ui| self.bolts_ui(ui, core, frame));
             ui.separator();
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.cfg.twin_on_picture, "Draw the twin on the picture")
@@ -6649,6 +7025,9 @@ impl App {
                     .on_hover_text("What is drawn over the camera's picture, and how");
             });
         });
+        if check_ollama {
+            self.start_ollama_check(check_ctx);
+        }
     }
 
     fn log_tab(&mut self, ui: &mut Ui, core: &Core) {
@@ -6819,6 +7198,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.collect_ollama_check();
         let now = clock();
         let dt = (now - self.last_t).clamp(0.0, 0.1);
         self.last_t = now;
@@ -6905,10 +7285,12 @@ impl eframe::App for App {
         }
         chrome::resize_edges(ui.ctx());
         self.window_bar(ui, &mut core);
-        if self.settings_open {
+        if self.settings_open && self.setup_wizard.is_none() {
             self.settings_window(ui, &mut core);
         }
-        if self.tab == Tab::Controller {
+        if self.setup_wizard.is_some() {
+            self.setup_wizard_ui(ui);
+        } else if self.tab == Tab::Controller {
             self.controller_page(ui, &mut core);
         } else {
             self.main_page(ui, &mut core, pose, &target, now);

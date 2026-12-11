@@ -34,6 +34,7 @@ pub mod objects;
 pub mod pad_view;
 pub mod panel;
 pub mod planner;
+mod plugin_setup;
 #[cfg(target_os = "linux")]
 pub mod portal;
 pub mod reach;

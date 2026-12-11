@@ -2118,46 +2118,40 @@ impl ArmPicture {
     }
 }
 
+/// How far the arm's points land from yellow, where they are visible in the picture.
+fn arm_distances<'a>(p: &'a [f64; 8], pictures: &'a [ArmPicture], aspect: f64) -> impl Iterator<Item = f32> + 'a {
+    pictures.iter().flat_map(move |pic| {
+        pic.arm.iter().filter_map(move |&x| project_params(p, x, aspect, true).and_then(|q| pic.far_at(q, aspect)))
+    })
+}
+
+fn arm_share(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64, mut is_near: impl FnMut(f32) -> bool) -> f64 {
+    let (mut near, mut all) = (0usize, 0usize);
+    for far in arm_distances(p, pictures, aspect) {
+        all += 1;
+        near += is_near(far) as usize;
+    }
+    if all == 0 { 0.0 } else { near as f64 / all as f64 }
+}
+
 /// The share of the arm's points, in the picture, that a camera puts on yellow.
 fn on_yellow(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64) -> f64 {
-    let (mut on, mut all) = (0usize, 0usize);
-    for pic in pictures {
-        for &x in &pic.arm {
-            if let Some(far) = project_params(p, x, aspect, true).and_then(|q| pic.far_at(q, aspect)) {
-                all += 1;
-                on += (far < 0.5) as usize;
-            }
-        }
-    }
-    if all == 0 { 0.0 } else { on as f64 / all as f64 }
+    arm_share(p, pictures, aspect, |far| far < 0.5)
 }
 
 /// The share of the arm's points, in the picture, that a camera puts within `cells` of yellow.
 fn near_yellow(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64, cells: f32) -> f64 {
-    let (mut on, mut all) = (0usize, 0usize);
-    for pic in pictures {
-        for &x in &pic.arm {
-            if let Some(far) = project_params(p, x, aspect, true).and_then(|q| pic.far_at(q, aspect)) {
-                all += 1;
-                on += (far <= cells) as usize;
-            }
-        }
-    }
-    if all == 0 { 0.0 } else { on as f64 / all as f64 }
+    arm_share(p, pictures, aspect, |far| far <= cells)
 }
 
 /// How far from yellow, on average, a camera puts the arm's points that are in the pictures (cells, at most ARM_FAR).
 fn arm_off(p: &[f64; 8], pictures: &[ArmPicture], aspect: f64) -> f64 {
-    let (mut sum, mut all) = (0.0, 0usize);
-    for pic in pictures {
-        for &x in &pic.arm {
-            if let Some(far) = project_params(p, x, aspect, true).and_then(|q| pic.far_at(q, aspect)) {
-                sum += far.min(ARM_FAR) as f64;
-                all += 1;
-            }
-        }
+    let (mut total, mut all) = (0.0, 0usize);
+    for far in arm_distances(p, pictures, aspect) {
+        total += far.min(ARM_FAR) as f64;
+        all += 1;
     }
-    if all == 0 { ARM_FAR as f64 } else { sum / all as f64 }
+    if all == 0 { ARM_FAR as f64 } else { total / all as f64 }
 }
 
 /// The share of the arm's points that this camera puts near yellow, within [`NEAR_CELLS`], in these pictures.

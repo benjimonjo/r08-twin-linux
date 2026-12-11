@@ -188,6 +188,53 @@ fn local_model_base(url: &str) -> Option<&str> {
     (uri.scheme_str() == Some("http") && local).then(|| url.strip_suffix("/api/chat")).flatten()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OllamaStatus {
+    pub models: Vec<String>,
+    pub selected_model_installed: bool,
+    pub selected_model_supports_vision: Option<bool>,
+}
+
+/// Check the local Ollama server and the models installed on it without starting the server.
+pub fn check_local_ollama(url: &str, model: &str) -> Result<OllamaStatus> {
+    let base =
+        local_model_base(url).context("camera calibration AI requires a local Ollama address ending in /api/chat")?;
+    let text = agent(3)
+        .get(format!("{base}/api/tags"))
+        .call()
+        .context("Ollama is not responding. Start it with `ollama serve` and try again.")?
+        .body_mut()
+        .read_to_string()
+        .context("could not read Ollama's installed-model list")?;
+    let reply: Value = serde_json::from_str(&text).context("Ollama returned an invalid installed-model list")?;
+    let entries = reply["models"].as_array().context("Ollama did not return an installed-model list")?;
+    let mut models = entries
+        .iter()
+        .map(|entry| {
+            entry["name"]
+                .as_str()
+                .or_else(|| entry["model"].as_str())
+                .map(str::to_owned)
+                .context("Ollama returned a model without a name")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    models.sort();
+    models.dedup();
+    let selected_model_installed = models.iter().any(|name| model_name_matches(name, model));
+    let selected_model_supports_vision = selected_model_installed
+        .then(|| {
+            abilities(base, model).map(|capabilities| capabilities.iter().any(|capability| capability == "vision"))
+        })
+        .flatten();
+    Ok(OllamaStatus { models, selected_model_installed, selected_model_supports_vision })
+}
+
+fn model_name_matches(installed: &str, selected: &str) -> bool {
+    installed == selected
+        || installed.strip_suffix(":latest") == Some(selected)
+        || selected.strip_suffix(":latest") == Some(installed)
+}
+
 const LANDMARK_SYSTEM: &str = r#"You locate one physical point in a robot image. Find the very end of the long, thin spike/tool projecting from the robot wrist. Do not mark the wrist, flange, or the spike's base. Return JSON only:
 {"found":true,"x":0.0,"y":0.0,"confidence":0.0}
 x and y are fractions from 0 to 1 across the original image, with (0,0) at its top left. Give the point at the distal endpoint of the spike. If the endpoint is hidden, too small, or ambiguous, return {"found":false,"x":null,"y":null,"confidence":0.0}. Confidence is your certainty from 0 to 1; do not guess when uncertain."#;
@@ -622,6 +669,31 @@ mod tests {
             }
         });
         (Settings { ai_url: url, ai_model: "text".into(), ..Settings::default() }, chats)
+    }
+
+    #[test]
+    fn checks_installed_models_and_selected_model_vision_support() {
+        let (settings, _) = pretend(&[("vision", "vision"), ("text", "completion")]);
+        let status = check_local_ollama(&settings.ai_url, &settings.ai_model).unwrap();
+        assert_eq!(status.models, ["text", "vision"]);
+        assert!(status.selected_model_installed);
+        assert_eq!(status.selected_model_supports_vision, Some(false));
+
+        let missing = Settings { ai_model: "not-installed".into(), ..settings };
+        let status = check_local_ollama(&missing.ai_url, &missing.ai_model).unwrap();
+        assert!(!status.selected_model_installed);
+
+        assert!(model_name_matches("qwen3.5:latest", "qwen3.5"));
+        assert!(!model_name_matches("qwen3.5:4b", "qwen3.5"));
+
+        let remote = check_local_ollama("http://192.0.2.1:11434/api/chat", "model").unwrap_err().to_string();
+        assert!(remote.contains("local Ollama"), "{remote}");
+    }
+
+    #[test]
+    fn tells_the_user_to_start_ollama_when_it_is_not_running() {
+        let error = check_local_ollama("http://127.0.0.1:1/api/chat", "model").unwrap_err().to_string();
+        assert!(error.contains("ollama serve"), "{error}");
     }
 
     #[test]

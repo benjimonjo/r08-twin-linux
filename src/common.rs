@@ -157,6 +157,8 @@ pub struct Settings {
     pub color_bar: bool,
     /// Show the AI the camera picture.
     pub ai_look: bool,
+    /// Use local AI to find spike tips in camera calibration pictures instead of the normal yellow-arm fit.
+    pub camera_ai_calibration: bool,
     pub ai_model: String,
     pub ai_url: String,
     /// Port of the local socket the Equicord plugin connects to.
@@ -210,6 +212,7 @@ impl Default for Settings {
             show_trail: true,
             color_bar: true,
             ai_look: true,
+            camera_ai_calibration: false,
             ai_model: "qwen2.5:7b-instruct".into(),
             ai_url: "http://127.0.0.1:11434/api/chat".into(),
             bridge_port: 42808,
@@ -233,6 +236,18 @@ impl Default for Settings {
 mod tests {
     use super::*;
     use nalgebra::Rotation3;
+
+    #[test]
+    fn camera_calibration_uses_the_normal_fit_by_default() {
+        assert!(!Settings::default().camera_ai_calibration);
+        let old_settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old_settings.camera_ai_calibration);
+
+        let enabled = Settings { camera_ai_calibration: true, ..Settings::default() };
+        let saved = serde_json::to_string(&enabled).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.camera_ai_calibration);
+    }
 
     fn rot(xa: f64, ya: f64, za: f64) -> Rotation3<f64> {
         Rotation3::from_euler_angles(xa.to_radians(), ya.to_radians(), za.to_radians())

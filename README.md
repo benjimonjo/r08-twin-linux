@@ -45,6 +45,12 @@ The Discord plugin is built separately, see `equicord-plugin/README.md`. The pac
 `/usr/share/r08-twin/equicord-plugin`. For Discord Phoenix with Sunbird, install `sunbird-plugin/r08-twin.js` instead,
 see `sunbird-plugin/README.md`.
 
+On first start, a setup wizard asks which client you use, prepares the plugin files in R08 Twin's settings folder, and
+guides you through the client-specific install. It does not build or change an Equicord checkout; Equicord still needs
+you to build and, if needed, inject it. Sunbird still asks you to import the file and approve its permissions. The
+wizard also offers camera AI detection, role voting, appearance and stream-source choices; you can change the settings
+later. Reopen the guide any time from Setup → Discord plugin → Plugin setup guide.
+
 ### Windows and macOS
 
 The same code builds for Windows 10/11 and macOS 11 or newer. The target you compile for chooses the platform's parts, so
@@ -390,10 +396,10 @@ out from, and a developer can work it out again from them with the ignored test 
 **From earlier pictures**, next to **Calibrate camera**, works the camera on the stream out again from pictures taken
 before, without moving the arm: those taken since the app was opened, if there are 6, or else the newest saved ones of
 its view.
-When working out a camera, the app first tries the installed vision model at **Local AI** to mark the spike tip in each
-picture, then fits the camera geometrically from those marks and the panel's measured tip positions. Only a loopback
-Ollama address is used for this; pictures are never sent to a remote AI server. If no local vision model is available,
-or its marks do not fit a believable camera, calibration falls back to the yellow-arm method.
+Camera calibration uses the normal yellow-arm image fit by default. Turn on **Use local AI to find the spike tip during
+calibration** to try local vision landmarks instead; the fit checks still apply and it falls back to the normal method
+if the AI is unavailable or its marks do not fit. Only a loopback Ollama address is used; calibration pictures are
+never sent to a remote AI server.
 
 **Mark base** pins the camera by the robot's base, which never moves, whatever the arm does. The calibration from the
 yellow arm cannot see the base well, as it is grey and half under its cover, so a camera from it can stand the robot a
