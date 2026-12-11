@@ -30,4 +30,6 @@ package() {
     install -Dm755 equicord-plugin/install.sh "$pkgdir/usr/share/r08-twin/equicord-plugin/install.sh"
     install -Dm644 equicord-plugin/README.md "$pkgdir/usr/share/r08-twin/equicord-plugin/README.md"
     install -Dm644 -t "$pkgdir/usr/share/r08-twin/equicord-plugin/r08Twin" equicord-plugin/r08Twin/*
+    install -Dm644 -t "$pkgdir/usr/share/r08-twin/sunbird-plugin" sunbird-plugin/r08-twin.js \
+        sunbird-plugin/r08-twin-capture.js sunbird-plugin/README.md
 }

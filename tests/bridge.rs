@@ -451,3 +451,129 @@ fn without_the_role_go_votes_for_it_and_starts_when_it_comes() {
     assert!(!core.guide.active() && core.guide.banner.0 == "Not started");
     assert!(core.guide.banner.1.contains("comes from the stream's vote"), "{}", core.guide.banner.1);
 }
+
+/// One ask as the Sunbird plugin makes it: status and body of the answer.
+fn ask(port: u16, headers: &[(&str, &str)], body: Value) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let body = body.to_string();
+    let mut req = format!("POST /sunbird HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in headers {
+        req += &format!("{k}: {v}\r\n");
+    }
+    req += "\r\n";
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let status = out[9..12].parse().unwrap();
+    let json = out.split_once("\r\n\r\n").map_or(Value::Null, |(_, b)| serde_json::from_str(b).unwrap_or(Value::Null));
+    (status, json)
+}
+const SUNBIRD: &[(&str, &str)] = &[("X-R08-Twin", "1"), ("Content-Type", "application/json")];
+
+#[test]
+fn the_sunbird_plugin_asks_over_http() {
+    let b = Bridge::start(0).unwrap();
+    // Web pages say where they are from, and cannot send the header without asking first.
+    let page = [("X-R08-Twin", "1"), ("Origin", "https://evil.example")];
+    assert_eq!(ask(b.port, &page, json!({"session": "a"})).0, 403);
+    assert_eq!(ask(b.port, &[], json!({"session": "a"})).0, 403);
+    assert!(b.poll().is_empty());
+
+    let hello = json!({"session": "a", "panel": true, "messages": [{"type": "hello", "protocol": 1}]});
+    let (status, answer) = ask(b.port, SUNBIRD, hello);
+    assert_eq!((status, answer["messages"].clone()), (200, json!([])));
+    assert_eq!(wait(&b, 1), [BridgeEvent::Connected]);
+
+    // What the app has for it comes with the next ask.
+    b.press("X+").unwrap();
+    let (_, answer) = ask(b.port, SUNBIRD, json!({"session": "a", "messages": []}));
+    let press = &answer["messages"][0];
+    assert_eq!(press["custom_id"], "move:x_plus");
+    let id = press["id"].clone();
+    let done = json!({"session": "a", "messages": [{"type": "press_result", "id": id, "error": null}, {"type": "clicked", "custom_id": "move:y_plus"}]});
+    assert_eq!(ask(b.port, SUNBIRD, done).0, 200);
+    assert_eq!(
+        wait(&b, 2),
+        [BridgeEvent::PressResult { button: "X+".into(), error: None }, BridgeEvent::Clicked("Y+".into())]
+    );
+
+    // Another Discord without the panel is turned away; the one that is there stays.
+    assert_eq!(ask(b.port, SUNBIRD, json!({"session": "b", "messages": []})).0, 409);
+    let t = Instant::now();
+    assert_eq!(ask(b.port, SUNBIRD, json!({"session": "a", "messages": []})).0, 200);
+    assert!(t.elapsed() >= Duration::from_millis(300), "an ask with nothing to answer waits a little");
+
+    // Asks that stop end it.
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(wait(&b, 1), [BridgeEvent::Disconnected]);
+    // And the Equicord plugin can connect as before.
+    let _ws = discord(b.port);
+    assert_eq!(wait(&b, 1), [BridgeEvent::Connected]);
+}
+
+/// Posts like the Sunbird capture library (`sunbird-plugin/native`): a packed picture, and a note in a header.
+fn post_picture(port: u16, headers: &[(&str, &str)], picture: &[u8]) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut req = format!("POST /sunbird/picture HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n", picture.len());
+    for (k, v) in headers {
+        req += &format!("{k}: {v}\r\n");
+    }
+    req += "\r\n";
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(picture).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let json = out.split_once("\r\n\r\n").map_or(Value::Null, |(_, b)| serde_json::from_str(b).unwrap_or(Value::Null));
+    (out[9..12].parse().unwrap(), json)
+}
+
+#[test]
+fn the_sunbird_capture_library_posts_pictures() {
+    use r08_twin::bridge::Watch;
+    use r08_twin::capture::Capture;
+    let b = Bridge::start(0).unwrap();
+    let page = [("X-R08-Twin", "1"), ("Origin", "https://evil.example")];
+    assert_eq!(post_picture(b.port, &page, &[]).0, 403);
+
+    // Until the app wants a stream, it is told so, and says why it has nothing.
+    let quiet = [("X-R08-Twin", "1"), ("X-R08-Note", "Discord shows no video at the moment")];
+    let (status, answer) = post_picture(b.port, &quiet, &[]);
+    assert_eq!((status, answer), (200, json!({"type": "watch", "stream": null})));
+
+    // Its word stands in for the plugin's, which cannot see the picture.
+    let hello = json!({"session": "a", "panel": true, "messages": [{"type": "hello", "protocol": 1},
+        {"type": "status", "video_note": "Sunbird plugins cannot pass on the stream's picture"}]});
+    assert_eq!(ask(b.port, SUNBIRD, hello).0, 200);
+    let events = wait(&b, 2);
+    let BridgeEvent::Status(s) = &events[1] else { panic!("{events:?}") };
+    assert_eq!(s.video_note, "Discord shows no video at the moment");
+
+    let (capture, feed) = Capture::discord();
+    let watch = Watch { stream: "guild:1:2:3".into(), fps: 5.0, size: Some([2, 1]), regions: vec![] };
+    b.watch(Some((watch, feed)));
+    let mut picture: Vec<u8> = [2u32, 1, 1, 0, 0, 2, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
+    picture.extend([255, 0, 0, 255, 0, 0, 255, 255]);
+    let going = [("X-R08-Twin", "1"), ("X-R08-Note", "")];
+    let (status, answer) = post_picture(b.port, &going, &picture);
+    assert_eq!(status, 200);
+    assert_eq!(answer["stream"], "guild:1:2:3");
+    assert_eq!(answer["size"], json!([2, 1]));
+    let frame = capture.frame().expect("the picture arrived");
+    assert_eq!((frame.w, frame.h, &frame.bgra[..8]), (2, 1, &[0, 0, 255, 255, 255, 0, 0, 255][..]));
+
+    // A picture that isn't one is refused.
+    assert_eq!(post_picture(b.port, &going, &[1, 2, 3]).0, 400);
+    // Once it has pictures, nothing is wrong.
+    assert_eq!(
+        ask(b.port, SUNBIRD, json!({"session": "a", "messages": [{"type": "status", "video_note": "x"}]})).0,
+        200
+    );
+    let events = wait(&b, 1);
+    let BridgeEvent::Status(s) = &events[0] else { panic!("{events:?}") };
+    assert_eq!(s.video_note, "");
+}

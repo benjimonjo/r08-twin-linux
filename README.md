@@ -1,7 +1,7 @@
 # R08 Twin
 
 Reads the Position/Angle table off the robot stream, shows a live 3D twin, works out the fewest jog-panel presses to a
-target pose, and checks every move against the read-out. A small Equicord plugin connects it to the robot's button panels in Discord.
+target pose, and checks every move against the read-out. A small Equicord plugin connects it to the robot's button panels in Discord, or a Sunbird plugin in Discord Phoenix.
 
 > **Warning:** it only works with the **Excessive Overkill robot stream**.
 
@@ -42,7 +42,8 @@ again to update. To remove it but
 keep the settings, put `-s -- --uninstall` after `sh`; `-s -- v0.1.1` installs that version.
 
 The Discord plugin is built separately, see `equicord-plugin/README.md`. The packages put a copy of it into
-`/usr/share/r08-twin/equicord-plugin`.
+`/usr/share/r08-twin/equicord-plugin`. For Discord Phoenix with Sunbird, install `sunbird-plugin/r08-twin.js` instead,
+see `sunbird-plugin/README.md`.
 
 ### Windows and macOS
 
@@ -120,7 +121,9 @@ cargo run --release
 icon on its window; without it they show a Wayland logo. Run it again if you move the program. It prints the three files it
 writes; delete those to undo it.
 
-1. Install the plugin: see [equicord-plugin/README.md](equicord-plugin/README.md).
+1. Install the plugin: see [equicord-plugin/README.md](equicord-plugin/README.md), or for Discord Phoenix,
+   [sunbird-plugin/README.md](sunbird-plugin/README.md). In Phoenix the stream's picture comes through the
+   optional capture plugin (native code, Linux) where Phoenix keeps the video readable; otherwise use **Share a window…**.
 2. Watch the stream in Discord, then choose it in **Setup**. Or use **Share a window…** there, which also works without the
    plugin.
 3. Drag a box around the number table, and optionally around the IDLE/MOVING banner.
@@ -731,6 +734,7 @@ cargo test --lib -- --ignored   # live capture; needs PipeWire, an X server and 
 
 ```bash
 node --test equicord-plugin/test/
+node --test sunbird-plugin/test/
 ```
 
 `tests/golden.rs` compares kinematics and digit reading with numbers from the original Python app, kept in

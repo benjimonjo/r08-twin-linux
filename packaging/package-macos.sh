@@ -54,6 +54,8 @@ EOF
 cp README.md LICENSE "$app/Contents/Resources/"
 cp assets/fonts/LICENSE "$app/Contents/Resources/LICENSE-DejaVu-font"
 cp -R equicord-plugin "$app/Contents/Resources/"
+mkdir -p "$app/Contents/Resources/sunbird-plugin"
+cp sunbird-plugin/r08-twin.js sunbird-plugin/README.md "$app/Contents/Resources/sunbird-plugin/"
 codesign --force --deep --sign - "$app"
 ditto -c -k --keepParent "$app" "dist/R08_Twin-$label-macos.zip"
 echo "dist/R08_Twin-$label-macos.zip"

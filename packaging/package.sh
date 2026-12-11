@@ -25,6 +25,13 @@ glibc=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | cut -d_ -f2 | sort -uV | t
 name=r08-twin-$label-x86_64
 rm -rf dist
 mkdir -p dist
+# The Sunbird capture plugin as sunbird-plugin/native/build.sh made it, with its library, which goes to the release
+# beside the packages so that Sunbird can download it. Without that build, the plugin as it is, which does nothing.
+capture=sunbird-plugin/r08-twin-capture.js
+if [ -f target/native/out/r08-twin-capture.js ]; then
+    capture=target/native/out/r08-twin-capture.js
+    cp target/native/out/r08-twin-capture-linux-x86_64.so dist/
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -42,12 +49,14 @@ stage() {
     install -Dm755 equicord-plugin/install.sh "$plugin/install.sh"
     install -Dm644 equicord-plugin/README.md "$plugin/README.md"
     install -Dm644 -t "$plugin/r08Twin" equicord-plugin/r08Twin/*
+    install -Dm644 -t "$1/usr/share/r08-twin/sunbird-plugin" sunbird-plugin/r08-twin.js sunbird-plugin/README.md
+    install -Dm644 "$capture" "$1/usr/share/r08-twin/sunbird-plugin/r08-twin-capture.js"
 }
 
 # The tarball, as install.sh and the Arch package expect it.
 make_tarball() {
     t=$work/$name
-    mkdir -p "$t/equicord-plugin/r08Twin" "$t/share"
+    mkdir -p "$t/equicord-plugin/r08Twin" "$t/sunbird-plugin" "$t/share"
     install -m755 "$bin" "$t/"
     install -m644 README.md "$t/"
     install -m644 LICENSE "$t/"
@@ -56,6 +65,8 @@ make_tarball() {
     install -m755 equicord-plugin/install.sh "$t/equicord-plugin/"
     install -m644 equicord-plugin/README.md "$t/equicord-plugin/"
     install -m644 equicord-plugin/r08Twin/* "$t/equicord-plugin/r08Twin/"
+    install -m644 sunbird-plugin/r08-twin.js sunbird-plugin/README.md "$t/sunbird-plugin/"
+    install -m644 "$capture" "$t/sunbird-plugin/r08-twin-capture.js"
     # For packages made from the tarball; install.sh lets the program write its own menu entry.
     stage "$work/root"
     cp -r "$work/root/usr/share/applications" "$work/root/usr/share/icons" "$t/share/"

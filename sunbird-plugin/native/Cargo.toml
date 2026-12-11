@@ -1,0 +1,20 @@
+[package]
+name = "r08-twin-capture"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Reads the stream's picture inside Discord Phoenix for R08 Twin, as a Sunbird native library"
+publish = false
+
+# Its own workspace: built apart from the app, for Linux on x86-64 only.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = "0.2"
+memchr = "2"
+openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+openh264-sys2 = { version = "0.9", default-features = false, features = ["libloading"] }
+serde_json = "1"

@@ -72,6 +72,10 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets --locked --features static-sdl -- -D warnings
           cargo test --locked --features static-sdl
+          sh -n sunbird-plugin/native/build.sh
+          cargo fmt --check --manifest-path sunbird-plugin/native/Cargo.toml
+          CARGO_TARGET_DIR=target/native cargo clippy --all-targets --locked --manifest-path sunbird-plugin/native/Cargo.toml -- -D warnings
+          CARGO_TARGET_DIR=target/native cargo test --locked --manifest-path sunbird-plugin/native/Cargo.toml
 
       - name: Build
         run: |
@@ -80,6 +84,7 @@ jobs:
             echo "::error::SDL 3 should be built into the program"
             exit 1
           fi
+          sunbird-plugin/native/build.sh
 
       - name: Get appimagetool
         run: |
@@ -149,6 +154,8 @@ jobs:
           node-version: 24
       - name: Test the Discord plugin
         run: node --test equicord-plugin/test/*.test.ts
+      - name: Test the Sunbird plugin
+        run: node --test sunbird-plugin/test/*.test.mjs
 
   # On a fresh system of each kind: install the native package with the distribution's own tools, so that it brings
   # what the program needs; then the AppImage; then the per-user installer. The program starts as far as it goes
@@ -280,6 +287,8 @@ jobs:
           Copy-Item target/release/r08-twin.exe, README.md, LICENSE "dist/$dir/"
           Copy-Item assets/fonts/LICENSE "dist/$dir/LICENSE-DejaVu-font"
           Copy-Item -Recurse equicord-plugin "dist/$dir/"
+          New-Item -ItemType Directory -Force -Path "dist/$dir/sunbird-plugin" | Out-Null
+          Copy-Item sunbird-plugin/r08-twin.js, sunbird-plugin/README.md "dist/$dir/sunbird-plugin/"
           Compress-Archive -Path "dist/$dir" -DestinationPath "dist/$dir.zip"
           Remove-Item -Recurse "dist/$dir"
           ./target/release/r08-twin.exe --help

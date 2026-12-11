@@ -1,8 +1,10 @@
-//! Local WebSocket server that the Equicord plugin connects to.
+//! Local server that the Discord plugin connects to: the Equicord plugin over a WebSocket, and the Sunbird plugin for
+//! Discord Phoenix, which has no WebSocket, by asking over plain HTTP again and again (see [`serve_http`]).
 //!
-//! Listens on 127.0.0.1 only and turns away anything that is not Discord's own page, so another website open in a
-//! browser cannot talk to it. One client at a time: several Discord windows may each run the plugin, so one that shows
-//! the panel takes over from one that does not. Messages are small JSON objects; see `equicord-plugin/README.md`.
+//! Listens on 127.0.0.1 only and turns away anything that is not Discord's own page or Phoenix, so another website
+//! open in a browser cannot talk to it. One client at a time: several Discord windows may each run the plugin, so one
+//! that shows the panel takes over from one that does not. Messages are small JSON objects, the same both ways; see
+//! `equicord-plugin/README.md`.
 use crate::capture::Feed;
 use crate::chat;
 use crate::common::STEP_LEVELS;
@@ -11,10 +13,11 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket, accept_hdr_with_config};
@@ -95,9 +98,20 @@ pub enum BridgeEvent {
     SayResult(Option<String>),
 }
 
+/// The Sunbird plugin, which asks over HTTP for what the app has for it.
+struct Asker {
+    /// Changes each time the plugin starts.
+    session: String,
+    /// The connection it is, as counted by [`Link::current`].
+    me: u64,
+    from_app: Receiver<Value>,
+    last: Instant,
+}
+
 #[derive(Default)]
 struct Link {
     to_plugin: Option<Sender<Value>>,
+    asker: Option<Asker>,
     /// Counts connections, so that one that was replaced can tell.
     current: u64,
     /// The connected window shows the jog panel.
@@ -105,6 +119,8 @@ struct Link {
     next_id: u64,
     pending: HashMap<u64, String>,
     watch: Option<(Watch, Feed)>,
+    /// What the Sunbird capture library last said about the picture, and when: it stands in for the plugin's word.
+    capture: Option<(String, Instant)>,
     /// The bridge was dropped: stop listening and let the connection go.
     stopped: bool,
 }
@@ -132,7 +148,9 @@ impl Bridge {
                 }
                 let (shared, tx) = (shared.clone(), tx.clone());
                 std::thread::spawn(move || {
-                    if let Some((ws, panel)) = handshake(stream) {
+                    if asks_over_http(&stream) {
+                        serve_http(stream, &shared, &tx);
+                    } else if let Some((ws, panel)) = handshake(stream) {
                         serve(ws, panel, &shared, &tx);
                     }
                 });
@@ -245,28 +263,44 @@ fn handshake(stream: TcpStream) -> Option<(WebSocket<TcpStream>, bool)> {
     Some((ws, panel))
 }
 
-fn serve(mut ws: WebSocket<TcpStream>, panel: bool, link: &Mutex<Link>, events: &Sender<BridgeEvent>) {
+/// A new connection from the plugin: it takes over from the one there is, if any, when it shows the panel and that one
+/// does not. Returns what it is counted as, and where the app's messages for it go; none if it is turned away.
+fn connect(l: &mut Link, panel: bool, events: &Sender<BridgeEvent>) -> Option<(u64, Receiver<Value>)> {
+    if l.to_plugin.is_some() {
+        if !panel || l.has_panel {
+            return None;
+        }
+        let _ = events.send(BridgeEvent::Disconnected);
+    }
     let (tx, rx) = channel::<Value>();
-    let me = {
-        let mut l = link.lock().unwrap();
-        if l.to_plugin.is_some() {
-            if !panel || l.has_panel {
-                drop(l);
-                let _ = ws.close(None);
-                let _ = ws.flush();
-                return;
-            }
-            let _ = events.send(BridgeEvent::Disconnected);
-        }
-        if l.watch.is_some() {
-            let _ = tx.send(watch_message(&l.watch));
-        }
-        l.to_plugin = Some(tx);
-        l.has_panel = panel;
+    if l.watch.is_some() {
+        let _ = tx.send(watch_message(&l.watch));
+    }
+    l.to_plugin = Some(tx);
+    l.asker = None;
+    l.has_panel = panel;
+    l.pending.clear();
+    l.current += 1;
+    let _ = events.send(BridgeEvent::Connected);
+    Some((l.current, rx))
+}
+
+/// The connection counted as `me` is over, if it is still the one there is.
+fn disconnect(l: &mut Link, me: u64, events: &Sender<BridgeEvent>) {
+    if l.current == me {
+        l.to_plugin = None;
+        l.asker = None;
+        l.has_panel = false;
         l.pending.clear();
-        l.current += 1;
-        let _ = events.send(BridgeEvent::Connected);
-        l.current
+        let _ = events.send(BridgeEvent::Disconnected);
+    }
+}
+
+fn serve(mut ws: WebSocket<TcpStream>, panel: bool, link: &Mutex<Link>, events: &Sender<BridgeEvent>) {
+    let Some((me, rx)) = connect(&mut link.lock().unwrap(), panel, events) else {
+        let _ = ws.close(None);
+        let _ = ws.flush();
+        return;
     };
     'run: loop {
         if link.lock().unwrap().current != me {
@@ -305,17 +339,207 @@ fn serve(mut ws: WebSocket<TcpStream>, panel: bool, link: &Mutex<Link>, events: 
             Err(_) => break,
         }
     }
-    {
-        let mut l = link.lock().unwrap();
-        if l.current == me {
-            l.to_plugin = None;
-            l.has_panel = false;
-            l.pending.clear();
-            let _ = events.send(BridgeEvent::Disconnected);
-        }
-    }
+    disconnect(&mut link.lock().unwrap(), me, events);
     let _ = ws.close(None);
     let _ = ws.flush();
+}
+
+/// The path the Sunbird plugin asks at.
+const HTTP_PATH: &str = "/sunbird";
+/// The header it sends, which a web page cannot send to another site without asking first.
+const HTTP_HEADER: &str = "x-r08-twin";
+/// How long an ask waits for something to answer with, and how long without asks before the plugin counts as gone.
+const HTTP_WAIT: Duration = Duration::from_millis(400);
+const HTTP_GONE: Duration = Duration::from_secs(3);
+const HTTP_MOST: usize = 4 << 20;
+/// Where the Sunbird capture library posts pictures, which are as large as the WebSocket's.
+const PICTURE_PATH: &str = "/sunbird/picture";
+/// The header with which it says why it has no picture, if it has none.
+const NOTE_HEADER: &str = "x-r08-note";
+
+/// Whether the connection starts with the Sunbird plugin's HTTP ask, rather than a WebSocket's.
+fn asks_over_http(stream: &TcpStream) -> bool {
+    let start = format!("POST {HTTP_PATH}");
+    let mut buf = [0u8; 16];
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match stream.peek(&mut buf) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) if n >= start.len() || !start.as_bytes().starts_with(&buf[..n]) => {
+                return buf[..n].starts_with(start.as_bytes());
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    false
+}
+
+/// One HTTP request: its first line, its headers (names in lower case) and its body.
+fn read_request(stream: &mut TcpStream) -> Option<(String, HashMap<String, String>, Vec<u8>)> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    let end = loop {
+        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        if data.len() > 64 << 10 {
+            return None;
+        }
+        let n = stream.read(&mut buf).ok().filter(|&n| n > 0)?;
+        data.extend_from_slice(&buf[..n]);
+    };
+    let head = std::str::from_utf8(&data[..end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?.to_owned();
+    let headers: HashMap<String, String> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let length: usize = headers.get("content-length").and_then(|l| l.parse().ok()).unwrap_or(0);
+    let most = if first.starts_with(&format!("POST {PICTURE_PATH} ")) { MAX_MESSAGE } else { HTTP_MOST };
+    if length > most {
+        return None;
+    }
+    let mut body = data[end + 4..].to_vec();
+    while body.len() < length {
+        let n = stream.read(&mut buf).ok().filter(|&n| n > 0)?;
+        body.extend_from_slice(&buf[..n]);
+    }
+    body.truncate(length);
+    Some((first, headers, body))
+}
+
+fn respond(stream: &mut TcpStream, status: &str, body: &Value) {
+    let body = body.to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
+}
+
+/// One ask from the Sunbird plugin: `POST /sunbird` with `{"session", "panel", "messages"}`, the plugin's messages
+/// since its last ask. Answered with `{"messages"}`, the app's for it, waiting a little for some when there are none.
+/// A new session is a new connection; asks that stop for a few seconds end it.
+fn serve_http(mut stream: TcpStream, link: &Arc<Mutex<Link>>, events: &Sender<BridgeEvent>) {
+    let Some((first, headers, body)) = read_request(&mut stream) else { return };
+    let picture = first.starts_with(&format!("POST {PICTURE_PATH} "));
+    if !picture
+        && !first.starts_with(&format!("POST {HTTP_PATH} "))
+        && !first.starts_with(&format!("POST {HTTP_PATH}?"))
+    {
+        return respond(&mut stream, "404 Not Found", &json!({"error": "not here"}));
+    }
+    // A web page sends where it is from, and cannot send this header without asking first, which is never answered.
+    if headers.contains_key("origin") || headers.get(HTTP_HEADER).map(String::as_str) != Some("1") {
+        return respond(&mut stream, "403 Forbidden", &json!({"error": "only the Discord plugin may connect"}));
+    }
+    if picture {
+        return serve_picture(&mut stream, link, &headers, &body);
+    }
+    let Ok(ask) = serde_json::from_slice::<Value>(&body) else {
+        return respond(&mut stream, "400 Bad Request", &json!({"error": "not JSON"}));
+    };
+    let session = ask["session"].as_str().unwrap_or("").to_owned();
+    let panel = ask["panel"].as_bool().unwrap_or(false);
+    let messages = ask["messages"].as_array().cloned().unwrap_or_default();
+    if session.is_empty() {
+        return respond(&mut stream, "400 Bad Request", &json!({"error": "no session"}));
+    }
+    if messages.iter().any(|m| m["type"] == "hello" && m["protocol"] != PROTOCOL) {
+        return respond(
+            &mut stream,
+            "409 Conflict",
+            &json!({"error": "the app and the plugin are of different versions"}),
+        );
+    }
+    let me = {
+        let mut l = link.lock().unwrap();
+        let known = l.asker.as_ref().filter(|a| a.session == session && a.me == l.current).map(|a| a.me);
+        match known {
+            Some(me) => me,
+            None => {
+                let Some((me, from_app)) = connect(&mut l, panel, events) else {
+                    drop(l);
+                    return respond(
+                        &mut stream,
+                        "409 Conflict",
+                        &json!({"error": "another Discord window is connected"}),
+                    );
+                };
+                l.asker = Some(Asker { session: session.clone(), me, from_app, last: Instant::now() });
+                watch_asker(link.clone(), me, events.clone());
+                me
+            }
+        }
+    };
+    let mut answer = Vec::new();
+    let deadline = Instant::now() + HTTP_WAIT;
+    {
+        let mut l = link.lock().unwrap();
+        for v in &messages {
+            if let Some(e) = parse(v, &mut l) {
+                let _ = events.send(e);
+            }
+        }
+    }
+    loop {
+        {
+            let mut l = link.lock().unwrap();
+            let Some(asker) = l.asker.as_mut().filter(|a| a.me == me && a.session == session) else {
+                drop(l);
+                return respond(&mut stream, "409 Conflict", &json!({"error": "another Discord window took over"}));
+            };
+            asker.last = Instant::now();
+            answer.extend(asker.from_app.try_iter());
+        }
+        if !answer.is_empty() || !messages.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    respond(&mut stream, "200 OK", &json!({"messages": answer}));
+}
+
+/// One post from the Sunbird capture library (`sunbird-plugin/native`): a picture packed as the WebSocket's are, or
+/// nothing, with why there is none in a header. Answered with what the app wants of the stream, as the plugin's
+/// `watch` message, whichever plugin is connected.
+fn serve_picture(stream: &mut TcpStream, link: &Mutex<Link>, headers: &HashMap<String, String>, picture: &[u8]) {
+    let (watch, feed) = {
+        let mut l = link.lock().unwrap();
+        let note = headers.get(NOTE_HEADER).cloned().unwrap_or_default();
+        l.capture = Some((note, Instant::now()));
+        (watch_message(&l.watch), l.watch.as_ref().map(|w| w.1.clone()))
+    };
+    // A picture that comes just after the app stopped wanting one is dropped; the answer says so.
+    if !picture.is_empty()
+        && let Some(feed) = feed
+        && feed.put(picture).is_none()
+    {
+        return respond(stream, "400 Bad Request", &json!({"error": "the picture could not be read"}));
+    }
+    respond(stream, "200 OK", &watch);
+}
+
+/// Ends the Sunbird plugin's connection once it stops asking.
+fn watch_asker(link: Arc<Mutex<Link>>, me: u64, events: Sender<BridgeEvent>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let mut l = link.lock().unwrap();
+            match l.asker.as_ref() {
+                Some(a) if a.me == me && l.current == me => {
+                    if a.last.elapsed() > HTTP_GONE {
+                        disconnect(&mut l, me, &events);
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    });
 }
 
 fn parse(v: &Value, link: &mut Link) -> Option<BridgeEvent> {
@@ -333,7 +557,10 @@ fn parse(v: &Value, link: &mut Link) -> Option<BridgeEvent> {
                 note: v["note"].as_str().unwrap_or("").to_owned(),
                 account: v["account"].as_str().unwrap_or("").to_owned(),
                 streams: Vec::deserialize(&v["streams"]).unwrap_or_default(),
-                video_note: v["video_note"].as_str().unwrap_or("").to_owned(),
+                video_note: match &link.capture {
+                    Some((note, at)) if at.elapsed() < HTTP_GONE => note.clone(),
+                    _ => v["video_note"].as_str().unwrap_or("").to_owned(),
+                },
             }))
         }
         "clicked" => Some(BridgeEvent::Clicked(panel::name_of(v["custom_id"].as_str()?)?.to_owned())),
