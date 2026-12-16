@@ -5010,6 +5010,11 @@ impl App {
         if from_pictures {
             self.rework(core, i, what);
         } else if has_points {
+            let (base_elsewhere, plate_elsewhere) = {
+                let cam = &self.cfg.cameras[i];
+                (base_marked_elsewhere(cam, &self.view_thumb), plate_marked_elsewhere(cam, &self.view_thumb))
+            };
+            tell_marks_elsewhere(core, &name, base_elsewhere, plate_elsewhere);
             self.cfg.cameras[i].refit();
             core.log(Level::Info, format!("Camera “{name}” {what}: fitted again to its clicks."));
         } else {
@@ -5356,7 +5361,7 @@ impl App {
         }
         if (*new >= 3 || take && count >= 3) && self.arm_job.is_none() && auto.is_none() {
             *new = 0;
-            self.start_arm_job(ci);
+            self.start_arm_job(core, ci);
         }
     }
 
@@ -5538,7 +5543,7 @@ impl App {
         cam.points.extend(new);
         let n = cam.points.iter().filter(|p| matches!(p.mark, camera::Mark::Bolt | camera::Mark::Plate)).count();
         let then = if cam.fit.as_ref().is_some_and(|f| f.arm.is_some()) && self.arm_pics.contains_key(&cam.name) {
-            self.start_arm_job(ci);
+            self.start_arm_job(core, ci);
             "Working the camera out again with them and its pictures of the arm."
         } else if camera::missing(&cam.points).is_none() && cam.fit.as_ref().is_none_or(|f| f.arm.is_none()) {
             cam.refit();
@@ -5778,7 +5783,7 @@ impl App {
             && self.arm_pics.get(&self.cfg.cameras[ci].name).is_some_and(|p| p.0.len() >= 3 && p.1 > 0)
         {
             self.arm_pics.get_mut(&self.cfg.cameras[ci].name).expect("checked").1 = 0;
-            self.start_arm_job(ci);
+            self.start_arm_job(core, ci);
         }
     }
 
@@ -5813,36 +5818,24 @@ impl App {
         }
         let current_view =
             if self.view_thumb.is_empty() { self.cfg.cameras[i].thumb.clone() } else { self.view_thumb.clone() };
-        let (fit_discarded, base_discarded, plate_discarded) = {
+        let (fit_discarded, base_elsewhere, plate_elsewhere) = {
             let cam = &mut self.cfg.cameras[i];
             (
                 invalidate_fit_if_view_changed(cam, &current_view),
-                invalidate_base_if_view_changed(cam, &current_view),
-                invalidate_plate_if_view_changed(cam, &current_view),
+                base_marked_elsewhere(cam, &current_view),
+                plate_marked_elsewhere(cam, &current_view),
             )
         };
         if fit_discarded {
             core.log(
                 Level::Warn,
-                format!("Camera “{name}”: its view changed, so the old fit and clicked points were discarded."),
+                format!(
+                    "Camera “{name}”: its view changed, so the old fit and the plate points found in the picture were \
+                     discarded. Your clicked points are kept."
+                ),
             );
         }
-        if base_discarded {
-            let message = format!(
-                "Camera “{name}”: its view changed since the base was marked, so that outline was discarded. Trace the \
-                 base again in this view."
-            );
-            core.log(Level::Warn, message.clone());
-            crate::notify::send("Trace the base again", &message, false);
-        }
-        if plate_discarded {
-            let message = format!(
-                "Camera “{name}”: its view changed since the plate was marked, so that reference was discarded. Trace \
-                 the plate again in this view."
-            );
-            core.log(Level::Warn, message.clone());
-            crate::notify::send("Trace the plate again", &message, false);
-        }
+        tell_marks_elsewhere(core, &name, base_elsewhere, plate_elsewhere);
         let cam = &self.cfg.cameras[i];
         let here = self.arm_pics.get(&name).map(|p| p.0.clone()).filter(|p| p.len() >= camera::AUTO_PICTURES);
         let here = here.filter(|pics| camera::view_likeness(pics, &current_view) >= camera::SAME_VIEW);
@@ -5935,33 +5928,21 @@ impl App {
             .unwrap_or_else(|| self.view_thumb.clone());
         let cam = &mut self.cfg.cameras[ci];
         let fit_discarded = invalidate_fit_if_view_changed(cam, &current_view);
-        let base_discarded = invalidate_base_if_view_changed(cam, &current_view);
-        let plate_discarded = invalidate_plate_if_view_changed(cam, &current_view);
+        let base_elsewhere = base_marked_elsewhere(cam, &current_view);
+        let plate_elsewhere = plate_marked_elsewhere(cam, &current_view);
         if let Some(fov) = self.panel_cam.and_then(camera::reset_zoom_for_camera).map(camera::fov_of_zoom) {
             cam.fov = Some(fov);
         }
         if fit_discarded {
             core.log(
                 Level::Warn,
-                format!("Camera “{name}”: its view changed, so the old fit and clicked points were discarded."),
+                format!(
+                    "Camera “{name}”: its view changed, so the old fit and the plate points found in the picture were \
+                     discarded. Your clicked points are kept."
+                ),
             );
         }
-        if base_discarded {
-            let message = format!(
-                "Camera “{name}”: its view changed since the base was marked, so that outline was discarded. Trace the \
-                 base again in this view."
-            );
-            core.log(Level::Warn, message.clone());
-            crate::notify::send("Trace the base again", &message, false);
-        }
-        if plate_discarded {
-            let message = format!(
-                "Camera “{name}”: its view changed since the plate was marked, so that reference was discarded. Trace \
-                 the plate again in this view."
-            );
-            core.log(Level::Warn, message.clone());
-            crate::notify::send("Trace the plate again", &message, false);
-        }
+        tell_marks_elsewhere(core, &name, base_elsewhere, plate_elsewhere);
         self.arm_pics.remove(&name);
         self.tour_press = Some(true);
         let lens = match cam.fov {
@@ -5994,33 +5975,39 @@ impl App {
             self.auto_cal = None;
             return;
         }
-        let (base_discarded, plate_discarded) = {
-            let cam = &mut self.cfg.cameras[ci];
-            (
-                invalidate_base_if_view_changed(cam, &self.view_thumb),
-                invalidate_plate_if_view_changed(cam, &self.view_thumb),
-            )
+        let (base_elsewhere, plate_elsewhere) = {
+            let cam = &self.cfg.cameras[ci];
+            (base_marked_elsewhere(cam, &self.view_thumb), plate_marked_elsewhere(cam, &self.view_thumb))
         };
-        if base_discarded {
-            let message = format!(
-                "Camera “{name}”: its view changed since the base was marked, so that outline was discarded. Trace the \
-                 base again in this view.",
-            );
-            core.log(Level::Warn, message.clone());
-            crate::notify::send("Trace the base again", &message, false);
-        }
-        if plate_discarded {
-            let message = format!(
-                "Camera “{name}”: its view changed since the plate was marked, so that reference was discarded. Trace \
-                 the plate again in this view."
-            );
-            core.log(Level::Warn, message.clone());
-            crate::notify::send("Trace the plate again", &message, false);
-        }
+        tell_marks_elsewhere(core, name, base_elsewhere, plate_elsewhere);
         let cam = &self.cfg.cameras[ci];
         let (tx, rx) = channel();
-        let (points, aspect, fov, base, plate, ai_settings) =
+        let view_matches = |thumb: &[u8]| !thumb.is_empty() && camera::view_likeness(&pics, thumb) >= camera::SAME_VIEW;
+        let (mut points, aspect, fov, mut base, mut plate, ai_settings) =
             (cam.points.clone(), cam.aspect, cam.fov, cam.base.clone(), cam.plate, self.cfg.settings.clone());
+        let mut ignored = Vec::new();
+        if !points.is_empty() && !view_matches(&cam.thumb) {
+            points.clear();
+            ignored.push("clicked points");
+        }
+        if base.is_some() && !view_matches(&cam.base_thumb) {
+            base = None;
+            ignored.push("base marks");
+        }
+        if plate.is_some() && !view_matches(&cam.plate_thumb) {
+            plate = None;
+            ignored.push("plate marks");
+        }
+        if !ignored.is_empty() {
+            core.log(
+                Level::Warn,
+                format!(
+                    "Camera “{name}”: not using {} because the saved pictures show a different view; mark them again \
+                 in this view to use them.",
+                    ignored.join(", ")
+                ),
+            );
+        }
         let had = cam.fit.clone().filter(|fit| !cam.stale() && camera::believable(fit) && fit.matches_fov(fov));
         let job_points = points.clone();
         let used = pics.len();
@@ -6079,8 +6066,26 @@ impl App {
                             Some(fit) => {
                                 let near = camera::near_yellow_share(&fit, &pics, aspect);
                                 let off = camera::arm_off_score(&fit, &pics, aspect);
-                                let image_off = found.after.1;
-                                if near >= 0.5 && (found.fit.is_none() || off < image_off) {
+                                // The marks count first, as the fit counts them, when there are any.
+                                let marked = |f: &camera::Fit| {
+                                    camera::arm_and_base_and_plate_off(
+                                        f,
+                                        &points,
+                                        &pics,
+                                        aspect,
+                                        fov,
+                                        base.as_deref(),
+                                        plate.as_ref(),
+                                    )
+                                };
+                                let better = match &found.fit {
+                                    None => true,
+                                    Some(_) if base.is_none() && plate.is_none() && points.is_empty() => {
+                                        off < found.after.1
+                                    }
+                                    Some(image) => marked(&fit) < marked(image),
+                                };
+                                if near >= 0.5 && better {
                                     found = camera::ArmTry {
                                         fit: Some(camera::Fit { arm: Some(near), ..fit }),
                                         before: found.before,
@@ -6281,12 +6286,40 @@ impl App {
     }
 
     /// Make camera `ci` better by its pictures of the arm, away from the window.
-    fn start_arm_job(&mut self, ci: usize) {
+    fn start_arm_job(&mut self, core: &mut Core, ci: usize) {
         let cam = &self.cfg.cameras[ci];
         let (Some(fit), Some((pics, _))) = (cam.fit.clone(), self.arm_pics.get(&cam.name)) else { return };
+        let same = |thumb: &[u8]| !thumb.is_empty() && camera::view_likeness(pics, thumb) >= camera::SAME_VIEW;
+        let mut ignored = Vec::new();
+        let points = if same(&cam.thumb) {
+            cam.points.clone()
+        } else {
+            if !cam.points.is_empty() {
+                ignored.push("clicked points");
+            }
+            Vec::new()
+        };
+        let base = cam.base.as_ref().filter(|_| same(&cam.base_thumb)).cloned();
+        if cam.base.is_some() && base.is_none() {
+            ignored.push("base marks");
+        }
+        let plate = cam.plate.filter(|_| same(&cam.plate_thumb));
+        if cam.plate.is_some() && plate.is_none() {
+            ignored.push("plate marks");
+        }
+        if !ignored.is_empty() {
+            core.log(
+                Level::Warn,
+                format!(
+                    "Camera “{}”: not using {} because the saved pictures show a different view; mark them again \
+                 in this view to use them.",
+                    cam.name,
+                    ignored.join(", ")
+                ),
+            );
+        }
         let (tx, rx) = channel();
-        let (points, pics, aspect, fov, base, plate) =
-            (cam.points.clone(), pics.clone(), cam.aspect, cam.fov, cam.base.clone(), cam.plate);
+        let (pics, aspect, fov) = (pics.clone(), cam.aspect, cam.fov);
         let used = pics.len();
         std::thread::spawn(move || {
             let tried = camera::refine_with_arm_and_base_and_plate(
@@ -6312,7 +6345,7 @@ impl App {
         at: [f64; 2],
         mark: camera::Mark,
     ) -> Option<[f64; 3]> {
-        let Some(i) = self.cam_sel.filter(|&i| i < self.cfg.cameras.len()) else { return None };
+        let i = self.cam_sel.filter(|&i| i < self.cfg.cameras.len())?;
         // A click on another camera's picture is not a point of this one.
         if let Some(shown) = self.shown_camera(&camera::thumb(frame)).filter(|&s| s != i) {
             let (this, that) = (&self.cfg.cameras[i].name, &self.cfg.cameras[shown].name);
@@ -6715,10 +6748,8 @@ impl App {
                         Some("Waiting for the robot's numbers to be read.")
                     } else if core.guide.active() || self.run.is_some() || self.arm_job.is_some() {
                         Some("Waiting for the move going on to end.")
-                    } else if let Some(why) = core.press_blocker() {
-                        Some(why)
                     } else {
-                        None
+                        core.press_blocker()
                     };
                     let button = egui::Button::new(RichText::new("Calibrate camera").strong());
                     if ui
@@ -7385,26 +7416,45 @@ fn card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     ui.add_space(8.0);
 }
 
-fn invalidate_base_if_view_changed(cam: &mut camera::Camera, view: &[u8]) -> bool {
-    let changed = cam.base.is_some()
-        && (cam.base_thumb.is_empty() || view.is_empty() || camera::alike(&cam.base_thumb, view) < camera::SAME_VIEW);
-    if changed {
-        cam.base = None;
-        cam.base_thumb.clear();
-        true
+/// How alike the view now is to the one the base was marked in, when it looks different.
+fn base_marked_elsewhere(cam: &camera::Camera, view: &[u8]) -> Option<f64> {
+    marked_elsewhere(cam.base.is_some(), &cam.base_thumb, view)
+}
+
+/// Likewise for the plate's corners.
+fn plate_marked_elsewhere(cam: &camera::Camera, view: &[u8]) -> Option<f64> {
+    marked_elsewhere(cam.plate.is_some(), &cam.plate_thumb, view)
+}
+
+fn marked_elsewhere(marked: bool, thumb: &[u8], view: &[u8]) -> Option<f64> {
+    if !marked {
+        return None;
+    }
+    if camera::same_view(thumb, view) {
+        None
     } else {
-        false
+        Some(if thumb.is_empty() || view.is_empty() { -1.0 } else { camera::alike(thumb, view) })
     }
 }
 
-fn invalidate_plate_if_view_changed(cam: &mut camera::Camera, view: &[u8]) -> bool {
-    let changed = cam.plate.is_some()
-        && (cam.plate_thumb.is_empty() || view.is_empty() || camera::alike(&cam.plate_thumb, view) < camera::SAME_VIEW);
-    if changed {
-        cam.plate = None;
-        cam.plate_thumb.clear();
+/// Say that marks are ignored until they are captured in the current view.
+fn tell_marks_elsewhere(core: &mut Core, name: &str, base: Option<f64>, plate: Option<f64>) {
+    for (what, alike) in [("base", base), ("plate", plate)] {
+        if let Some(alike) = alike {
+            let view = if alike < 0.0 {
+                "the saved view is unavailable".to_owned()
+            } else {
+                format!("{:.0}% alike", alike * 100.0)
+            };
+            core.log(
+                Level::Warn,
+                format!(
+                    "Camera “{name}”: the {what} was marked in a different view ({view}) and is not used for this fit. \
+                 Mark it again in the current view to use it."
+                ),
+            );
+        }
     }
-    changed
 }
 
 fn invalidate_fit_if_view_changed(cam: &mut camera::Camera, view: &[u8]) -> bool {
@@ -7721,7 +7771,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_camera_view_cannot_keep_its_old_fit_or_clicks() {
+    fn a_changed_camera_view_drops_its_old_fit_and_clicks() {
         let thumb: Vec<u8> = (0..32 * 18).map(|i| (i % 251) as u8).collect();
         let other: Vec<u8> = (0..32 * 18).map(|i| ((i * 73) % 251) as u8).collect();
         let mut cam = crate::camera::Camera {
@@ -7737,13 +7787,16 @@ mod tests {
                 version: 5,
                 arm: Some(0.6),
             }),
-            points: vec![crate::camera::Point { tip: [1.0; 3], at: [0.5; 2], mark: crate::camera::Mark::Tip, q: None }],
+            points: vec![
+                crate::camera::Point { tip: [1.0; 3], at: [0.5; 2], mark: crate::camera::Mark::Tip, q: None },
+                crate::camera::Point { tip: [1.0; 3], at: [0.4; 2], mark: crate::camera::Mark::Plate, q: None },
+            ],
             ..Default::default()
         };
 
         assert!(super::invalidate_fit_if_view_changed(&mut cam, &other));
         assert!(cam.fit.is_none());
-        assert!(cam.points.is_empty());
+        assert!(cam.points.is_empty(), "image coordinates from the old view cannot be reused");
         assert!(cam.fov.is_none());
         assert_eq!(cam.thumb, other);
 
@@ -7751,55 +7804,29 @@ mod tests {
     }
 
     #[test]
-    fn a_base_mark_is_discarded_when_its_camera_view_changes() {
-        let thumb: Vec<u8> = (0..32 * 18).map(|i| (i % 251) as u8).collect();
-        let other: Vec<u8> = (0..32 * 18).map(|i| ((i * 73) % 251) as u8).collect();
-        let mut cam = crate::camera::Camera {
-            thumb: other.clone(),
-            fov: Some(20.0),
-            base: Some(vec![[0.1, 0.1]; 5]),
-            base_thumb: thumb.clone(),
-            ..Default::default()
-        };
-
-        assert!(super::invalidate_base_if_view_changed(&mut cam, &other));
-        assert!(cam.base.is_none());
-
-        cam.base_thumb.clear();
-        cam.base = Some(vec![[0.1, 0.1]; 5]);
-        assert!(super::invalidate_base_if_view_changed(&mut cam, &thumb));
-        assert!(cam.base.is_none());
-
-        cam.base = Some(vec![[0.1, 0.1]; 5]);
-        cam.base_thumb = other.clone();
-        assert!(!super::invalidate_base_if_view_changed(&mut cam, &other));
-        assert!(cam.base.is_some());
-    }
-
-    #[test]
-    fn a_plate_mark_is_discarded_when_its_camera_view_changes() {
+    fn base_and_plate_marks_are_kept_but_flagged_when_the_camera_view_changes() {
         let thumb: Vec<u8> = (0..32 * 18).map(|i| (i % 251) as u8).collect();
         let other: Vec<u8> = (0..32 * 18).map(|i| ((i * 73) % 251) as u8).collect();
         let corners = [[0.1, 0.1], [0.8, 0.1], [0.8, 0.8], [0.1, 0.8]];
         let mut cam = crate::camera::Camera {
             thumb: other.clone(),
+            base: Some(vec![[0.1, 0.1]; 5]),
+            base_thumb: thumb.clone(),
             plate: Some(corners),
             plate_thumb: thumb.clone(),
             ..Default::default()
         };
 
-        assert!(super::invalidate_plate_if_view_changed(&mut cam, &other));
-        assert!(cam.plate.is_none());
-        assert!(cam.plate_thumb.is_empty());
+        assert!(super::base_marked_elsewhere(&cam, &other).is_some_and(|a| a >= 0.0 && a < crate::camera::SAME_VIEW));
+        assert!(super::plate_marked_elsewhere(&cam, &other).is_some());
+        assert!(super::base_marked_elsewhere(&cam, &thumb).is_none());
+        assert!(super::invalidate_fit_if_view_changed(&mut cam, &thumb));
+        assert_eq!(cam.base, Some(vec![[0.1, 0.1]; 5]));
+        assert_eq!(cam.base_thumb, thumb);
+        assert_eq!(cam.plate, Some(corners));
 
-        cam.plate = Some(corners);
-        assert!(super::invalidate_plate_if_view_changed(&mut cam, &other));
-        assert!(cam.plate.is_none(), "a mark without its saved view cannot be trusted");
-
-        cam.plate = Some(corners);
-        cam.plate_thumb = thumb.clone();
-        assert!(!super::invalidate_plate_if_view_changed(&mut cam, &thumb));
-        assert!(cam.plate.is_some());
+        cam.base_thumb.clear();
+        assert!(super::base_marked_elsewhere(&cam, &other).is_some_and(|a| a < 0.0), "unknown view is not trusted");
     }
 
     #[test]

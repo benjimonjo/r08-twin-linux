@@ -925,11 +925,11 @@ impl Core {
                 if self.role_vote.is_some() {
                     self.role_vote_failed("the Discord plugin disconnected");
                 }
-                if self.camera_reset_running() {
-                    if let Some(reset) = &mut self.camera_reset {
-                        reset.awaiting = None;
-                        reset.result = Some(Err("the Discord plugin disconnected during the camera reset".into()));
-                    }
+                if self.camera_reset_running()
+                    && let Some(reset) = &mut self.camera_reset
+                {
+                    reset.awaiting = None;
+                    reset.result = Some(Err("the Discord plugin disconnected during the camera reset".into()));
                 }
                 self.pad_stop = true;
                 self.obs.step = None;

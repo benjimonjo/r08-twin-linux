@@ -392,7 +392,10 @@ so its distance may be some way off; what it draws near the arm is what counts.
 
 Its pictures, 360 rows high, are saved with the arm's joints in each, in `calibration` in the app's cache folder (on Linux
 `~/.cache/r08-twin/calibration`), the newest 5 calibrations. The Log names the folder. They show what the camera was worked
-out from, and a developer can work it out again from them with the ignored test `replay_saved_pictures`.
+out from, and a developer can work it out again from them with the ignored test `replay_saved_pictures`. To compare
+calibration changes against saved pictures, run `cargo run --release --example calibration` before and after: it prints
+how much of the arm lands on yellow, whether saved marks match each picture set's view, and how the camera differs from
+the previous run. It draws the model on each picture in `target/calibration-bench`.
 **From earlier pictures**, next to **Calibrate camera**, works the camera on the stream out again from pictures taken
 before, without moving the arm: those taken since the app was opened, if there are 6, or else the newest saved ones of
 its view.
@@ -411,14 +414,15 @@ exact mesh locations matched to the trace; the links show their distance from it
 move it, **Undo** removes the last point, and **Done** takes the marks: the camera is then worked out again from its
 pictures or fitted to its clicks. The model's footprint is approximately 691 mm front to back and 605 mm across. The
 marks are green on the picture, and the matched mesh locations are pink; × next to **base marked** forgets them.
-Base marks are tied to the camera's image view: set its pan, tilt and zoom before tracing. If that view changes before
-calibration, the old trace is discarded and the app asks you to trace it again.
+Marks made by hand are image coordinates, so they are used only when the saved pictures match the view they were marked
+in. If the view changes, the marks are kept in settings but left out of the fit until you mark them again in the current
+view; the Log says when this happens. Set the camera's pan, tilt and zoom before tracing.
 
 If the rectangular metal plate under the robot is easier to see than its base, **Trace plate** and click its four visible
 corners in order around the edge. Its opposite straight edges constrain the camera's orientation because they are
 parallel to the robot's base axes; the plate's dimensions do not need to be known. The robot model and arm pictures still
 provide scale and position, so the plate is a reference for alignment rather than a complete calibration by itself.
-Plate marks are tied to the camera's image view too and are discarded if its pan, tilt or zoom changes.
+Plate marks follow the same view-matching rule.
 
 To mark or click exactly, scroll on the picture to zoom in about the pointer, up to 12×; drag with the right button to
 move it, and click the middle button to see all of it again.

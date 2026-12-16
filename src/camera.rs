@@ -37,6 +37,8 @@ pub const AUTO_PICTURES: usize = 6;
 /// Full-resolution pictures kept for the flange-bolt landmarks during calibration.
 pub const BOLT_PICTURE_LIMIT: usize = 12;
 const AUTO_NEAR_YELLOW: f64 = 0.5;
+/// The marked base and plate use their normal residual weight in the final refinement.
+const MARKS_WEIGHT: f64 = 1.0;
 pub const NEAR_CELLS: f32 = 2.0;
 /// Pictures of the arm are kept this many rows high: half of a 720p stream, fine enough to tell a few pixels apart.
 const ARM_ROWS: usize = 360;
@@ -220,13 +222,9 @@ impl Camera {
     /// Without clicks, a camera worked out from pictures of the arm is kept: calibrate again for those.
     pub fn refit(&mut self) {
         if !self.points.is_empty() {
-            self.fit = solve_with_base_and_plate(
-                &self.points,
-                self.aspect,
-                self.fov,
-                self.base.as_deref(),
-                self.plate.as_ref(),
-            );
+            let base = self.base.as_deref().filter(|_| same_view(&self.thumb, &self.base_thumb));
+            let plate = self.plate.as_ref().filter(|_| same_view(&self.thumb, &self.plate_thumb));
+            self.fit = solve_with_base_and_plate(&self.points, self.aspect, self.fov, base, plate);
         }
     }
 
@@ -436,6 +434,8 @@ struct Problem<'a> {
     base: Vec<[f64; 2]>,
     /// A fixed plate's four corners, in the fit's units; its dimensions need not be known.
     plate: Vec<[f64; 2]>,
+    /// Weight for base and plate marks relative to their normal residuals.
+    marks: f64,
 }
 
 impl Problem<'_> {
@@ -458,6 +458,7 @@ impl Problem<'_> {
             reach: ARM_FAR,
             base: in_units(base.unwrap_or_default(), aspect),
             plate: in_units(plate.map_or(&[][..], |p| &p[..]), aspect),
+            marks: 1.0,
         }
     }
 
@@ -503,12 +504,14 @@ impl Problem<'_> {
         // The camera's right, in the base frame, should be level.
         r.push(UPRIGHT * Rotation3::new(V3::new(p[0], p[1], p[2])).matrix().row(0)[2]);
         r.push(USUAL_PULL * (p[6].max(1.0) / USUAL_FOCAL).ln());
+        let marked = r.len();
         if !self.base.is_empty() {
             base_misses(p, &self.base, self.aspect, &mut r);
         }
         if !self.plate.is_empty() {
             plate_misses(p, &self.plate, self.aspect, &mut r);
         }
+        r[marked..].iter_mut().for_each(|v| *v *= self.marks);
         for pic in self.pictures {
             pic.misses(p, self.aspect, self.reach, &mut r);
             pic.uncovered(p, self.aspect, self.reach, &mut r);
@@ -580,13 +583,16 @@ struct ProjectedBaseEdge {
     segment: [[f64; 2]; 2],
 }
 
+/// An edge of the base mesh by its two ends' exact coordinates, to find the triangles that share it.
+type EdgeKey = ([u32; 3], [u32; 3]);
+
 fn base_feature_edges() -> &'static [BaseFeatureEdge] {
     static EDGES: LazyLock<Vec<BaseFeatureEdge>> = LazyLock::new(|| {
         let vertices = crate::model::robot_parts()[0].clone();
         let centre = vertices.iter().map(|v| V3::new(v.pos[0] as f64, v.pos[1] as f64, v.pos[2] as f64)).sum::<V3>()
             / vertices.len().max(1) as f64;
         let key = |p: [f32; 3]| p.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
-        let mut edges: HashMap<([u32; 3], [u32; 3]), ([V3; 2], Vec<V3>)> = HashMap::new();
+        let mut edges: HashMap<EdgeKey, ([V3; 2], Vec<V3>)> = HashMap::new();
         for triangle in vertices.chunks_exact(3) {
             let points: [V3; 3] = std::array::from_fn(|i| {
                 V3::new(triangle[i].pos[0] as f64, triangle[i].pos[1] as f64, triangle[i].pos[2] as f64)
@@ -859,7 +865,10 @@ fn ordered_outline_match(
     best
 }
 
-fn best_outline_matches(p: &[f64; 8], marked: &[[f64; 2]], aspect: f64) -> Option<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
+/// Points along a trace, and the matching points on the base mesh's outline, in the fit's units.
+type OutlineMatches = (Vec<[f64; 2]>, Vec<[f64; 2]>);
+
+fn best_outline_matches(p: &[f64; 8], marked: &[[f64; 2]], aspect: f64) -> Option<OutlineMatches> {
     if marked.len() <= 4 {
         return None;
     }
@@ -1155,6 +1164,14 @@ pub fn refine_with_arm_and_base_and_plate(
     // Without the lens bending: the pictures say little about it, and with a narrow lens it runs away.
     let (p, _) = refine(p0, &problem, false, 60);
     let (p, _) = without_hidden(p, &problem, &|_| {});
+    // Refine once more with the marked base and plate, at their normal residual weight.
+    let problem = Problem { marks: MARKS_WEIGHT, ..problem };
+    let p = if problem.base.is_empty() && problem.plate.is_empty() {
+        p
+    } else {
+        let (q, _) = refine(p, &problem, false, 60);
+        if q.iter().all(|v| v.is_finite()) && believable_params(&q) { q } else { p }
+    };
     let after = (on_yellow(&p, pictures, aspect), arm_off(&p, pictures, aspect));
     // With the base marked the fit weighs it against the arm, so it is better when the two together are nearer.
     let nearer = if problem.base.is_empty() && problem.plate.is_empty() {
@@ -1179,7 +1196,7 @@ pub fn arm_and_base_off(
     arm_and_base_and_plate_off(fit, points, pictures, aspect, fov, Some(base), None)
 }
 
-/// How far a camera puts the arm, base and fixed plate from their marks, weighed as the fit weighs them.
+/// How far a camera puts the arm, base and fixed plate from their marks, using the final refinement's residual weights.
 pub fn arm_and_base_and_plate_off(
     fit: &Fit,
     points: &[Point],
@@ -1190,7 +1207,46 @@ pub fn arm_and_base_and_plate_off(
     plate: Option<&[[f64; 2]; 4]>,
 ) -> f64 {
     let whole = whole_with_cover(pictures, &with_cover(pictures, aspect));
-    Problem::new_with_plate(points, &whole, aspect, fov, base, plate).residuals(&params(fit)).norm_squared()
+    let problem = Problem { marks: MARKS_WEIGHT, ..Problem::new_with_plate(points, &whole, aspect, fov, base, plate) };
+    problem.residuals(&params(fit)).norm_squared()
+}
+
+/// How far a camera misses what was marked by hand, each kind as the root mean square in pixels of a picture 1000
+/// high: the base (its corners, or its traced outline), the plate's edges from the base's axes, and clicked points.
+/// None for a kind not marked.
+pub fn marks_missed(
+    fit: &Fit,
+    points: &[Point],
+    aspect: f64,
+    base: Option<&[[f64; 2]]>,
+    plate: Option<&[[f64; 2]; 4]>,
+) -> [Option<f64>; 3] {
+    let p = params(fit);
+    // Over pairs (across, down) of a point's miss, or over single distances from a line.
+    let rms = |v: &[f64], per: usize| {
+        (!v.is_empty()).then(|| (v.iter().map(|x| x * x).sum::<f64>() / (v.len() / per) as f64).sqrt())
+    };
+    let base = base.filter(|b| !b.is_empty()).and_then(|b| {
+        let mut out = Vec::new();
+        base_misses(&p, &in_units(b, aspect), aspect, &mut out);
+        if b.len() > 4 {
+            // Each sample's miss then its continuity with the one before, scaled up alike.
+            let scale = BASE_OUTLINE_WEIGHT / (OUTLINE_SAMPLES as f64).sqrt();
+            let misses: Vec<f64> = out.chunks(4).flat_map(|c| [c[0] / scale, c[1] / scale]).collect();
+            rms(&misses, 2)
+        } else {
+            rms(&out.iter().map(|v| v / BASE_WEIGHT).collect::<Vec<_>>(), 2)
+        }
+    });
+    let plate = plate.and_then(|c| {
+        let mut out = Vec::new();
+        plate_misses(&p, &in_units(&c[..], aspect), aspect, &mut out);
+        // One number per edge: how far it misses its axis's vanishing point, times its length.
+        rms(&out.iter().map(|v| v / PLATE_AXIS_WEIGHT).collect::<Vec<_>>(), 1)
+    });
+    let clicked = (!points.is_empty()).then(|| Problem::new_with_plate(points, &[], aspect, None, None, None));
+    let points = clicked.and_then(|c| c.fit(p)).map(|f| f.rms);
+    [base, plate, points]
 }
 
 /// Find a camera from pictures of the arm standing still alone, with no clicks: from at least [`AUTO_PICTURES`], at
@@ -1247,8 +1303,16 @@ pub fn solve_from_pictures_and_base_and_plate(
     let focal = fov.map(focal_of);
     let base = in_units(base.unwrap_or_default(), aspect);
     let plate = in_units(plate.map_or(&[][..], |p| &p[..]), aspect);
-    let guess =
-        Problem { clicks, pictures: &[], aspect, focal, reach: ARM_FAR, base: base.clone(), plate: plate.clone() };
+    let guess = Problem {
+        clicks,
+        pictures: &[],
+        aspect,
+        focal,
+        reach: ARM_FAR,
+        base: base.clone(),
+        plate: plate.clone(),
+        marks: 1.0,
+    };
     // The first guesses are about a fifth of the work, fitting the best of them to the pictures the rest.
     let first_guesses = starts(&guess);
     let mut tried: Vec<([f64; 8], f64)> =
@@ -1276,6 +1340,7 @@ pub fn solve_from_pictures_and_base_and_plate(
         reach: FAR_MOST,
         base: base.clone(),
         plate: plate.clone(),
+        marks: 1.0,
     };
     let near = Problem {
         clicks: vec![],
@@ -1285,6 +1350,7 @@ pub fn solve_from_pictures_and_base_and_plate(
         reach: ARM_FAR,
         base: base.clone(),
         plate: plate.clone(),
+        marks: 1.0,
     };
     // Which camera is best is told by the moving yellow; how good it is, by all the yellow, as the arm also stands
     // where it was in most pictures.
@@ -1331,6 +1397,7 @@ pub fn solve_from_pictures_and_base_and_plate(
                     reach: FAR_MOST,
                     base: base.clone(),
                     plate: plate.clone(),
+                    marks: 1.0,
                 },
                 &Problem {
                     clicks: vec![],
@@ -1340,6 +1407,7 @@ pub fn solve_from_pictures_and_base_and_plate(
                     reach: ARM_FAR,
                     base: base.clone(),
                     plate: plate.clone(),
+                    marks: 1.0,
                 },
             )
         },
@@ -1362,6 +1430,7 @@ pub fn solve_from_pictures_and_base_and_plate(
         reach: ARM_FAR,
         base: base.clone(),
         plate: plate.clone(),
+        marks: 1.0,
     };
     let (polished, _) = refine(p, &all, false, 60);
     let kept = polished.iter().all(|v| v.is_finite())
@@ -1369,9 +1438,24 @@ pub fn solve_from_pictures_and_base_and_plate(
         && all.fit_cost(&polished) <= all.fit_cost(&p) * 0.97;
     let p = if kept { polished } else { p };
     let (p, _) = without_hidden(p, &all, &|f| progress(0.97 + 0.03 * f));
+    // The arm said which camera it is, and is enough of it on the yellow. What was marked by hand is what the user
+    // sees from the camera: last, it counts first, so the camera goes where the marks put it, near there. Not before:
+    // the base is nearly square and the plate's edges do not say which axis is which, so the marks alone fit a camera
+    // turned a quarter round about as well.
+    if score(&p).0 < AUTO_NEAR_YELLOW {
+        progress(1.0);
+        return ArmTry { before, after: score(&p), ..none };
+    }
+    let p = if base.is_empty() && plate.is_empty() {
+        p
+    } else {
+        let marked = Problem { base: base.clone(), plate: plate.clone(), clicks: vec![], marks: MARKS_WEIGHT, ..all };
+        let (q, _) = refine(p, &marked, false, 60);
+        if q.iter().all(|v| v.is_finite()) && believable_params(&q) { q } else { p }
+    };
     progress(1.0);
     let after = score(&p);
-    let fit = near.fit(p).filter(|_| after.0 >= AUTO_NEAR_YELLOW).map(|f| Fit { arm: Some(after.0), ..f });
+    let fit = near.fit(p).map(|f| Fit { arm: Some(after.0), ..f });
     ArmTry { fit, before, after }
 }
 
@@ -1411,6 +1495,7 @@ fn without_hidden(mut p: [f64; 8], problem: &Problem, progress: &dyn Fn(f32)) ->
             reach: problem.reach,
             base: problem.base.clone(),
             plate: problem.plate.clone(),
+            marks: problem.marks,
         };
         let (q, _) = refine(p, &fewer, false, 40);
         progress((round + 1) as f32 / 2.0);
@@ -2204,6 +2289,11 @@ pub fn view_likeness(pictures: &[ArmPicture], view: &[u8]) -> f64 {
     if pictures.is_empty() { -1.0 } else { sum / pictures.len() as f64 }
 }
 
+/// Whether two saved camera views are alike enough to share image-coordinate marks.
+pub fn same_view(a: &[u8], b: &[u8]) -> bool {
+    !a.is_empty() && !b.is_empty() && alike(a, b) >= SAME_VIEW
+}
+
 /// How alike two views are, −1..1: the correlation of their small grey pictures.
 pub fn alike(a: &[u8], b: &[u8]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
@@ -2629,8 +2719,11 @@ mod tests {
         let a = Camera::new("front".into(), &frame(20));
         // Brighter, but the same view.
         assert!(alike(&a.thumb, &thumb(&frame(60))) > 0.99);
+        assert!(same_view(&a.thumb, &thumb(&frame(60))));
         let other = Frame { w: 320, h: 180, bgra: (0..320 * 180).flat_map(|i| [(i % 251) as u8; 4]).collect() };
         assert!(alike(&a.thumb, &thumb(&other)) < SAME_VIEW);
+        assert!(!same_view(&a.thumb, &thumb(&other)));
+        assert!(!same_view(&a.thumb, &[]));
         assert_eq!(which(std::slice::from_ref(&a), &thumb(&frame(0))), Some(0));
         assert_eq!(which(&[a], &thumb(&other)), None);
     }
