@@ -252,6 +252,11 @@ impl Guide {
         self.paused() && self.state == State::Aim
     }
 
+    /// Stopped in [`State::Recover`]: waiting for the robot to make the move or for the user to resume or cancel.
+    pub fn in_recover(&self) -> bool {
+        self.state == State::Recover
+    }
+
     /// Press nothing more until [`Guide::resume`]. The robot finishes the move it was given.
     pub fn pause(&mut self) -> Vec<Action> {
         if self.active() && !self.paused {

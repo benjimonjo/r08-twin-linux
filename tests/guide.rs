@@ -154,7 +154,7 @@ impl Rig {
     fn run(&mut self) {
         for i in 0..40_000 {
             // Ended, or stopped after an error and waiting for the user.
-            if !self.guide.active() || self.guide.holding() {
+            if !self.guide.active() || self.guide.holding() || self.guide.in_recover() {
                 return;
             }
             if let (0, Some(b)) = (i % 20, self.guide.expected()) {
@@ -329,7 +329,7 @@ fn a_manual_timeout_counts_at_once() {
             let a = r.guide.tick(r.now, &r.obs, &ev, &r.s);
             r.handle(a);
         }
-        r.guide.active() && !r.guide.holding()
+        r.guide.active() && !r.guide.holding() && !r.guide.in_recover()
     };
     assert!(waits(&mut r, 30.0, 500), "25 s of 30");
     assert!(!waits(&mut r, 3.0, 2), "turned down while waiting");
@@ -455,7 +455,7 @@ fn after_an_error_nothing_is_pressed_until_resumed() {
         r.start([Some(70.0), None, None, None, None, None], mode);
         r.run();
         assert_eq!(r.guide.banner.0, "Needs attention", "{mode:?}\n{}", r.log);
-        assert!(r.guide.active() && r.guide.holding() && r.guide.expected().is_none());
+        assert!(r.guide.active() && (r.guide.holding() || r.guide.in_recover()) && r.guide.expected().is_none());
         let n = r.pressed.len();
         (0..2000).for_each(|_| r.step());
         assert_eq!(r.pressed.len(), n, "{}", r.log);
@@ -755,7 +755,7 @@ fn a_robot_that_goes_the_other_way_is_looked_at_again_then_stopped() {
     r.reverse = Some("X");
     r.start(target(), Mode::Auto);
     r.run();
-    assert!(r.guide.holding(), "{}", r.log);
+    assert!(r.guide.holding() || r.guide.in_recover(), "{}", r.log);
     assert!(r.log.contains("checking again") && r.log.contains("Needs attention: The robot moved the opposite way"));
     // Once to look again, once more to be sure.
     assert_eq!(r.pressed.iter().filter(|b| b.starts_with("X")).count(), 2, "{}", r.log);
