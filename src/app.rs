@@ -6906,8 +6906,10 @@ impl App {
                     } else {
                         "From earlier pictures"
                     };
+                    // This button does not move the arm, so it does not need the stream controller role or plugin.
+                    let earlier_ok = shown.is_some() && frame.w > 0 && core.obs.fresh(clock()) && !core.guide.active() && self.run.is_none() && self.arm_job.is_none();
                     let earlier = ui
-                        .add_enabled(shown.is_some() && why.is_none(), egui::Button::new(earlier_label))
+                        .add_enabled(earlier_ok, egui::Button::new(earlier_label))
                         .on_hover_text(
                             "Works the camera on the stream out again from pictures of the arm taken before: this \
                              time's, or the newest saved of its view. The arm does not move.",
