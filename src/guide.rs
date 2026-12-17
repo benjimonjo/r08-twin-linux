@@ -90,6 +90,9 @@ enum State {
     CatchUp,
     /// The user pressed something else; wait for the robot to settle, then re-plan.
     Wrong,
+    /// The job stopped after a move had no effect or read as the opposite way, but it goes on watching the numbers:
+    /// if the robot makes the move and comes to rest on the target, the error clears itself.
+    Recover,
     Final,
 }
 
@@ -117,6 +120,8 @@ pub struct Guide {
     wrong_moves: bool,
     /// Why the job plans again once the robot stands still.
     wrong_why: &'static str,
+    /// The error stopped in [`State::Recover`]: cleared when the robot makes the move and rests on the target.
+    recover_why: String,
     /// An axis left out for now because the robot refused to turn it.
     postponed: Option<usize>,
     /// Axes that were left out once already in this job.
@@ -185,6 +190,7 @@ impl Guide {
             unseen_until: f64::NEG_INFINITY,
             wrong_moves: false,
             wrong_why: "",
+            recover_why: String::new(),
             postponed: None,
             was_postponed: [false; 6],
             tried_again: [false; 6],
@@ -264,7 +270,12 @@ impl Guide {
         if self.paused() {
             (self.rounds, self.presses, self.retries) = (0, 0, 0);
             self.lost = self.lost.map(|_| now);
-            // Only from a standstill: otherwise the press being checked leads on as usual.
+            // The watch of a stopped move ends here. Only from a standstill: otherwise the press being checked
+            // leads on as usual.
+            if self.state == State::Recover {
+                self.state = State::Aim;
+                std::mem::take(&mut self.recover_why);
+            }
             (self.paused, self.resumed) = (false, self.state == State::Aim);
             if self.resumed {
                 self.banner = ("Resuming…".into(), "waiting for the robot to stand still".into());
@@ -348,6 +359,7 @@ impl Guide {
             (self.lost, self.blind, self.paused, self.resumed) = (None, 0.0, false, false);
             (self.postponed, self.was_postponed, self.refusals, self.opposites) = (None, [false; 6], 0, 0);
             self.tried_again = [false; 6];
+            self.recover_why = String::new();
             self.detour.clear();
             self.refused_at.clear();
             // The first click can come before the next look at the numbers.
@@ -576,6 +588,7 @@ impl Guide {
                     self.replan(now, pose, s, self.wrong_why, false);
                 }
             }
+            State::Recover => self.poll_recover(now, obs, pose, s),
             State::Final => self.poll_final(now, obs, pose, s),
         }
     }
@@ -639,7 +652,7 @@ impl Guide {
         if moved * expect < 0.0 && self.mode == Mode::Auto {
             self.opposites += 1;
             if self.opposites > 1 {
-                return self.fail("The robot moved the opposite way.");
+                return self.recover(now, "The robot moved the opposite way.");
             }
             // Most likely the numbers were read before an earlier move was over: look again once the robot stands
             // still, and plan from there. A robot that does go the other way shows it again on the next press.
@@ -682,7 +695,7 @@ impl Guide {
                     self.step_unconfirmed = Some(now);
                     self.advance(now);
                 } else {
-                    self.no_effect();
+                    self.no_effect(now);
                 }
             }
             Some(_) => {}
@@ -704,7 +717,7 @@ impl Guide {
     /// A jog had no effect. A turn the robot refuses is left for later, then tried in smaller steps.
     /// `seen`: the banner showed the robot take the press and stop again, so no late move can follow.
     fn refused(&mut self, now: f64, pose: &Pose, s: &Settings, seen: bool) {
-        let Press::Jog { axis, level, .. } = self.plan[self.index] else { return self.no_effect() };
+        let Press::Jog { axis, level, .. } = self.plan[self.index] else { return self.no_effect(now) };
         let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         self.out.push(Action::Refused(crate::refusals::Refusal {
             when,
@@ -716,7 +729,7 @@ impl Guide {
         }));
         // A user may simply have missed the button; let them try once more. Not if the robot was seen to refuse it.
         if axis < 3 || self.mode == Mode::Assist && self.retries == 0 && !seen {
-            return self.no_effect();
+            return self.no_effect(now);
         }
         let name = self.plan[self.index].button();
         self.refusals += 1;
@@ -800,22 +813,53 @@ impl Guide {
         self.banner = ("Finding another way…".into(), format!("{name} was refused"));
     }
 
-    fn no_effect(&mut self) {
+    fn no_effect(&mut self, now: f64) {
         let name = self.plan[self.index].button();
         self.retries += 1;
         if self.mode == Mode::Auto {
-            // A late press on top of a repeated one would move twice as far.
-            return self.fail(&format!("{name} had no visible effect. Check the robot before going on."));
+            // A late press on top of a repeated one would move twice as far, so the robot is left to settle: if it
+            // comes to rest on the target anyway, the error clears itself.
+            return self.recover(now, &format!("{name} had no visible effect."));
         }
         if self.retries > MAX_RETRIES {
-            return self.fail(&format!(
-                "{name} had no effect after {} tries. The robot may be at a limit, or the panel step size is much \
-                 smaller than set here.",
-                MAX_RETRIES + 1
-            ));
+            return self.recover(now, &format!("{name} had no effect after {} tries.", MAX_RETRIES + 1));
         }
         self.log(Level::Warn, format!("No effect from {name}. Press it again."));
         self.aim();
+    }
+
+    /// A move went wrong, but only late presses and read-outs would show it: the job stops as any error does, and
+    /// goes on watching the numbers. If the robot makes the move and comes to rest on the target, the error clears
+    /// itself and the job ends in success.
+    fn recover(&mut self, now: f64, why: &str) {
+        self.recover_why = why.into();
+        self.fail(why);
+        self.state = State::Recover;
+        self.t_press = now;
+        self.banner.1 = format!("{why} The error clears itself if the robot makes the move.");
+        self.log(Level::Warn, format!("{why} If the press was only late, the robot may still go on to the target."));
+    }
+
+    fn poll_recover(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
+        // No timeout: the stopped job stands until the robot makes the move, or the user resumes or cancels it.
+        if !self.settled(now, obs, s) {
+            return;
+        }
+        let off = |a: usize, e: f64| {
+            if a < 3 { e.abs() > s.pos_tol } else { e.abs() > s.ang_tol }
+        };
+        let go = to_go(pose, &self.target);
+        let some_off = (0..6).filter_map(|a| go[a].map(|e| (a, e))).any(|(a, e)| off(a, e));
+        if some_off {
+            return;
+        }
+        let why = std::mem::take(&mut self.recover_why);
+        self.log(Level::Good, format!("{why} cleared itself: the robot came to rest on the target."));
+        let at: Vec<String> = (0..6)
+            .filter(|&a| self.target[a].is_some())
+            .map(|a| format!("{} {}", AXES[a], fmt_axis(a, pose[a])))
+            .collect();
+        self.end("Target reached", &at.join("  "), Level::Good);
     }
 
     fn poll_final(&mut self, now: f64, obs: &Observation, pose: &Pose, s: &Settings) {
@@ -973,5 +1017,92 @@ impl Guide {
 
     fn log(&mut self, level: Level, text: impl Into<String>) {
         self.out.push(Action::Log(level, text.into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POSE: Pose = [60.0, 0.0, -18.0, 180.0, -3.0, 0.0];
+    const AT_TARGET: Pose = [62.0, 0.0, -18.0, 180.0, -3.0, 0.0];
+
+    fn settings() -> Settings {
+        let mut s = Settings::default();
+        s.press_ahead = false;
+        s
+    }
+
+    fn observe(pose: Pose, now: f64) -> Observation {
+        let mut obs = Observation::default();
+        obs.set_pose(pose, now);
+        obs.step = Some((3, 0.0));
+        obs
+    }
+
+    /// An auto job to move X from 60 to 62 at panel level 3 (two X+ of an inch each).
+    fn running(s: &Settings, obs: &Observation) -> Guide {
+        let mut g = Guide::new(3);
+        g.set_manual_wait(0.5);
+        g.start([Some(62.0), None, None, None, None, None], Mode::Auto, obs, s, 0.0);
+        g
+    }
+
+    /// One tick on the fake clock. A press the guide asked for is answered, so the plan carries on.
+    fn run(g: &mut Guide, now: f64, obs: &mut Observation, s: &Settings) {
+        obs.t_read = now;
+        let events = if g.state == State::Sent {
+            vec![Event::PressResult { button: g.plan[g.index].button(), error: None }]
+        } else {
+            Vec::new()
+        };
+        g.tick(now, obs, &events, s);
+    }
+
+    #[test]
+    fn a_stopped_job_clears_itself_when_the_robot_makes_the_move_late() {
+        let s = settings();
+        let mut obs = observe(POSE, 0.0);
+        let mut g = running(&s, &obs);
+        assert_eq!(g.plan, vec![Press::Jog { axis: 0, positive: true, level: 3 }; 2]);
+
+        run(&mut g, 0.1, &mut obs, &s); // Aim presses X+ for the first time
+        assert_eq!(g.state, State::Sent);
+        run(&mut g, 0.2, &mut obs, &s); // the press goes through; the robot does not move
+        assert_eq!(g.state, State::After);
+        run(&mut g, 0.8, &mut obs, &s); // no effect: the job stops, but keeps watching the numbers
+        assert_eq!(g.state, State::Recover);
+        assert!(g.paused());
+        assert_eq!(g.banner.0, "Needs attention");
+
+        obs.set_pose(AT_TARGET, 1.0); // the late move arrives
+        run(&mut g, 1.0, &mut obs, &s); // the robot has not come to rest yet
+        assert_eq!(g.state, State::Recover);
+        run(&mut g, 1.85, &mut obs, &s); // at rest on the target: the error clears itself
+        assert_eq!(g.state, State::Idle);
+        assert_eq!(g.banner.0, "Target reached");
+    }
+
+    #[test]
+    fn a_stop_stands_until_the_user_says_otherwise() {
+        let s = settings();
+        let mut obs = observe(POSE, 0.0);
+        let mut g = running(&s, &obs);
+
+        run(&mut g, 0.1, &mut obs, &s);
+        run(&mut g, 0.2, &mut obs, &s);
+        run(&mut g, 0.8, &mut obs, &s);
+        assert_eq!(g.state, State::Recover);
+        assert!(g.paused());
+        assert_eq!(g.banner.0, "Needs attention");
+        assert!(g.banner.1.contains("X+ had no visible effect"));
+
+        run(&mut g, 5.0, &mut obs, &s); // no timeout: the robot never made the move, the stop stands
+        assert!(g.paused());
+        assert_eq!(g.banner.0, "Needs attention");
+
+        g.resume(6.0); // the user carries on: the watch ends, the job re-plans from where it is
+        assert!(!g.paused());
+        assert_eq!(g.state, State::Aim);
     }
 }
