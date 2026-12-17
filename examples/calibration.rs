@@ -11,6 +11,11 @@
 //! report says why they were left out. Each set says how far its camera misses the marks it used. The app's other
 //! steps need the live stream (the flange bolts, local vision) or its camera from before, and are left out.
 //!
+//! With Camera 1's lens, each set is then aimed by the plate the robot stands on, as the app does, starting from the fit
+//! from the arm alone; that fit is the one drawn and kept when the plate and the arm agree. `--survey` surveys the plate
+//! and the camera's place again from all the sets given, which must differ only by the camera's turn, and prints them;
+//! `--leave-one-out` also surveys without each set in turn, and aims that set by the result.
+//!
 //! Options: `--arm-only` leaves the marks out; `--fov <degrees>` keeps every fit to that lens (how high the camera
 //! sees) instead of the saved one; `--no-draw` skips the pictures; `--out <folder>` is where results go (default
 //! `target/calibration-bench`).
@@ -26,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use nalgebra::{Rotation3, Vector3};
-use r08_twin::camera::{self, ArmPicture, Fit, Point};
+use r08_twin::camera::{self, ArmPicture, Fit, Point, plate};
 use r08_twin::kinematics::forward;
 use r08_twin::model::{part_frames, robot_parts};
 use serde::{Deserialize, Serialize};
@@ -142,11 +147,14 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (mut sets, mut fov, mut draw, mut out) = (Vec::new(), None, true, PathBuf::from("target/calibration-bench"));
     let (mut arm_only, mut no_clicks) = (false, false);
+    let (mut survey, mut leave_one_out) = (false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--fov" => fov = Some(args.next().and_then(|f| f.parse::<f64>().ok()).expect("--fov <degrees>")),
             "--no-draw" => draw = false,
             "--arm-only" => arm_only = true,
+            "--survey" => survey = true,
+            "--leave-one-out" => (survey, leave_one_out) = (true, true),
             "--no-clicks" => no_clicks = true,
             "--out" => out = PathBuf::from(args.next().expect("--out <folder>")),
             "-h" | "--help" => {
@@ -192,6 +200,8 @@ fn main() {
     let last: BTreeMap<String, Outcome> =
         std::fs::read(&last_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut now = BTreeMap::new();
+    let known = plate::Survey::camera_1();
+    let mut surveyed = Vec::new();
 
     println!("{:<28} {:>4} {:>9} {:>8} {:>6}  camera", "set", "pics", "on yellow", "off", "time");
     for dir in &sets {
@@ -209,6 +219,13 @@ fn main() {
             marks.points.clear();
         }
         let tried = fit(&pics, aspect, fov.or(saved_fov), &marks);
+        let from_arm = tried.fit.clone();
+        let suits = known.suits(fov.or(saved_fov)) && name.ends_with("Camera-1");
+        let aimed = from_arm.as_ref().filter(|_| suits).map(|f| plate::aim(&known, &pics, aspect, &[f], None));
+        let tried = match &aimed {
+            Some(Ok(a)) if a.good() => camera::ArmTry { fit: Some(a.fit.clone()), ..tried },
+            _ => tried,
+        };
         let outcome = Outcome {
             pictures: pics.len(),
             before: tried.before,
@@ -231,6 +248,13 @@ fn main() {
             outcome.seconds
         );
         println!("{:<28} marks: {}", "", outcome.marks);
+        match &aimed {
+            Some(Ok(a)) => {
+                println!("{:<28} plate: {} Edges {:?}, {} arm points", "", a.describe(), a.edges, a.arm_points)
+            }
+            Some(Err(e)) => println!("{:<28} plate: {e}", ""),
+            None => {}
+        }
         if let Some(f) = &outcome.fit {
             let [b, p, c] = camera::marks_missed(f, &marks.points, aspect, marks.base.as_deref(), marks.plate.as_ref());
             let missed: Vec<String> = [("base", b), ("plate", p), ("clicks", c)]
@@ -251,12 +275,64 @@ fn main() {
                 Err(e) => println!("{:<28} pictures not drawn: {e}", ""),
             }
         }
-        now.insert(name, outcome);
+        now.insert(name.clone(), outcome);
+        if let Some(f) = from_arm.filter(|_| suits && survey) {
+            surveyed.push((name, pics, aspect, f));
+        }
+    }
+    if survey {
+        survey_again(&known, &surveyed, leave_one_out);
     }
     let mut kept = last;
     kept.extend(now);
     std::fs::write(&last_path, serde_json::to_vec_pretty(&kept).expect("results")).expect("last.json");
     println!("\nResults in {}{}", out.display(), if draw { ", with each set's pictures drawn" } else { "" });
+}
+
+type Set = (String, Vec<ArmPicture>, f64, Fit);
+
+/// Survey the plate from these sets, and without each in turn, aiming that one by the plate only.
+fn survey_again(known: &plate::Survey, sets: &[Set], leave_one_out: bool) {
+    let run = |sets: &[&Set]| {
+        let views: Vec<_> = sets.iter().map(|(_, pictures, _, f)| plate::View { pictures, guess: f.clone() }).collect();
+        plate::survey(known, &views, sets.first().map_or(4.0 / 3.0, |s| s.2))
+    };
+    let all: Vec<&Set> = sets.iter().collect();
+    let started = Instant::now();
+    let full = match run(&all) {
+        Ok(s) => s,
+        Err(e) => return println!("\nSurvey: {e}"),
+    };
+    println!("\nSurvey of {} sets, {:.0} s: {:#?}", sets.len(), started.elapsed().as_secs_f64(), full.survey);
+    for ((name, ..), view) in sets.iter().zip(&full.views) {
+        println!("{name:<28} {}", view.as_ref().map_or_else(Clone::clone, plate::Aim::describe));
+    }
+    for (i, (name, pics, aspect, f)) in sets.iter().enumerate().filter(|_| leave_one_out) {
+        let others: Vec<&Set> = all.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, s)| *s).collect();
+        let aim = |s: &plate::Survey| plate::aim(s, pics, *aspect, &[f], None);
+        let (part, whole) = match (run(&others).and_then(|s| aim(&s.survey)), aim(&full.survey)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (a, b) => {
+                println!("{name:<28} left out: {:?}", a.err().or(b.err()));
+                continue;
+            }
+        };
+        // How far apart the two put the flange (px of a picture 360 high, as wide as the stream shows it).
+        let mut off: Vec<f64> = pics
+            .iter()
+            .filter_map(|p| {
+                let x = forward(&p.q).frames[6].fixed_view::<3, 1>(0, 3).into_owned();
+                let (a, b) = (part.fit.project(x, *aspect)?, whole.fit.project(x, *aspect)?);
+                Some(((a[0] - b[0]) * 640.0).hypot((a[1] - b[1]) * 360.0))
+            })
+            .collect();
+        off.sort_by(f64::total_cmp);
+        println!(
+            "{name:<28} left out: flange {:.1} px from the full survey's. {}",
+            off[off.len() / 2],
+            part.describe()
+        );
+    }
 }
 
 /// How this run's camera differs from the last run's for the same set.
@@ -327,6 +403,13 @@ fn draw_set(pics: &[ArmPicture], fit: &Fit, aspect: f64, marks: &Marks, folder: 
         for &(k, x) in &points {
             if let Some(at) = place((frames[k] * x.push(1.0)).xyz()) {
                 dot(&mut img, at, 1, [40, 120, 255]);
+            }
+        }
+        if fit.plate.is_some() {
+            for pair in plate::Survey::camera_1().outline().windows(2) {
+                for x in (0..=400).filter_map(|i| place(pair[0].lerp(&pair[1], i as f64 / 400.0))) {
+                    dot(&mut img, x, 0, [255, 40, 200]);
+                }
             }
         }
         let joints: Vec<_> = fk.joint_pos.iter().chain([&fk.tip]).filter_map(|&j| place(j)).collect();

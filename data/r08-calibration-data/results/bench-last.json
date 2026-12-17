@@ -1,0 +1,162 @@
+{
+  "1796949157-Camera-2": {
+    "pictures": 14,
+    "before": [
+      0.4751576850724798,
+      2.99556373299081
+    ],
+    "after": [
+      0.6134779240898528,
+      2.2073886766657975
+    ],
+    "seconds": 14.978039975,
+    "fit": {
+      "turn": [
+        1.6305515711260952,
+        0.22045925519523163,
+        -0.34041301580603944
+      ],
+      "at": [
+        7.288913236423427,
+        -18.330140184339992,
+        2.453166084610295
+      ],
+      "focal": 5968.253968253969,
+      "bend": 0.0,
+      "misses": [],
+      "rms": -0.0,
+      "version": 5,
+      "arm": 0.6134779240898528
+    },
+    "believable": true,
+    "marks": "arm only (base marked in another view, 0.62 alike, under 0.8)"
+  },
+  "1796951946-Camera-1": {
+    "pictures": 11,
+    "before": [
+      0.5412999084571509,
+      3.1275465543628136
+    ],
+    "after": [
+      0.8492359692979368,
+      1.0321377828997862
+    ],
+    "seconds": 11.403127912,
+    "fit": {
+      "turn": [
+        -1.2398172600246304,
+        -2.8515421168149646,
+        2.5813048924045243
+      ],
+      "at": [
+        4.8834081060065335,
+        2.389966646651333,
+        1.1205298538156419
+      ],
+      "focal": 1492.063492063492,
+      "bend": 0.0,
+      "misses": [],
+      "rms": -0.0,
+      "version": 5,
+      "arm": 0.8492359692979368
+    },
+    "believable": true,
+    "marks": "arm only (base marked in another view, 0.44 alike, under 0.8; plate marked in another view, 0.45 alike, under 0.8; points clicked in another view, 0.35 alike, under 0.8)"
+  },
+  "1796958195-Camera-1": {
+    "pictures": 13,
+    "before": [
+      0.65143299767622,
+      2.863005208973963
+    ],
+    "after": [
+      0.7192992909491748,
+      2.1415054188792833
+    ],
+    "seconds": 14.596337502,
+    "fit": {
+      "turn": [
+        1.260813058692178,
+        1.4342557933692863,
+        -1.0640489249413678
+      ],
+      "at": [
+        4.226913758216256,
+        0.14534576561476117,
+        1.7033914371163563
+      ],
+      "focal": 1492.063492063492,
+      "bend": 0.0,
+      "misses": [],
+      "rms": -0.0,
+      "version": 5,
+      "arm": 0.7192992909491748
+    },
+    "believable": true,
+    "marks": "arm only (base marked in another view, 0.77 alike, under 0.8; plate marked in another view, 0.77 alike, under 0.8; points clicked in another view, 0.33 alike, under 0.8)"
+  },
+  "1796966681-Camera-1": {
+    "pictures": 10,
+    "before": [
+      0.6899062669455419,
+      2.347119619755795
+    ],
+    "after": [
+      0.7132779432512933,
+      2.0903298323312254
+    ],
+    "seconds": 13.145073351,
+    "fit": {
+      "turn": [
+        1.3258425700871084,
+        1.4688285639147425,
+        -1.1156862461701582
+      ],
+      "at": [
+        4.274045110364469,
+        0.35434734036512316,
+        1.76886959553044
+      ],
+      "focal": 1492.063492063492,
+      "bend": 0.0,
+      "misses": [],
+      "rms": -0.0,
+      "version": 5,
+      "arm": 0.7132779432512933
+    },
+    "believable": true,
+    "marks": "base 12, plate (points clicked in another view, 0.38 alike, under 0.8)"
+  },
+  "1796970123-Camera-1": {
+    "pictures": 14,
+    "before": [
+      0.629578399911475,
+      2.8085772534398252
+    ],
+    "after": [
+      0.8121507220715986,
+      1.5107855651881097
+    ],
+    "seconds": 16.250030347,
+    "fit": {
+      "turn": [
+        1.116283808990436,
+        1.5304053250834313,
+        -1.1047844137857232
+      ],
+      "at": [
+        4.1871237614550525,
+        0.3346721645274589,
+        1.7681147034237557
+      ],
+      "focal": 1492.063492063492,
+      "bend": 0.0,
+      "misses": [],
+      "rms": -0.0,
+      "version": 5,
+      "arm": 0.8121507220715986
+    },
+    "believable": true,
+    "marks": "arm only (base marked in another view, 0.47 alike, under 0.8; plate marked in another view, 0.47 alike, under 0.8; points clicked in another view, 0.22 alike, under 0.8)"
+  }
+}

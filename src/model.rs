@@ -77,6 +77,14 @@ pub fn robot_parts() -> [Vec<Vertex>; PARTS] {
     parts
 }
 
+/// The robot's castings, base to flange, as the robot file has them: without covers, decals, tool and balancer. Corners of
+/// their triangles in the coordinates of each one's frame from [`part_frames`].
+pub fn castings() -> Vec<Vec<V3>> {
+    let part = |b| parse_ply(b, false).expect("bundled meshes are valid");
+    let corner = |v: &Vertex| V3::from(v.pos.map(f64::from));
+    MESHES[..7].iter().map(|b| part(b).iter().map(corner).collect()).collect()
+}
+
 /// Binary little-endian PLY with float xyz + uchar rgb vertices and triangle faces; millimetres.
 /// `smooth` shades faces that share a corner as one surface.
 fn parse_ply(b: &[u8], smooth: bool) -> Option<Vec<Vertex>> {
@@ -334,6 +342,7 @@ impl Camera {
             fov: FOV_DEG.to_radians(),
             w,
             h,
+            stretch: 1.0,
         }
     }
 }
@@ -349,12 +358,19 @@ pub struct View {
     fov: f64,
     w: f64,
     h: f64,
+    /// How much wider it shows things than they are: 1, but for the stream's own stretched picture.
+    stretch: f64,
 }
 
 impl View {
     /// From a real camera: where it is, which way its picture's right, up and middle point, and how much it sees.
     pub fn looking(eye: V3, right: V3, up: V3, forward: V3, fov: f64, w: f64, h: f64) -> Self {
-        Self { eye, forward, right, up, fov, w, h }
+        Self { eye, forward, right, up, fov, w, h, stretch: 1.0 }
+    }
+
+    /// The same view, shown `by` times as wide as it is.
+    pub fn stretched(self, by: f64) -> Self {
+        Self { stretch: by, ..self }
     }
 
     /// Pixel position, or `None` behind the camera.
@@ -362,8 +378,9 @@ impl View {
         let c = p - self.eye;
         let depth = c.dot(&self.forward);
         let f = self.h / 2.0 / (self.fov / 2.0).tan() / depth;
-        (depth > 0.12)
-            .then(|| [(self.w / 2.0 + c.dot(&self.right) * f) as f32, (self.h / 2.0 - c.dot(&self.up) * f) as f32])
+        (depth > 0.12).then(|| {
+            [(self.w / 2.0 + c.dot(&self.right) * f * self.stretch) as f32, (self.h / 2.0 - c.dot(&self.up) * f) as f32]
+        })
     }
 
     /// How far (m) one pixel is across, at the depth of `at`.
@@ -375,7 +392,8 @@ impl View {
     /// The line of sight through pixel (`x`, `y`): from the eye, which way.
     pub fn ray(&self, x: f64, y: f64) -> (V3, V3) {
         let f = self.h / 2.0 / (self.fov / 2.0).tan();
-        let d = self.forward + self.right * ((x - self.w / 2.0) / f) + self.up * ((self.h / 2.0 - y) / f);
+        let d =
+            self.forward + self.right * ((x - self.w / 2.0) / f / self.stretch) + self.up * ((self.h / 2.0 - y) / f);
         (self.eye, d.normalize())
     }
 
@@ -403,7 +421,7 @@ impl View {
             -f.x, -f.y, -f.z, f.dot(&e),
             0.0, 0.0, 0.0, 1.0,
         );
-        Matrix4::new_perspective(self.w / self.h, self.fov, 0.1, 80.0) * view
+        Matrix4::new_perspective(self.w / self.h / self.stretch, self.fov, 0.1, 80.0) * view
     }
 }
 
@@ -486,8 +504,10 @@ mod tests {
 
     #[test]
     fn overlay_projection_agrees_with_opengl() {
-        let v = Camera::default().view(800.0, 600.0);
-        for p in [V3::new(0.5, 0.3, 1.0), V3::new(1.5, -0.8, 0.2)] {
+        for (v, p) in [1.0, 4.0 / 3.0].into_iter().flat_map(|by| {
+            let v = Camera::default().view(800.0, 600.0).stretched(by);
+            [V3::new(0.5, 0.3, 1.0), V3::new(1.5, -0.8, 0.2)].map(|p| (v.clone(), p))
+        }) {
             let px = v.project(&p).unwrap();
             let c = v.mvp() * p.push(1.0);
             let gl = [(c.x / c.w + 1.0) * 400.0, (1.0 - c.y / c.w) * 300.0];

@@ -1,8 +1,8 @@
 //! The stream's cameras: where each one is and how it sees, worked out from the spike's tip clicked in its picture at
 //! poses the panel reads out. Then the twin can be drawn on the picture. No I/O.
 //!
-//! A camera is a pinhole with square pixels, its centre in the middle of the picture, and one term of radial lens
-//! bending. Points are in the base frame (metres); a spot in the picture is a fraction of its width and height, so a
+//! A camera is a pinhole, its centre in the middle of the picture, with one term of radial lens bending. The stream is a
+//! 4:3 picture stretched to 16:9, so its pixels are wider than tall: see [`scene_aspect`]. Points are in the base frame (metres); a spot in the picture is a fraction of its width and height, so a
 //! stream that changes quality keeps its calibration.
 use crate::kinematics::{Joints, forward, pose_of, world_to_base};
 use crate::reader::{Frame, Region};
@@ -10,6 +10,8 @@ use nalgebra::{DMatrix, DVector, Matrix3, Matrix3x4, Rotation3, UnitQuaternion, 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
+
+pub mod plate;
 
 type V3 = Vector3<f64>;
 
@@ -19,7 +21,10 @@ pub const MIN_TIPS: usize = 4;
 const MIN_NUMBERS: usize = 12;
 const BEND_NUMBERS: usize = 16;
 /// Fits made in an older way are worked out again.
-const FIT_VERSION: u32 = 5;
+const FIT_VERSION: u32 = 6;
+/// How much wider the stream shows everything than it is: its cameras' 4:3 pictures fill a 16:9 one. Measured from the
+/// arm (4/3.00) and from the background alone (4/3.06 ± 0.07).
+pub const STRETCH: f64 = 4.0 / 3.0;
 /// How far along a joint's axis its line in the picture is taken, each way (m).
 const AXIS_REACH: f64 = 0.4;
 /// Pictures of the arm standing still: how many clicks each counts as, how far off a point of the arm counts at most
@@ -163,7 +168,7 @@ impl Point {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
     pub name: String,
-    /// Width over height of its picture.
+    /// Width over height of what it sees, without the stream's stretching: [`scene_aspect`] of its picture.
     pub aspect: f64,
     pub points: Vec<Point>,
     /// The view, small and grey, to know it again.
@@ -192,6 +197,9 @@ pub struct Camera {
     /// The view in which `plate` was marked.
     #[serde(default)]
     pub plate_thumb: Vec<u8>,
+    /// Where the plate's edges and the camera are, when surveyed on this computer; see [`Camera::surveyed`].
+    #[serde(default)]
+    pub survey: Option<plate::Survey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -211,11 +219,14 @@ pub struct Fit {
     /// With pictures of the arm: the share of the arm's points the camera puts on yellow in them.
     #[serde(default)]
     pub arm: Option<f64>,
+    /// From the plate the robot stands on ([`plate::aim`]): how far off its edges are (px of a picture 360 high).
+    #[serde(default)]
+    pub plate: Option<f64>,
 }
 
 impl Camera {
     pub fn new(name: String, frame: &Frame) -> Self {
-        Self { name, aspect: frame.w as f64 / frame.h as f64, thumb: thumb(frame), ..Default::default() }
+        Self { name, aspect: scene_aspect(frame.w, frame.h), thumb: thumb(frame), ..Default::default() }
     }
 
     /// Work the camera out again from its points.
@@ -226,6 +237,28 @@ impl Camera {
             let plate = self.plate.as_ref().filter(|_| same_view(&self.thumb, &self.plate_thumb));
             self.fit = solve_with_base_and_plate(&self.points, self.aspect, self.fov, base, plate);
         }
+    }
+
+    /// Whether it is the stream's camera 1, whose plate the app knows.
+    fn is_first(&self) -> bool {
+        match self.number {
+            Some(n) => n == 1,
+            None => {
+                let name: String = self.name.chars().filter(|c| c.is_alphanumeric()).collect();
+                name.eq_ignore_ascii_case("camera1")
+            }
+        }
+    }
+
+    /// The plate as surveyed for this camera, here or by the app's makers, when that was with its lens.
+    pub fn surveyed(&self) -> Option<plate::Survey> {
+        let own = self.survey.clone().or_else(|| self.is_first().then(plate::Survey::camera_1));
+        own.filter(|s| s.suits(self.fov))
+    }
+
+    /// Aimed by the plate: surer than by the arm alone.
+    pub fn by_plate(&self) -> bool {
+        !self.stale() && self.fit.as_ref().is_some_and(|f| f.plate.is_some())
     }
 
     /// Worked out in an older way, or not at all.
@@ -246,13 +279,14 @@ impl Fit {
         Some([u / (UNIT_H * aspect), v / UNIT_H])
     }
 
-    /// The 3D view from this camera, for a picture of `w` × `h`. Without the lens bending.
-    pub fn view(&self, w: f64, h: f64) -> crate::model::View {
+    /// The 3D view from this camera, for a picture of `w` × `h` showing a scene of `aspect`, stretched as the stream is.
+    /// Without the lens bending.
+    pub fn view(&self, aspect: f64, w: f64, h: f64) -> crate::model::View {
         let r = self.rotation();
         let m = r.matrix();
         let (right, down, ahead) = (m.row(0).transpose(), m.row(1).transpose(), m.row(2).transpose());
         let fov = 2.0 * (UNIT_H / 2.0 / self.focal).atan();
-        crate::model::View::looking(V3::from(self.at), right, -down, ahead, fov, w, h)
+        crate::model::View::looking(V3::from(self.at), right, -down, ahead, fov, w, h).stretched(w / h / aspect)
     }
 
     /// Where the camera is and which way it looks, in WORLD inches and degrees from straight ahead along X.
@@ -553,6 +587,7 @@ impl Problem<'_> {
             rms,
             version: FIT_VERSION,
             arm,
+            plate: None,
         })
     }
 }
@@ -1061,6 +1096,26 @@ pub fn reset_zoom_for_camera(number: u32) -> Option<f64> {
         2 => Some(4.0),
         _ => None,
     }
+}
+
+/// Width over height of the scene in a stream picture of `w` × `h` pixels, undoing the stream's stretching.
+pub fn scene_aspect(w: usize, h: usize) -> f64 {
+    w as f64 / h as f64 / STRETCH
+}
+
+/// An aspect saved before the stretching was known is the picture's own, 16:9 or about; it is made the scene's.
+pub fn upgraded_aspect(saved: f64) -> f64 {
+    if saved > 1.55 { saved / STRETCH } else { saved }
+}
+
+/// The bending of a stream camera's lens zoomed out (barrel), measured from the background as the camera turned.
+pub const WIDE_BEND: f64 = -0.1835;
+
+/// The lens's bending at this focal length, where it was measured: zoomed out only. Zoomed in, the picture is the middle
+/// of the lens's, which hardly bends.
+pub fn lens_bend(focal: f64) -> f64 {
+    let wide = focal_of(fov_of_zoom(1.0));
+    if (focal / wide - 1.0).abs() < 0.02 { WIDE_BEND } else { 0.0 }
 }
 
 /// The focal length, in the fit's units, of a lens that sees `fov` degrees high.
@@ -1607,7 +1662,7 @@ pub fn load_pictures(dir: &std::path::Path) -> Result<(Vec<ArmPicture>, f64, Opt
             out.push(pic);
         }
     }
-    Ok((out, saved.aspect, saved.fov))
+    Ok((out, upgraded_aspect(saved.aspect), saved.fov))
 }
 
 /// Which cells are yellow in nearly every picture: something standing there, not the arm moving.
@@ -1718,7 +1773,7 @@ fn believable_params(p: &[f64; 8]) -> bool {
     let half_h = UNIT_H / 2.0 / p[6].max(1e-9);
     let shown = base.z > 0.0
         && (base.y / base.z).abs() <= half_h * (1.0 + 2.0 * BASE_BEYOND)
-        && (base.x / base.z).abs() <= half_h * 16.0 / 9.0 * (1.0 + 2.0 * BASE_BEYOND);
+        && (base.x / base.z).abs() <= half_h * 4.0 / 3.0 * (1.0 + 2.0 * BASE_BEYOND);
     p[6] > 0.0
         && (FOV_DEG.0..=FOV_DEG.1).contains(&fov)
         && (NEAREST_M..=FURTHEST_M).contains(&away)
@@ -1793,6 +1848,9 @@ fn refine(mut p: [f64; 8], problem: &Problem, bend: bool, rounds: usize) -> ([f6
     // A measured lens stays as it is.
     if let Some(f) = problem.focal {
         p[6] = f;
+        if !bend {
+            p[7] = lens_bend(f);
+        }
     }
     let free: Vec<usize> = (0..8).filter(|&k| k < 6 || k == 6 && problem.focal.is_none() || k == 7 && bend).collect();
     let used = free.len();
@@ -2356,6 +2414,7 @@ mod tests {
             rms: 0.0,
             version: FIT_VERSION,
             arm: None,
+            plate: None,
         }
     }
 
@@ -2654,6 +2713,7 @@ mod tests {
             rms: 0.0,
             version: FIT_VERSION,
             arm: None,
+            plate: None,
         };
         let aspect = 16.0 / 9.0;
         let tips = [
@@ -2687,7 +2747,7 @@ mod tests {
     fn the_3d_view_from_a_camera_draws_where_the_camera_sees() {
         let fit = Fit { bend: 0.0, ..true_fit() };
         let (w, h) = (1280.0, 720.0);
-        let view = fit.view(w, h);
+        let view = fit.view(w / h, w, h);
         for tip in [[60.0, 0.0, -18.0], [20.0, -60.0, 0.0], [80.0, 30.0, 40.0]] {
             let p = world_to_base(tip);
             let [u, v] = fit.project(p, w / h).unwrap();
@@ -2889,6 +2949,7 @@ mod tests {
             rms: 0.0,
             version: FIT_VERSION,
             arm: None,
+            plate: None,
         };
         let aspect = 16.0 / 9.0;
         let tips = [[61.6, -0.5, 26.8], [50.6, -21.5, 3.8], [38.6, -35.9, 3.8], [57.0, 0.0, 26.0], [34.4, 0.0, 25.9]];
@@ -3094,9 +3155,10 @@ mod tests {
             })
             .collect();
         let dir = std::env::temp_dir().join(format!("r08-saved-pictures-{}", std::process::id()));
+        // As saved before the stretching was known.
         save_pictures(&pics, 16.0 / 9.0, Some(30.0), &dir).unwrap();
         let (back, aspect, fov) = load_pictures(&dir).unwrap();
-        assert_eq!((back.len(), aspect, fov), (pics.len(), 16.0 / 9.0, Some(30.0)));
+        assert_eq!((back.len(), aspect, fov), (pics.len(), 4.0 / 3.0, Some(30.0)));
         for (a, b) in pics.iter().zip(&back) {
             assert_eq!(
                 (a.q, a.tip, a.cols, a.rows, &a.valid, &a.excluded, &a.yellow, &a.far),

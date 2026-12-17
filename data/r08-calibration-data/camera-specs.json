@@ -1,0 +1,90 @@
+{
+  "camera": {
+    "sensor": "1/2.8 inch",
+    "sensor_mm_16x9": [
+      5.6,
+      3.15
+    ],
+    "lens_focal_mm": [
+      4.7,
+      94.0
+    ],
+    "model": "pinhole, square pixels, centre in the middle of the picture, one radial term"
+  },
+  "vertical_fov_deg_by_zoom": {
+    "1": 37.053,
+    "2": 19.023,
+    "4": 9.578
+  },
+  "after_reset_camera": {
+    "camera_1_front": {
+      "zoom": 1,
+      "vertical_fov_deg": 37.053
+    },
+    "camera_2_side": {
+      "zoom": 4,
+      "vertical_fov_deg": 9.578
+    }
+  },
+  "accepted_fit_limits": {
+    "vertical_fov_deg": [
+      5.0,
+      38.5
+    ],
+    "distance_from_base_m": [
+      1.5,
+      60.0
+    ],
+    "height_m": [
+      0.3,
+      25.0
+    ],
+    "max_roll_deg": 25.0,
+    "look_down_deg": [
+      -30.0,
+      80.0
+    ]
+  },
+  "robot_base": {
+    "front_to_back_mm": 691,
+    "across_mm": 605,
+    "corners_m": [
+      [
+        0.348,
+        0.302
+      ],
+      [
+        -0.343,
+        0.302
+      ],
+      [
+        -0.343,
+        -0.302
+      ],
+      [
+        0.348,
+        -0.302
+      ]
+    ]
+  },
+  "tool_flange": {
+    "bolt_circle_diameter_mm": 125,
+    "hole_spacing_deg": 30,
+    "holes": "10 x M10 tapped, 2 x 10 mm dowel",
+    "dowel_steps_from_flange_x": [
+      0,
+      6
+    ],
+    "plate_thickness_mm_assumed": 16
+  },
+  "frames": {
+    "base": "metres; z = 0 at the floor",
+    "world_origin_in_base_m": [
+      0,
+      0,
+      0.67
+    ],
+    "world_units": "inches (the stream panel)",
+    "tool_tip": "0.38 m out from the flange, 0.025 m to the side"
+  }
+}

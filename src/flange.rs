@@ -134,7 +134,7 @@ impl Finding {
 /// Where the camera puts the bolts it should see at these joints, in pixels of a picture `w` × `h`, with their heads'
 /// radii; none if they are too small or turned away.
 pub fn expected(fit: &Fit, w: usize, h: usize, q: &Joints) -> Vec<Bolt> {
-    let aspect = w as f64 / h as f64;
+    let aspect = crate::camera::scene_aspect(w, h);
     let (at, up) = places(q);
     let eye = V3::from(fit.at);
     let px = |p: V3| fit.project(p, aspect).map(|[u, v]| [u * w as f64, v * h as f64]);
@@ -464,7 +464,7 @@ impl Rim {
 /// the camera.
 fn rim_outline(fit: &Fit, w: usize, h: usize, q: &Joints, r: f64) -> Option<Vec<[f64; 2]>> {
     let f = flange(q);
-    let aspect = w as f64 / h as f64;
+    let aspect = crate::camera::scene_aspect(w, h);
     (0..RIM_SAMPLES)
         .map(|i| {
             let a = i as f64 / RIM_SAMPLES as f64 * std::f64::consts::TAU;
@@ -545,7 +545,7 @@ pub fn find_rim(frame: &Frame, fit: &Fit, q: &Joints) -> Rim {
     let f = flange(q);
     let place = (f * V3::new(0.0, 0.0, PLATE).push(1.0)).xyz();
     let up = f.fixed_view::<3, 1>(0, 2).into_owned().normalize();
-    let aspect = w as f64 / h as f64;
+    let aspect = crate::camera::scene_aspect(w, h);
     let expected = fit.project(place, aspect).map_or([f64::NAN; 2], |[u, v]| [u * w as f64, v * h as f64]);
     let nothing = |radius| Rim { place, expected, found: None, radius, outline: vec![], edge: vec![], rms: 0.0, q: *q };
     if !expected[0].is_finite() || (V3::from(fit.at) - place).normalize().dot(&up) < LEAST_FACING {
@@ -700,6 +700,7 @@ mod tests {
             rms: 0.0,
             version: 0,
             arm: None,
+            plate: None,
         }
     }
 
@@ -859,8 +860,8 @@ mod tests {
             points.extend(found.points(W, H));
         }
         assert!(crate::camera::missing(&points).is_none());
-        let fit =
-            crate::camera::solve_with(&points, W as f64 / H as f64, Some(30.0)).expect("the bolts find the camera");
+        let fit = crate::camera::solve_with(&points, crate::camera::scene_aspect(W, H), Some(30.0))
+            .expect("the bolts find the camera");
         let off = (V3::from(fit.at) - V3::from(truth.at)).norm();
         assert!(off < 0.005, "the camera is {:.1} mm from where it is: {}", off * 1000.0, fit.describe());
     }
@@ -870,7 +871,7 @@ mod tests {
         let f = flange(q);
         let mid = (f * V3::new(0.0, 0.0, PLATE).push(1.0)).xyz();
         let up = f.fixed_view::<3, 1>(0, 2).into_owned().normalize();
-        let aspect = W as f64 / H as f64;
+        let aspect = crate::camera::scene_aspect(W, H);
         for y in 0..H {
             for x in 0..W {
                 let mut inside = 0;
@@ -897,7 +898,7 @@ mod tests {
         let frame = plate_picture(&truth, &pose(), 0.100);
         let rim = find_rim(&frame, &rough(&truth), &pose());
         let found = rim.found.unwrap_or_else(|| panic!("{}", rim.describe()));
-        let aspect = W as f64 / H as f64;
+        let aspect = crate::camera::scene_aspect(W, H);
         let [u, v] = truth.project(rim.place, aspect).expect("the camera sees the plate");
         let off = (found[0] - u * W as f64).hypot(found[1] - v * H as f64);
         assert!(off < 1.0, "the middle is {off:.2} px out: {}", rim.describe());
