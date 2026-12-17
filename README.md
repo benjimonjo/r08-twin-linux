@@ -373,6 +373,25 @@ between each press and for the view to settle. It then:
    yellow. When the J6 tool plate's bolts are visible, their known flange positions are also found in the full-resolution
    pictures and used as camera landmarks. If the camera was worked out before, the better of the old and the new is
    kept. This takes a minute or two; the window bar shows how far along it is.
+5. Camera 1, zoomed out, is then aimed by the steel plate the robot stands on, which is surer than the arm alone; see
+   below.
+
+**The plate.** Camera 1 stands still and only turns, and the plate never moves. Where both are was surveyed once from
+five calibrations, so the plate's far edge and sides in the picture give the one thing left: which way the camera looks.
+The camera from the arm only says where to start, so nothing has to be clicked. The answer is taken when the plate's edges
+are within 0.5 px, and the outline of the upper arm and the wrist within 2.6 px, of where they should be (of a picture 360
+high). The second check matters: a camera that was moved or zoomed can still be turned to fit the plate. If either fails,
+the Log and a notification say so, and the camera from the arm is used, which can be off by much more. A camera aimed by
+the plate is not changed by later pictures of the arm. The other camera has no survey and is worked out from the arm.
+
+In tests on those five calibrations, aiming each by a survey from the other four put the flange within 2.2 px of where
+all five put it. Of 40 tries with the camera's place 10 or 30 cm off or its zoom 3 or 10 % off, 39 were refused; the one
+taken was 10 cm off.
+
+If the camera itself is moved, every calibration says that the plate fits but the arm does not. Press **Calibrate camera**
+three times, then **Survey the plate again** under the camera: the plate and the camera's place are worked out from the
+newest three to five saved calibrations, which takes a few minutes. It is only taken when the plate and the arm agree in
+all of them; if not, calibrate once more and try again. The × next to it goes back to the app's own survey.
 
 The marked number-table and status-banner regions are excluded from the calibration pictures, including the local vision
 model's input, flange-bolt detection and later refits from saved pictures.
@@ -395,7 +414,9 @@ Its pictures, 360 rows high, are saved with the arm's joints in each, in `calibr
 out from, and a developer can work it out again from them with the ignored test `replay_saved_pictures`. To compare
 calibration changes against saved pictures, run `cargo run --release --example calibration` before and after: it prints
 how much of the arm lands on yellow, whether saved marks match each picture set's view, and how the camera differs from
-the previous run. It draws the model on each picture in `target/calibration-bench`.
+the previous run. It draws the model on each picture in `target/calibration-bench`. With `--leave-one-out` it also surveys
+the plate from all the sets, and from all but each in turn.
+
 **From earlier pictures**, next to **Calibrate camera**, works the camera on the stream out again from pictures taken
 before, without moving the arm: those taken since the app was opened, if there are 6, or else the newest saved ones of
 its view.
@@ -462,7 +483,8 @@ Once a camera is worked out, it gets better by itself. Whenever the arm stands s
 whole picture coming (on the Setup tab, with On camera, or for the AI), the app keeps where the yellow arm is in the
 picture, at up to 40 poses at least 8° apart. Every 3 new ones, it moves the camera so the model's arm lands on the
 yellow, along with the clicks. Under the camera, the card says how much of the arm lands on yellow, and the Log says what
-changed. The pictures are kept only while the app runs; the better camera is saved.
+changed. The pictures are kept only while the app runs; the better camera is saved. A camera aimed by the plate is left
+as it is.
 
 To give it a picture yourself, stand the arm still and press **Take arm picture** under the camera. It is kept even near a
 pose it already has (pressed again at the same pose, it replaces that picture), and from 3 pictures the camera is made
@@ -496,8 +518,9 @@ trusting the twin on the picture.
 **On camera**, above the 3D view, shows the stream's picture there instead, with the 3D twin see-through over it as that
 camera sees it: the arm, the target's arm when a target is filled in, mapped objects, items and the axes. Use it to check
 a move on the real picture before starting it. While it is on, the reader gets the whole picture from Discord, requested
-at **Scans per second** up to 30 times a second. Whole pictures are uncompressed, so Discord or a backed-up local transfer
-may deliver fewer.
+at the higher of **Camera image FPS** and **Scans per second**, up to 30 times a second. The preview refreshes at
+**Camera image FPS**, which defaults to the same rate as **Scans per second**. Whole pictures are uncompressed, so
+Discord or a backed-up local transfer may deliver fewer.
 
 **Overlay**, next to it and on the Setup tab, sets what is drawn over the picture: how see-through the twin is (lower it to
 see the real robot through it), the robot, the objects and items, the base's outline (where the camera puts the base and

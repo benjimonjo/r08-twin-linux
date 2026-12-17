@@ -248,6 +248,8 @@ struct PlateCornerCapture {
     first: Option<([f64; 3], usize)>,
 }
 
+type SurveyAnswer = Result<(camera::plate::Survey, usize), String>;
+
 struct CameraJobResult {
     tried: camera::ArmTry,
     detail: String,
@@ -578,6 +580,9 @@ pub struct App {
     title: String,
     /// A camera being made better from them: its name, its clicks then, and the answer.
     arm_job: Option<(String, Vec<camera::Point>, usize, Receiver<CameraJobResult>)>,
+    /// The plate being surveyed for a camera again, how far along it is, and the answer: the survey and from how many
+    /// calibrations.
+    survey_job: Option<(String, Arc<std::sync::atomic::AtomicU32>, Receiver<SurveyAnswer>)>,
     /// Calibrating this camera automatically in its reset view; the tour's pictures work it out from the start; the job
     /// running is the one that works it out.
     auto_cal: Option<String>,
@@ -824,6 +829,7 @@ impl App {
             tour_skip: false,
             title: String::new(),
             arm_job: None,
+            survey_job: None,
             auto_cal: None,
             camera_reset_wait: false,
             lens_set: None,
@@ -1559,8 +1565,8 @@ impl App {
                 p.image(texture, vrect, full, Color32::WHITE);
                 let fit = self
                     .shown_camera(&self.view_thumb)
-                    .and_then(|i| self.cfg.cameras[i].fit.as_ref())
-                    .filter(|f| camera::believable(f));
+                    .and_then(|i| self.cfg.cameras[i].fit.as_ref().map(|f| (f, self.cfg.cameras[i].aspect)))
+                    .filter(|(f, _)| camera::believable(f));
                 if fit.is_none() {
                     note = Some(if self.cfg.cameras.iter().any(|c| c.fit.is_some()) {
                         "The camera on the stream is not one that is set up: see 4. Cameras on the Setup tab."
@@ -1568,7 +1574,7 @@ impl App {
                         "No camera is set up yet: see 4. Cameras on the Setup tab."
                     });
                 }
-                (vrect, fit.map(|f| f.view(vrect.width() as f64, vrect.height() as f64)))
+                (vrect, fit.map(|(f, aspect)| f.view(aspect, vrect.width() as f64, vrect.height() as f64)))
             }
             None => {
                 let d = resp.drag_delta();
@@ -3516,6 +3522,13 @@ impl App {
                 ui.label("Scans per second");
                 ui.add(egui::DragValue::new(&mut s.ocr_fps).range(1.0..=60.0).speed(0.05));
             });
+            ui.horizontal(|ui| {
+                ui.label("Camera image FPS");
+                ui.add(egui::DragValue::new(&mut s.camera_fps).range(1.0..=30.0).speed(0.05)).on_hover_text(
+                    "Refreshes the camera preview and requests full pictures at this rate, up to 30 FPS. \
+                         Defaults to the scans-per-second rate.",
+                );
+            });
             ui.checkbox(&mut s.step_plus_larger, "Step+ makes the step bigger");
             ui.checkbox(&mut s.self_learn, "Keep learning digits from clear readings");
             ui.label(
@@ -4652,10 +4665,11 @@ impl App {
         });
     }
 
-    /// The stream's picture as a texture, renewed five times a second, and the view it shows.
+    /// The stream's picture as a texture, refreshed at the configured camera frame rate, and the view it shows.
     fn picture_texture(&mut self, ctx: &egui::Context, frame: &Frame) -> egui::TextureId {
         let now = clock();
-        if self.texture.is_none() || now - self.texture_t > 0.2 {
+        let interval = 1.0 / self.cfg.settings.camera_fps.clamp(1.0, 30.0);
+        if self.texture.is_none() || now - self.texture_t >= interval {
             self.texture_t = now;
             let rgba: Vec<u8> = frame.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
             let img = egui::ColorImage::from_rgba_unmultiplied([frame.w, frame.h], &rgba);
@@ -5186,6 +5200,7 @@ impl App {
     /// While the arm stands still in a camera's view, keep its picture; every few, make the camera better by where the
     /// yellow arm is in them, away from the window.
     fn collect_arm(&mut self, core: &mut Core) {
+        self.collect_survey(core);
         if let Some((name, points, used, rx)) = &self.arm_job
             && let Ok(result) = rx.try_recv()
         {
@@ -5211,8 +5226,14 @@ impl App {
                         fit.describe()
                     );
                     cam.fit = Some(camera::Fit { arm: Some(camera::near_yellow_share(&fit, pics, cam.aspect)), ..fit });
-                    core.log(Level::Good, format!("Camera “{name}”: {text}"));
-                    crate::notify::send("Camera calibrated", &format!("Camera “{name}”: {near}."), false);
+                    // Where the plate should have done it and did not, the answer is only a rough one.
+                    let rough = cam.surveyed().is_some() && !cam.by_plate();
+                    core.log(if rough { Level::Warn } else { Level::Good }, format!("Camera “{name}”: {text}"));
+                    crate::notify::send(
+                        if rough { "Camera calibrated roughly" } else { "Camera calibrated" },
+                        &format!("Camera “{name}”: {near}."),
+                        false,
+                    );
                     text
                 }
                 (Some(_), Some(_)) if auto => {
@@ -5302,7 +5323,7 @@ impl App {
         };
         if let Some(i) = auto {
             let cam = &mut self.cfg.cameras[i];
-            (cam.thumb, cam.aspect) = (camera::thumb(&frame), frame.w as f64 / frame.h as f64);
+            (cam.thumb, cam.aspect) = (camera::thumb(&frame), camera::scene_aspect(frame.w, frame.h));
         } else if self.cfg.cameras[ci].fit.as_ref().is_none_or(|f| !camera::believable(f)) {
             let name = self.cfg.cameras[ci].name.clone();
             warn(core, &format!("work out camera “{name}” from clicks first."));
@@ -6009,6 +6030,7 @@ impl App {
             );
         }
         let had = cam.fit.clone().filter(|fit| !cam.stale() && camera::believable(fit) && fit.matches_fov(fov));
+        let surveyed = cam.surveyed();
         let job_points = points.clone();
         let used = pics.len();
         core.log(Level::Info, format!("Camera “{name}”: working it out from {used} pictures of the arm…"));
@@ -6041,6 +6063,29 @@ impl App {
                 plate.as_ref(),
                 &|f| tell((0.15 + f * 0.75) * share),
             );
+            // By the plate the robot stands on, where that was surveyed: nothing else is as sure. The camera from the arm
+            // only says where to start.
+            let mut had = had;
+            let mut by_plate = String::new();
+            if let Some(surveyed) = surveyed {
+                let guesses: Vec<&camera::Fit> = found.fit.iter().chain(had.iter()).collect();
+                match camera::plate::aim(&surveyed, &pics, aspect, &guesses, None) {
+                    Ok(aim) if aim.good() => {
+                        let near = camera::near_yellow_share(&aim.fit, &pics, aspect);
+                        let after = (near, camera::arm_off_score(&aim.fit, &pics, aspect));
+                        let detail = format!("Aimed by the plate. {}", aim.describe());
+                        let fit = Some(camera::Fit { arm: Some(near), ..aim.fit });
+                        let tried = camera::ArmTry { fit, before: found.before, after };
+                        tell(1.0);
+                        let _ = tx.send(CameraJobResult { tried, detail, points: None });
+                        return;
+                    }
+                    Ok(aim) => by_plate = format!("NOT aimed by the plate, so less sure. {} ", aim.describe()),
+                    Err(e) => by_plate = format!("NOT aimed by the plate, so less sure. {e} "),
+                }
+                // Whatever aimed the camera before, the plate does not bear it out now.
+                had = had.map(|f| camera::Fit { plate: None, ..f });
+            }
             let detail = if ai_settings.camera_ai_calibration {
                 match ai::detect_spike_tips(&frames, &ai_settings, &|f| tell(f * 0.15 * share)) {
                     Ok(tips) => {
@@ -6108,6 +6153,7 @@ impl App {
             } else {
                 "Local vision is off; used the normal arm-image fit.".to_owned()
             };
+            let detail = format!("{by_plate}{detail}");
             let mut bolt_points = Vec::new();
             let mut bolt_pictures = 0;
             let seeds: Vec<_> = found.fit.iter().chain(had.iter()).cloned().collect();
@@ -6285,10 +6331,100 @@ impl App {
         self.auto_job = true;
     }
 
+    /// Survey the plate and the camera's place again from the newest calibrations saved for camera `i`.
+    fn start_survey(&mut self, core: &mut Core, i: usize) {
+        let cam = &self.cfg.cameras[i];
+        let (name, fov) = (cam.name.clone(), cam.fov);
+        let start = cam.surveyed().unwrap_or_else(camera::plate::Survey::camera_1);
+        let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (tx, rx) = channel();
+        let (of, at) = (name.clone(), progress.clone());
+        std::thread::spawn(move || {
+            let sets: Vec<_> = saved_pictures_of(&of)
+                .into_iter()
+                .filter_map(|dir| camera::load_pictures(&dir).ok())
+                .filter(|(pics, _, lens)| pics.len() >= camera::AUTO_PICTURES && start.suits(lens.or(fov)))
+                .map(|(pics, aspect, _)| (pics, aspect))
+                .collect();
+            let tell = |f: f32| at.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            let _ = tx.send(camera::plate::survey_again(&start, &sets, &tell));
+        });
+        core.log(Level::Info, format!("Camera “{name}”: surveying the plate from its saved calibrations…"));
+        self.survey_job = Some((name, progress, rx));
+    }
+
+    fn collect_survey(&mut self, core: &mut Core) {
+        use std::sync::mpsc::TryRecvError;
+        let Some((name, _, rx)) = &self.survey_job else { return };
+        let answer = match rx.try_recv() {
+            Ok(a) => a,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("It ended early; see the terminal.".to_owned()),
+        };
+        let name = name.clone();
+        self.survey_job = None;
+        match answer {
+            Ok((survey, n)) => {
+                let text = format!(
+                    "Camera “{name}”: the plate was surveyed from {n} calibrations, {:.2} m wide. Calibrations are \
+                     aimed by it from now on; press From earlier pictures to use it at once.",
+                    survey.y_right - survey.y_left
+                );
+                if let Some(cam) = self.cfg.cameras.iter_mut().find(|c| c.name == name) {
+                    cam.survey = Some(survey);
+                }
+                core.log(Level::Good, text);
+            }
+            Err(e) => core.log(
+                Level::Warn,
+                format!("Camera “{name}”: the plate was not surveyed, and what was known of it is kept. {e}"),
+            ),
+        }
+    }
+
+    /// For a camera whose plate is known: how it was aimed, and surveying the plate again.
+    fn plate_ui(&mut self, ui: &mut Ui, core: &mut Core, i: usize) {
+        let cam = &self.cfg.cameras[i];
+        if cam.surveyed().is_none() {
+            return;
+        }
+        let (color, text) = match &cam.fit {
+            Some(f) if cam.by_plate() => {
+                (GREEN, format!("Aimed by the plate, {:.2} px off.", f.plate.unwrap_or_default()))
+            }
+            Some(_) => (AMBER, "Not aimed by the plate: press Calibrate camera.".to_owned()),
+            None => (MUTED, "Will be aimed by the plate.".to_owned()),
+        };
+        let own = cam.survey.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(color, text);
+            if let Some((name, at, _)) = &self.survey_job {
+                let at = f32::from_bits(at.load(std::sync::atomic::Ordering::Relaxed));
+                ui.spinner();
+                ui.label(RichText::new(format!("Surveying for “{name}”, {:.0}%", at * 100.0)).color(MUTED).size(12.0));
+                return;
+            }
+            let busy = self.arm_job.is_some() || self.auto_cal.is_some();
+            let hint = "Only after the camera itself was moved, not just turned. Calibrate it three times first; the plate \
+                        and the camera's place are then worked out again from those.";
+            if ui.add_enabled(!busy, egui::Button::new("Survey the plate again")).on_hover_text(hint).clicked() {
+                self.start_survey(core, i);
+            }
+            if own && icon_button(ui, "×", "Forget this survey, and use the app's own").clicked() {
+                self.cfg.cameras[i].survey = None;
+            }
+        });
+    }
+
     /// Make camera `ci` better by its pictures of the arm, away from the window.
     fn start_arm_job(&mut self, core: &mut Core, ci: usize) {
         let cam = &self.cfg.cameras[ci];
         let (Some(fit), Some((pics, _))) = (cam.fit.clone(), self.arm_pics.get(&cam.name)) else { return };
+        if cam.by_plate() {
+            let text = "Kept as it is: it was aimed by the plate, which is surer than the arm's pictures.";
+            self.arm_tried.insert(cam.name.clone(), text.to_owned());
+            return;
+        }
         let same = |thumb: &[u8]| !thumb.is_empty() && camera::view_likeness(pics, thumb) >= camera::SAME_VIEW;
         let mut ignored = Vec::new();
         let points = if same(&cam.thumb) {
@@ -6372,7 +6508,7 @@ impl App {
             None => cam.points.push(camera::Point { tip, at, mark, q }),
         }
         cam.thumb = camera::thumb(frame);
-        cam.aspect = frame.w as f64 / frame.h as f64;
+        cam.aspect = camera::scene_aspect(frame.w, frame.h);
         cam.refit();
         if click_tour && cam.name == self.tour_cam {
             self.tour_clicked = true;
@@ -6844,6 +6980,7 @@ impl App {
                             "old fit: refit from current-view pictures or Calibrate camera".to_owned()
                         }
                         Some(f) if c.points.is_empty() && camera::believable(f) => match f.arm {
+                            _ if f.plate.is_some() => "aimed by the plate".to_owned(),
                             Some(on) => format!("from pictures of the arm, {:.0}% of it near yellow", on * 100.0),
                             None => "from pictures of the arm".to_owned(),
                         },
@@ -7024,6 +7161,7 @@ impl App {
                     None => {}
                 }
                 self.lens_ui(ui, i);
+                self.plate_ui(ui, core, i);
                 if let Some(j) = remove {
                     let cam = &mut self.cfg.cameras[i];
                     cam.points.remove(j);
@@ -7350,8 +7488,15 @@ impl eframe::App for App {
         self.save_if_changed(now);
         let (s, ctx) = (&self.cfg.settings, ui.ctx().clone());
         self.updater.tick(now, s.check_updates, s.auto_update, move || ctx.request_repaint());
-        // Full speed while something moves on screen, otherwise a few times a second for the status texts.
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if moving { 0 } else { 150 }));
+        let preview_visible = self.tab == Tab::Setup || self.cfg.camera_view;
+        let repaint_after = if moving {
+            Duration::ZERO
+        } else if preview_visible {
+            Duration::from_secs_f64(1.0 / self.cfg.settings.camera_fps.clamp(1.0, 30.0))
+        } else {
+            Duration::from_millis(150)
+        };
+        ui.ctx().request_repaint_after(repaint_after);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -7786,6 +7931,7 @@ mod tests {
                 rms: 0.0,
                 version: 5,
                 arm: Some(0.6),
+                plate: None,
             }),
             points: vec![
                 crate::camera::Point { tip: [1.0; 3], at: [0.5; 2], mark: crate::camera::Mark::Tip, q: None },
