@@ -30,6 +30,7 @@ serde_json = "1.0.154"
 tungstenite = "0.30.0"
 ureq = "3.5.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+egui_plot3d = "0.2.0"
 
 # Linux: screen sharing through the desktop's portal and PipeWire, or straight from the X server, and the portal's
 # file dialog.

@@ -1132,6 +1132,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui_plot3d"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd77a4898749ece8be7d07a726d7024bdaa226a97e6bdfd24c82bde6325a4726"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3132,6 +3141,7 @@ dependencies = [
  "base64",
  "dirs",
  "eframe",
+ "egui_plot3d",
  "image",
  "nalgebra",
  "pipewire",

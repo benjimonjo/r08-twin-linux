@@ -250,6 +250,19 @@ struct PlateCornerCapture {
 
 type SurveyAnswer = Result<(camera::plate::Survey, usize), String>;
 
+/// Looking for earlier pictures of a camera's view, away from the window.
+struct EarlierJob {
+    name: String,
+    /// Why the camera is worked out again, after its name.
+    what: String,
+    /// The view on the stream when it was asked for.
+    view: Vec<u8>,
+    found: Receiver<Option<EarlierPictures>>,
+}
+
+/// Pictures of the arm, and where they were saved if they are not from this run of the app.
+type EarlierPictures = (Vec<camera::ArmPicture>, Option<std::path::PathBuf>);
+
 struct CameraJobResult {
     tried: camera::ArmTry,
     detail: String,
@@ -583,6 +596,8 @@ pub struct App {
     /// The plate being surveyed for a camera again, how far along it is, and the answer: the survey and from how many
     /// calibrations.
     survey_job: Option<(String, Arc<std::sync::atomic::AtomicU32>, Receiver<SurveyAnswer>)>,
+    /// Earlier pictures being looked for, to work a camera out from them again.
+    earlier_job: Option<EarlierJob>,
     /// Calibrating this camera automatically in its reset view; the tour's pictures work it out from the start; the job
     /// running is the one that works it out.
     auto_cal: Option<String>,
@@ -830,6 +845,7 @@ impl App {
             title: String::new(),
             arm_job: None,
             survey_job: None,
+            earlier_job: None,
             auto_cal: None,
             camera_reset_wait: false,
             lens_set: None,
@@ -5201,6 +5217,7 @@ impl App {
     /// yellow arm is in them, away from the window.
     fn collect_arm(&mut self, core: &mut Core) {
         self.collect_survey(core);
+        self.collect_earlier(core);
         if let Some((name, points, used, rx)) = &self.arm_job
             && let Ok(result) = rx.try_recv()
         {
@@ -5282,9 +5299,11 @@ impl App {
                     let cam = &self.cfg.cameras[ci];
                     let sets = saved_pictures_of(&cam.name)
                         .into_iter()
-                        .filter(|dir| camera::load_pictures(dir).is_ok())
+                        .filter(|dir| dir.join("pictures.json").is_file())
                         .count();
-                    if sets >= camera::plate::LEAST_VIEWS {
+                    // From as far away as camera 2, pictures alone can put it a metre off with nothing showing it.
+                    let near = cam.surveyed().is_some_and(|s| s.side == camera::plate::Side::Front);
+                    if near && sets >= camera::plate::LEAST_VIEWS {
                         self.start_survey(core, ci);
                     }
                 }
@@ -5845,23 +5864,46 @@ impl App {
     fn rework(&mut self, core: &mut Core, i: usize, what: &str) {
         let name = self.cfg.cameras[i].name.clone();
         let again = "press Calibrate camera with it on the stream to take new ones";
-        if self.auto_cal.is_some() || self.arm_job.is_some() {
+        if self.auto_cal.is_some() || self.arm_job.is_some() || self.earlier_job.is_some() {
             core.log(
                 Level::Warn,
                 format!("Camera “{name}” {what}. Something is being worked out already: once it is done, {again}."),
             );
             return;
         }
-        let current_view =
-            if self.view_thumb.is_empty() { self.cfg.cameras[i].thumb.clone() } else { self.view_thumb.clone() };
-        let (fit_discarded, base_elsewhere, plate_elsewhere) = {
-            let cam = &mut self.cfg.cameras[i];
-            (
-                invalidate_fit_if_view_changed(cam, &current_view),
-                base_marked_elsewhere(cam, &current_view),
-                plate_marked_elsewhere(cam, &current_view),
-            )
+        let cam = &self.cfg.cameras[i];
+        let view = if self.view_thumb.is_empty() { cam.thumb.clone() } else { self.view_thumb.clone() };
+        let others: Vec<Vec<u8>> =
+            self.cfg.cameras.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, c)| c.thumb.clone()).collect();
+        let here = self.arm_pics.get(&name).map(|p| p.0.clone()).unwrap_or_default();
+        let (tx, found) = channel();
+        let (of, seen, aspect) = (name.clone(), view.clone(), cam.aspect);
+        // Opening the saved pictures takes a while: away from the window.
+        std::thread::spawn(move || {
+            let _ = tx.send(earlier_pictures(here, &saved_pictures_of(&of), aspect, &seen, &others));
+        });
+        self.arm_tried.remove(&name);
+        self.earlier_job = Some(EarlierJob { name, what: what.to_owned(), view, found });
+    }
+
+    /// Once the earlier pictures were looked for: work the camera out from them, or say that there are none.
+    fn collect_earlier(&mut self, core: &mut Core) {
+        use std::sync::mpsc::TryRecvError;
+        if self.auto_cal.is_some() || self.arm_job.is_some() {
+            return;
+        }
+        let Some(job) = &self.earlier_job else { return };
+        let found = match job.found.try_recv() {
+            Ok(found) => found,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
         };
+        let Some(EarlierJob { name, what, view, .. }) = self.earlier_job.take() else { return };
+        let Some(cam) = self.cfg.cameras.iter_mut().find(|c| c.name == name) else { return };
+        // Pictures of this view show that it is still the same, wherever the arm is now; without them only the camera's
+        // own small picture tells.
+        let fit_discarded = found.is_none() && invalidate_fit_if_view_changed(cam, &view);
+        let (base_elsewhere, plate_elsewhere) = (base_marked_elsewhere(cam, &view), plate_marked_elsewhere(cam, &view));
         if fit_discarded {
             core.log(
                 Level::Warn,
@@ -5871,40 +5913,16 @@ impl App {
                 ),
             );
         }
-        tell_marks_elsewhere(core, &name, base_elsewhere, plate_elsewhere);
-        let cam = &self.cfg.cameras[i];
-        let here = self.arm_pics.get(&name).map(|p| p.0.clone()).filter(|p| p.len() >= camera::AUTO_PICTURES);
-        let here = here.filter(|pics| camera::view_likeness(pics, &current_view) >= camera::SAME_VIEW);
-        let load = |dir: &std::path::Path| {
-            let (pics, aspect, _) = camera::load_pictures(dir).ok()?;
-            (pics.len() >= camera::AUTO_PICTURES && (aspect - cam.aspect).abs() < 0.01).then_some(pics)
+        let Some((pics, from)) = found else {
+            tell_marks_elsewhere(core, &name, base_elsewhere, plate_elsewhere);
+            let text = "It has no earlier pictures of this view, so press Calibrate camera with it on the stream to \
+                        take new ones.";
+            core.log(Level::Warn, format!("Camera “{name}” {what}. {text}"));
+            crate::notify::send("Calibrate the camera again", &format!("Camera “{name}”: {text}"), false);
+            self.arm_tried.insert(name, text.to_owned());
+            return;
         };
-        // The newest saved under its name: those it was last calibrated from, or others that look more like its view
-        // than any other camera's.
-        let others: Vec<&[u8]> =
-            self.cfg.cameras.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, c)| c.thumb.as_slice()).collect();
-        let saved = || {
-            saved_pictures_of(&name).into_iter().find_map(|dir| {
-                let pics = load(&dir)?;
-                let own = camera::view_likeness(&pics, &current_view);
-                let mine = own >= camera::SAME_VIEW && others.iter().all(|t| camera::view_likeness(&pics, t) < own);
-                mine.then_some((pics, dir))
-            })
-        };
-        let (pics, from) = match here {
-            Some(p) => (p, "this time's pictures".to_owned()),
-            None => match saved() {
-                Some((p, dir)) => (p, format!("the pictures saved in {}", dir.display())),
-                None => {
-                    core.log(
-                        Level::Warn,
-                        format!("Camera “{name}” {what}. It has no pictures of this view, so {again}."),
-                    );
-                    crate::notify::send("Calibrate the camera again", &format!("Camera “{name}”: {again}."), false);
-                    return;
-                }
-            },
-        };
+        let from = from.map_or("this time's pictures".to_owned(), |d| format!("the pictures saved in {}", d.display()));
         core.log(Level::Info, format!("Camera “{name}” {what}: working it out again from {from}."));
         self.arm_pics.insert(name.clone(), (pics, 0));
         self.auto_cal = Some(name.clone());
@@ -6350,7 +6368,7 @@ impl App {
     fn start_survey(&mut self, core: &mut Core, i: usize) {
         let cam = &self.cfg.cameras[i];
         let (name, fov) = (cam.name.clone(), cam.fov);
-        let start = cam.surveyed().unwrap_or_else(camera::plate::Survey::camera_1);
+        let Some(start) = cam.surveyed() else { return };
         let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (tx, rx) = channel();
         let (of, at) = (name.clone(), progress.clone());
@@ -6891,6 +6909,8 @@ impl App {
                         Some("No picture from the stream yet.")
                     } else if !core.obs.fresh(clock()) {
                         Some("Waiting for the robot's numbers to be read.")
+                    } else if self.earlier_job.is_some() {
+                        Some("Looking through the earlier pictures…")
                     } else if core.guide.active() || self.run.is_some() || self.arm_job.is_some() {
                         Some("Waiting for the move going on to end.")
                     } else {
@@ -6916,7 +6936,7 @@ impl App {
                         "From earlier pictures"
                     };
                     // This button does not move the arm, so it does not need the stream controller role or plugin.
-                    let earlier_ok = shown.is_some() && frame.w > 0 && core.obs.fresh(clock()) && !core.guide.active() && self.run.is_none() && self.arm_job.is_none();
+                    let earlier_ok = shown.is_some() && frame.w > 0 && core.obs.fresh(clock()) && !core.guide.active() && self.run.is_none() && self.arm_job.is_none() && self.earlier_job.is_none();
                     let earlier = ui
                         .add_enabled(earlier_ok, egui::Button::new(earlier_label))
                         .on_hover_text(
@@ -6931,6 +6951,13 @@ impl App {
                     }
                 }
             });
+            // What came of the last try, where it was asked for and not only in the Log.
+            if self.auto_cal.is_none()
+                && let Some(i) = self.shown_camera(&self.view_thumb)
+                && let Some(t) = self.arm_tried.get(&self.cfg.cameras[i].name)
+            {
+                ui.label(RichText::new(format!("Last try: {t}")).color(MUTED).size(12.0));
+            }
             // The lens of the camera on the stream, which calibrating keeps to: its zoom tells its distance.
             if self.auto_cal.is_none() {
                 match self.shown_camera(&self.view_thumb) {
@@ -7871,6 +7898,30 @@ fn saved_pictures_of(name: &str) -> Vec<std::path::PathBuf> {
     all
 }
 
+/// Enough pictures of the arm in view `view`: `here`, this run's, or else the newest saved in `saved`, that look more like
+/// it than like any of the `others`' views.
+fn earlier_pictures(
+    here: Vec<camera::ArmPicture>,
+    saved: &[std::path::PathBuf],
+    aspect: f64,
+    view: &[u8],
+    others: &[Vec<u8>],
+) -> Option<EarlierPictures> {
+    let own = |pics: &[camera::ArmPicture]| {
+        let like = camera::best_view_likeness(pics, view);
+        pics.len() >= camera::AUTO_PICTURES
+            && like >= camera::SAME_VIEW
+            && others.iter().all(|o| camera::best_view_likeness(pics, o) < like)
+    };
+    if own(&here) {
+        return Some((here, None));
+    }
+    saved.iter().find_map(|dir| {
+        let (pics, shape, _) = camera::load_pictures(dir).ok()?;
+        ((shape - aspect).abs() < 0.01 && own(&pics)).then(|| (pics, Some(dir.clone())))
+    })
+}
+
 /// Keep only the newest few calibrations' pictures.
 fn forget_old_pictures(dir: Option<&std::path::Path>) {
     const KEEP: usize = 5;
@@ -7958,6 +8009,37 @@ mod tests {
         assert_eq!(cam.thumb, other);
 
         assert!(!super::invalidate_fit_if_view_changed(&mut cam, &other));
+    }
+
+    #[test]
+    fn earlier_pictures_are_found_wherever_the_arm_stands_in_them() {
+        use crate::{camera, reader::Frame};
+        // A view (`seed`) with a large yellow arm across it, `at` so far from the left.
+        let (w, h) = (640, 360);
+        let frame = |seed: usize, at: usize| {
+            let bgra = (0..w * h).flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                if (at..at + 130).contains(&x) && y < 300 {
+                    return [24, 186, 222, 255];
+                }
+                let v = (((x / 80 + 1) * (y / 60 + 3) * seed) % 11 * 12) as u8;
+                [v, v, v, 255]
+            });
+            Frame { w, h, bgra: bgra.collect() }
+        };
+        let pictures = |seed: usize| -> Vec<camera::ArmPicture> {
+            (0..6)
+                .map(|i| camera::ArmPicture::new(&frame(seed, i * 90), [0.1 * i as f64; 6]).expect("an arm"))
+                .collect()
+        };
+        let (view, other) = (camera::thumb(&frame(7, 455)), camera::thumb(&frame(5, 200)));
+        let here = pictures(7);
+        assert!(camera::view_likeness(&here, &view) < camera::SAME_VIEW, "the arm makes them differ on average");
+        let find =
+            |pics: Vec<camera::ArmPicture>| super::earlier_pictures(pics, &[], 4.0 / 3.0, &view, &[other.clone()]);
+        assert!(find(here.clone()).is_some_and(|(p, dir)| p.len() == 6 && dir.is_none()));
+        assert!(find(here[1..].to_vec()).is_none(), "too few");
+        assert!(find(pictures(5)).is_none(), "another view");
     }
 
     #[test]

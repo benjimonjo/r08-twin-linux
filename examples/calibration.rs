@@ -11,7 +11,7 @@
 //! report says why they were left out. Each set says how far its camera misses the marks it used. The app's other
 //! steps need the live stream (the flange bolts, local vision) or its camera from before, and are left out.
 //!
-//! With Camera 1's lens, each set is then aimed by the plate the robot stands on, as the app does, starting from the fit
+//! With its camera's usual lens, each set is then aimed by the plate the robot stands on, as the app does, starting from the fit
 //! from the arm alone; that fit is the one drawn and kept when the plate and the arm agree. `--survey` surveys the plate
 //! and the camera's place again from all the sets given, which must differ only by the camera's turn, and prints them;
 //! `--leave-one-out` also surveys without each set in turn, and aims that set by the result.
@@ -200,7 +200,6 @@ fn main() {
     let last: BTreeMap<String, Outcome> =
         std::fs::read(&last_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut now = BTreeMap::new();
-    let known = plate::Survey::camera_1();
     let mut surveyed = Vec::new();
 
     println!("{:<28} {:>4} {:>9} {:>8} {:>6}  camera", "set", "pics", "on yellow", "off", "time");
@@ -220,8 +219,10 @@ fn main() {
         }
         let tried = fit(&pics, aspect, fov.or(saved_fov), &marks);
         let from_arm = tried.fit.clone();
-        let suits = known.suits(fov.or(saved_fov)) && name.ends_with("Camera-1");
-        let aimed = from_arm.as_ref().filter(|_| suits).map(|f| plate::aim(&known, &pics, aspect, &[f], None));
+        let known = known_for(&name).filter(|s| s.suits(fov.or(saved_fov)));
+        let suits = known.is_some() && name.ends_with("Camera-1");
+        let aimed =
+            from_arm.as_ref().zip(known.as_ref()).map(|(f, known)| plate::aim(known, &pics, aspect, &[f], None));
         let tried = match &aimed {
             Some(Ok(a)) if a.good() => camera::ArmTry { fit: Some(a.fit.clone()), ..tried },
             _ => tried,
@@ -281,7 +282,7 @@ fn main() {
         }
     }
     if survey {
-        survey_again(&known, &surveyed, leave_one_out);
+        survey_again(&plate::Survey::camera_1(), &surveyed, leave_one_out);
     }
     let mut kept = last;
     kept.extend(now);
@@ -290,6 +291,11 @@ fn main() {
 }
 
 type Set = (String, Vec<ArmPicture>, f64, Fit);
+
+/// What the app knows of the camera a set is from, by the folder's name.
+fn known_for(name: &str) -> Option<plate::Survey> {
+    plate::Survey::of_camera(name.rsplit_once("Camera-")?.1.parse().ok()?)
+}
 
 /// Survey the plate from these sets, and without each in turn, aiming that one by the plate only.
 fn survey_again(known: &plate::Survey, sets: &[Set], leave_one_out: bool) {
@@ -405,8 +411,9 @@ fn draw_set(pics: &[ArmPicture], fit: &Fit, aspect: f64, marks: &Marks, folder: 
                 dot(&mut img, at, 1, [40, 120, 255]);
             }
         }
-        if fit.plate.is_some() {
-            for pair in plate::Survey::camera_1().outline().windows(2) {
+        let name = folder.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        if let Some(known) = fit.plate.and_then(|_| known_for(&name)) {
+            for pair in known.outline() {
                 for x in (0..=400).filter_map(|i| place(pair[0].lerp(&pair[1], i as f64 / 400.0))) {
                     dot(&mut img, x, 0, [255, 40, 200]);
                 }

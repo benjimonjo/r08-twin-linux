@@ -12,9 +12,11 @@ use nalgebra::{DMatrix, DVector, Rotation3};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
-/// An aim is kept when the plate's edges are within this of where they should be (px of a picture 360 high, median):
-/// right ones came to 0.25-0.4, wrong ones, caught on clutter, to 0.66 and more.
-pub const MOST_PLATE_PX: f64 = 0.5;
+/// An aim is kept when the plate's edges are within this of where they should be (px of a picture 360 high, median).
+/// Camera 1: right ones came to 0.25-0.4, wrong ones, caught on clutter, to 0.66 and more.
+const MOST_PLATE_PX: f64 = 0.5;
+/// Camera 2 looks along the ground from 22 m away, where gravel lies over the edges: right ones came to 0.72-0.82.
+const MOST_PLATE_PX_LEFT: f64 = 0.95;
 /// Likewise the arm's outline: right ones came to 1.7-2.2 px, cameras moved 10 cm or zoomed 3 % to 2.3-6.7.
 pub const MOST_ARM_PX: f64 = 2.6;
 /// How far from where it should be the arm's outline is looked for (px).
@@ -39,16 +41,27 @@ const OVERLAYS: [[f64; 4]; 4] = [
     [8.0 / 640.0, 268.0 / 360.0, 158.0 / 640.0, 350.0 / 360.0],
     [590.0 / 640.0, 340.0 / 360.0, 1.0, 1.0],
 ];
+/// Camera 2's lens as it is zoomed in (degrees high).
+const CAMERA_2_FOV: f64 = 9.5777;
 /// The castings whose outline is compared: the upper arm and the wrist. Covers and hoses hide the others'.
 const OUTLINED: [usize; 2] = [2, 5];
 
 /// The plate and the camera that looks at it, in the base frame: metres, z = 0 on the plate's top.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Survey {
-    /// The edge behind the robot, and the sides left and right in the camera's picture, before the plate's turn.
+    /// The plate's edges, before its turn: behind the robot, and its sides left and right as camera 1 sees them.
     pub x_far: f64,
     pub y_left: f64,
     pub y_right: f64,
+    /// The edge in front of the robot.
+    #[serde(default = "x_near")]
+    pub x_near: f64,
+    /// How high its top is: below the base frame's zero, which is in the robot's foot.
+    #[serde(default)]
+    pub z: f64,
+    /// Which way the camera looks at the plate, so which edges it goes by.
+    #[serde(default)]
+    pub side: Side,
     /// How far the plate is turned against the base (radians).
     pub turn: f64,
     /// Where the camera is.
@@ -58,18 +71,99 @@ pub struct Survey {
     pub bend: f64,
 }
 
+/// Where a camera looks at the plate from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    /// In front of the robot, as camera 1: by the edge behind the robot and both sides.
+    #[default]
+    Front,
+    /// Beside the robot, as camera 2: by the side nearest it, the edge behind the robot and the one in front.
+    Left,
+}
+
+impl Side {
+    fn most_plate_px(self) -> f64 {
+        match self {
+            Self::Front => MOST_PLATE_PX,
+            Self::Left => MOST_PLATE_PX_LEFT,
+        }
+    }
+
+    /// How far round the start the plate is looked for (px). From far away the arm alone already gives the turn to about
+    /// 3 px, and other lines as straight as the plate's lie 10 px from it.
+    fn search(self) -> i32 {
+        match self {
+            Self::Front => 16,
+            Self::Left => 6,
+        }
+    }
+}
+
+fn x_near() -> f64 {
+    1.4167
+}
+
+/// The corners of the steel plate's top in the base frame, in order round it: from both cameras' pictures together. In
+/// camera 1's they are within 3 px (3 cm) of all the edges and corners it sees; camera 2 has the front up to 10 px off.
+pub fn corners() -> [V3; 4] {
+    let s = Survey {
+        x_far: -0.5301,
+        x_near: x_near(),
+        y_left: -1.4149,
+        y_right: 1.3430,
+        turn: -0.0268,
+        z: -0.0911,
+        ..Survey::camera_1()
+    };
+    [(s.x_far, s.y_left), (s.x_near, s.y_left), (s.x_near, s.y_right), (s.x_far, s.y_right)].map(|(x, y)| s.place(x, y))
+}
+
 impl Survey {
-    /// Camera 1 zoomed out, surveyed on 2026-12-17 from five sets of pictures of 11 and 17 December 2026.
+    /// Camera 1 zoomed out, surveyed on 2026-12-17 from six sets of pictures of 11 and 17 December 2026, and from where
+    /// the tip of the longest spike is seen in 36 pictures of three of them. The upper arm alone leaves the camera about
+    /// 8 cm off, with the tool drawn up to 8 px beside the real one at one end of its reach.
     pub fn camera_1() -> Self {
         let focal = focal_of(fov_of_zoom(1.0));
         Self {
-            x_far: -0.2755,
-            y_left: -1.3398,
-            y_right: 1.3116,
-            turn: -0.0176,
-            at: [4.7826, 0.3402, 1.7538],
+            x_far: -0.3240,
+            y_left: -1.3353,
+            y_right: 1.2982,
+            x_near: x_near(),
+            z: 0.0,
+            side: Side::Front,
+            turn: -0.0339,
+            at: [4.7166, 0.2810, 1.7155],
             focal,
             bend: lens_bend(focal),
+        }
+    }
+
+    /// Camera 2 as it is zoomed in, surveyed on 2026-12-17 from one set of 13 pictures, and from where the tip of the
+    /// longest spike is seen in ten of them. These are lines that this camera's picture has, not quite the plate's edges:
+    /// towards the front they lie up to 10 px inside them. Aims by them repeat within 1 px, though, and put the tip where it
+    /// is seen; by the outer edges they slipped by 8 px from one half of the pictures to the other.
+    pub fn camera_2() -> Self {
+        let focal = focal_of(CAMERA_2_FOV);
+        Self {
+            x_far: -0.5283,
+            y_left: -1.4155,
+            y_right: 1.3360,
+            x_near: 1.4068,
+            z: -0.0638,
+            side: Side::Left,
+            turn: 0.0123,
+            at: [7.9572, -20.7118, 4.7304],
+            focal,
+            bend: lens_bend(focal),
+        }
+    }
+
+    /// What the app knows of the stream's camera of this number.
+    pub fn of_camera(number: u32) -> Option<Self> {
+        match number {
+            1 => Some(Self::camera_1()),
+            2 => Some(Self::camera_2()),
+            _ => None,
         }
     }
 
@@ -84,37 +178,57 @@ impl Survey {
 
     fn place(&self, x: f64, y: f64) -> V3 {
         let (s, c) = self.turn.sin_cos();
-        V3::new(c * x - s * y, s * x + c * y, 0.0)
+        V3::new(c * x - s * y, s * x + c * y, self.z)
     }
 
-    /// The far corners, left then right in the picture.
-    pub fn far_corners(&self) -> [V3; 2] {
-        [self.place(self.x_far, self.y_left), self.place(self.x_far, self.y_right)]
+    /// The three edges gone by, each from where to where before the plate's turn: the main one, left to right in the
+    /// picture, and those at its left and right end, from there.
+    fn edges(&self) -> [[[f64; 2]; 2]; 3] {
+        let (far, near, left, right) = (self.x_far, self.x_near, self.y_left, self.y_right);
+        match self.side {
+            Side::Front => {
+                let to = far + SIDE_LENGTH;
+                [[[far, left], [far, right]], [[far, left], [to, left]], [[far, right], [to, right]]]
+            }
+            Side::Left => [[[far, left], [near, left]], [[far, left], [far, right]], [[near, left], [near, right]]],
+        }
     }
 
-    /// The edges used, to draw them: the left side from its near end, the far edge, the right side.
-    pub fn outline(&self) -> [V3; 4] {
-        let near = self.x_far + SIDE_LENGTH;
-        let [left, right] = self.far_corners();
-        [self.place(near, self.y_left), left, right, self.place(near, self.y_right)]
+    /// The ends of the main edge, left then right in the picture.
+    pub fn corners(&self) -> [V3; 2] {
+        self.edges()[0].map(|[x, y]| self.place(x, y))
     }
 
-    /// Spots along the three edges, each with its edge (0 far, 1 left, 2 right) and its place along it.
+    /// The edges gone by, to draw them.
+    pub fn outline(&self) -> [[V3; 2]; 3] {
+        self.edges().map(|e| e.map(|[x, y]| self.place(x, y)))
+    }
+
+    /// Spots along the three edges, each with its edge and how far along it.
     fn spots(&self) -> Vec<(usize, f64)> {
-        let along = |from: f64, to: f64| {
+        let mut out = Vec::new();
+        for (i, [a, b]) in self.edges().into_iter().enumerate() {
+            let long = (b[0] - a[0]).hypot(b[1] - a[1]);
+            // Where it is seen: not under gravel, what lies on the plate, or the robot's base.
+            let (from, to) = match (self.side, i) {
+                (Side::Front, 0) => (0.05, long - 0.05),
+                (Side::Front, _) => (0.05, long),
+                (Side::Left, 0) => (0.05, 0.7 * long),
+                (Side::Left, 1) => (0.05, 0.8),
+                (Side::Left, _) => (0.75, long - 0.05),
+            };
             let n = ((to - from) / SPACING).clamp(0.0, 500.0) as usize;
-            (0..n).map(move |i| from + i as f64 * SPACING)
-        };
-        let far = along(self.y_left + 0.05, self.y_right - 0.05).filter(|y| y.abs() > BEHIND_BASE).map(|y| (0, y));
-        far.chain([1, 2].into_iter().flat_map(|side| along(0.05, SIDE_LENGTH).map(move |d| (side, d)))).collect()
+            let along = (0..n).map(|k| from + k as f64 * SPACING);
+            let hidden = |d: &f64| (self.side, i) == (Side::Front, 0) && (a[1] + d).abs() <= BEHIND_BASE;
+            out.extend(along.filter(|d| !hidden(d)).map(|d| (i, d)));
+        }
+        out
     }
 
     fn spot(&self, (edge, along): (usize, f64)) -> V3 {
-        match edge {
-            0 => self.place(self.x_far, along),
-            1 => self.place(self.x_far + along, self.y_left),
-            _ => self.place(self.x_far + along, self.y_right),
-        }
+        let [a, b] = self.edges()[edge];
+        let t = along / (b[0] - a[0]).hypot(b[1] - a[1]);
+        self.place(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
     }
 
     fn sane(&self) -> bool {
@@ -132,13 +246,15 @@ pub struct Aim {
     pub plate_px: f64,
     pub arm_px: f64,
     pub arm_points: usize,
-    /// Spots found on the far, left and right edge.
+    /// Spots found on the main edge and the two others.
     pub edges: [usize; 3],
+    side: Side,
 }
 
 impl Aim {
     pub fn plate_fits(&self) -> bool {
-        self.plate_px <= MOST_PLATE_PX && self.edges[0].min(self.edges[1].max(self.edges[2])) >= LEAST_ON_TWO
+        self.plate_px <= self.side.most_plate_px()
+            && self.edges[0].min(self.edges[1].max(self.edges[2])) >= LEAST_ON_TWO
     }
 
     pub fn arm_fits(&self) -> bool {
@@ -635,7 +751,7 @@ pub fn aim(
     corners: Option<[[f64; 2]; 2]>,
 ) -> Result<Aim, String> {
     let still = Still::new(pictures).ok_or("The pictures are too small or not all of one size.")?;
-    let far = s.far_corners();
+    let far = s.corners();
     let mut seeds: Vec<(V3, [[f64; 2]; 2])> = Vec::new();
     for g in guesses {
         let turn = turn_by_arm(s, turn_like(s, g, pictures, aspect), pictures, aspect);
@@ -669,8 +785,9 @@ pub fn aim(
         let start = Rotation3::new(turn3(&start, 0));
         let px = s.focal * still.rows as f64 / UNIT_H;
         let wide = still.cols as f64 / (aspect * still.rows as f64);
-        for dx in (-16..=16).step_by(2) {
-            for dy in (-16..=16).step_by(2) {
+        let reach = s.side.search();
+        for dx in (-reach..=reach).step_by(2) {
+            for dy in (-reach..=reach).step_by(2) {
                 for roll in -2..=2 {
                     let nudge = Rotation3::new(V3::y() * (dx as f64 / (px * wide)))
                         * Rotation3::new(V3::x() * (-dy as f64 / px))
@@ -709,7 +826,7 @@ pub fn aim(
         // Those that ended up in the same place count once, as the one that fits best.
         let same = |a: &Aim| Rotation3::new(V3::from(a.fit.turn)).angle_to(&Rotation3::new(turn)) < apart / 2.0;
         let fit = Fit { plate: Some(plate_px), ..fit_of(s, turn) };
-        let aim = Aim { fit, plate_px, arm_px: f64::INFINITY, arm_points: 0, edges };
+        let aim = Aim { fit, plate_px, arm_px: f64::INFINITY, arm_points: 0, edges, side: s.side };
         match aims.iter_mut().find(|a| same(a)) {
             Some(a) if a.plate_px > plate_px => *a = aim,
             Some(_) => {}
@@ -861,6 +978,8 @@ impl Surveyed {
 /// plate is, and the lens, which is kept: the pictures alone would trade it for the distance.
 pub fn survey(start: &Survey, views: &[View], aspect: f64) -> Result<Surveyed, String> {
     const ROUNDS: usize = 18;
+    /// How well the plate is known (m; half as many radians).
+    const PLATE_KNOWN: f64 = 0.02;
     let n = views.len();
     if n == 0 {
         return Err("No pictures to survey the plate from.".into());
@@ -875,7 +994,7 @@ pub fn survey(start: &Survey, views: &[View], aspect: f64) -> Result<Surveyed, S
     // One place for all the cameras, each turned to look at the arm where its own guess saw it.
     let mut turns: Vec<V3> = views.iter().map(|v| turn_like(&s, &v.guess, v.pictures, aspect)).collect();
     let pack = |s: &Survey, turns: &[V3]| {
-        let mut x = vec![s.at[0], s.at[1], s.at[2], s.x_far, s.y_left, s.y_right, s.turn];
+        let mut x = vec![s.at[0], s.at[1], s.at[2], s.x_far, s.y_left, s.y_right, s.turn, s.x_near];
         turns.iter().for_each(|t| x.extend(t.iter()));
         DVector::from_vec(x)
     };
@@ -886,10 +1005,10 @@ pub fn survey(start: &Survey, views: &[View], aspect: f64) -> Result<Surveyed, S
             y_left: x[4],
             y_right: x[5],
             turn: x[6],
-            focal: start.focal,
-            bend: start.bend,
+            x_near: x[7],
+            ..start.clone()
         };
-        (s, (0..n).map(|i| turn3(x, 7 + 3 * i)).collect::<Vec<_>>())
+        (s, (0..n).map(|i| turn3(x, 8 + 3 * i)).collect::<Vec<_>>())
     };
     let mut used = vec![true; n];
     for round in 0..ROUNDS {
@@ -946,12 +1065,14 @@ pub fn survey(start: &Survey, views: &[View], aspect: f64) -> Result<Surveyed, S
                         plate[i].iter().map(|e| 0.7 * soft(e.miss(pixel(&p, s.spot(e.what), aspect, cols, rows)), 1.5)),
                     );
                 }
-                // Loosely where it is thought to be, which only matters until its edges are found.
+                // About where it is known to be: the plate does not move, and left free it drifts together with the camera,
+                // which the tool then shows by several pixels.
                 out.extend([
-                    (s.x_far - start.x_far) / 0.5,
-                    (s.y_left - start.y_left) / 0.5,
-                    (s.y_right - start.y_right) / 0.5,
-                    (s.turn - start.turn) / 0.1,
+                    (s.x_far - start.x_far) / PLATE_KNOWN,
+                    (s.y_left - start.y_left) / PLATE_KNOWN,
+                    (s.y_right - start.y_right) / PLATE_KNOWN,
+                    (s.x_near - start.x_near) / PLATE_KNOWN,
+                    (s.turn - start.turn) / (PLATE_KNOWN / 2.0),
                 ]);
                 out
             },
@@ -1041,16 +1162,15 @@ mod tests {
         let (cols, rows) = (640, 360);
         let mut dice = 12345u32;
         let mut frame = Frame { w: cols, h: rows, bgra: Vec::with_capacity(cols * rows * 4) };
-        let near = s.x_far + 2.2;
         for i in 0..cols * rows {
             dice = dice.wrapping_mul(1664525).wrapping_add(1013904223);
             let noise = (dice >> 24) as f64 / 255.0;
             let (u, v) = (((i % cols) as f64 + 0.5) / cols as f64, ((i / cols) as f64 + 0.5) / rows as f64);
             let (from, dir) = fit.ray([u, v], ASPECT);
-            let hit = from - dir * (from.z / dir.z);
+            let hit = from - dir * ((from.z - s.z) / dir.z);
             let (sin, cos) = s.turn.sin_cos();
             let (x, y) = (cos * hit.x + sin * hit.y, cos * hit.y - sin * hit.x);
-            let on = dir.z < 0.0 && (s.x_far..near).contains(&x) && (s.y_left..s.y_right).contains(&y);
+            let on = dir.z < 0.0 && (s.x_far..s.x_near).contains(&x) && (s.y_left..s.y_right).contains(&y);
             let c = if on { [140.0 + 6.0 * noise, 130.0, 120.0] } else { [30.0 + 110.0 * noise; 3] };
             frame.bgra.extend([c[2] as u8, c[1] as u8, c[0] as u8, 255]);
         }
@@ -1089,12 +1209,44 @@ mod tests {
         assert!(flange_off(&a.fit, &truth) < 1.5, "{:.2} px", flange_off(&a.fit, &truth));
         assert!(super::super::believable(&a.fit));
         // And from its far corners clicked, without any camera.
-        let clicked = s.far_corners().map(|x| {
+        let clicked = s.corners().map(|x| {
             let [u, v] = truth.project(x, ASPECT).expect("in view");
             [u + 5.0 / 640.0, v - 4.0 / 360.0]
         });
         let a = aim(&s, &pictures, ASPECT, &[], Some(clicked)).expect("found");
         assert!(a.good() && flange_off(&a.fit, &truth) < 1.5, "{}", a.describe());
+    }
+
+    #[test]
+    fn the_plate_gives_camera_2s_turn() {
+        let s = Survey::camera_2();
+        let truth = turned(&s, 0.3, 0.2);
+        let pictures: Vec<_> = POSES.iter().map(|q| picture(&s, &truth, *q)).collect();
+        let mut guess = turned(&s, 0.0, 0.0);
+        guess.at[2] += 0.5;
+        let a = aim(&s, &pictures, ASPECT, &[&guess], None).expect("found");
+        assert!(a.good(), "{}", a.describe());
+        // Made-up gravel bleeds about 1 px over the edges, and this camera sees none that would cancel it. The real
+        // survey was made with edges found the same way, so it has that in it.
+        assert!(flange_off(&a.fit, &truth) < 3.0, "{:.2} px", flange_off(&a.fit, &truth));
+        assert!(super::super::believable(&a.fit));
+    }
+
+    /// Both cameras look at the same plate, so what each knows of it must be nearly the same.
+    #[test]
+    fn the_cameras_agree_on_the_plate() {
+        let near = |p: V3| corners().iter().map(|c| (c - p).norm()).fold(f64::INFINITY, f64::min);
+        for p in Survey::camera_2().outline().into_iter().flatten() {
+            assert!(near(p) < 0.1, "{p:?} is {:.3} m from a corner", near(p));
+        }
+        // Camera 1 has the plate level with the base's zero: looking this low, that shows as further forward instead.
+        let top = corners()[0].z;
+        let s = Survey::camera_1();
+        for p in s.corners() {
+            let eye = V3::from(s.at);
+            let on = eye + (p - eye) * ((top - eye.z) / (p.z - eye.z));
+            assert!(near(on) < 0.1, "{on:?} is {:.3} m from a corner", near(on));
+        }
     }
 
     #[test]
@@ -1187,16 +1339,17 @@ mod tests {
         }
     }
 
-    /// On real pictures: R08_SETS is a folder of Camera 1's picture sets, each with its `pictures.json`.
+    /// On real pictures: R08_SETS is a folder of picture sets, each named after its camera, with its `pictures.json`.
     #[test]
     #[ignore = "needs real pictures"]
     fn real_cameras_moved_or_zoomed() {
         let folder = std::env::var("R08_SETS").expect("R08_SETS");
         let mut dirs: Vec<_> = std::fs::read_dir(folder).unwrap().map(|d| d.unwrap().path()).collect();
         dirs.sort();
-        let s = Survey::camera_1();
         let (mut taken, mut tried) = (0, 0);
         for dir in dirs {
+            let second = dir.to_string_lossy().ends_with("Camera-2");
+            let s = if second { Survey::camera_2() } else { Survey::camera_1() };
             let (pictures, aspect, fov) = super::super::load_pictures(&dir).unwrap();
             let guess = super::super::solve_from_pictures(&pictures, aspect, fov, &|_| {}).fit.expect("a first camera");
             let right = aim(&s, &pictures, aspect, &[&guess], None).unwrap();

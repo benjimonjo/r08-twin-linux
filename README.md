@@ -373,25 +373,30 @@ between each press and for the view to settle. It then:
    yellow. When the J6 tool plate's bolts are visible, their known flange positions are also found in the full-resolution
    pictures and used as camera landmarks. If the camera was worked out before, the better of the old and the new is
    kept. This takes a minute or two; the window bar shows how far along it is.
-5. Camera 1, zoomed out, is then aimed by the steel plate the robot stands on, which is surer than the arm alone; see
-   below.
+5. Cameras 1 and 2, zoomed as they usually are, are then aimed by the steel plate the robot stands on, which is surer
+   than the arm alone; see below.
 
-**The plate.** Camera 1 stands still and only turns, and the plate never moves. Where both are was surveyed once from
-five calibrations, so the plate's far edge and sides in the picture give the one thing left: which way the camera looks.
+**The plate.** The stream's cameras stand still and only turn, and the plate never moves. Where they are was surveyed once:
+Camera 1 from six calibrations, Camera 2 from one, and both from where the tool's tip is seen in them. So three edges of the
+plate in the picture give the one thing left: which way the camera looks. Camera 1 goes by the edge behind the robot and
+both sides, Camera 2 by the side nearest it, the edge behind the robot and the one in front.
 The camera from the arm only says where to start, so nothing has to be clicked. The answer is taken when the plate's edges
-are within 0.5 px, and the outline of the upper arm and the wrist within 2.6 px, of where they should be (of a picture 360
-high). The second check matters: a camera that was moved or zoomed can still be turned to fit the plate. If either fails,
-the Log and a notification say so, and the camera from the arm is used, which can be off by much more. A camera aimed by
-the plate is not changed by later pictures of the arm. The other camera has no survey and is worked out from the arm.
+are within 0.5 px (0.95 px for Camera 2, which sees them from 22 m away with gravel over them), and the outline of the upper
+arm and the wrist within 2.6 px, of where they should be (of a picture 360 high). The second check matters: a camera that
+was moved or zoomed can still be turned to fit the plate. If either fails, the Log and a notification say so, and the camera
+from the arm is used, which can be off by much more. A camera aimed by the plate is not changed by later pictures of the arm.
 
-In tests on those five calibrations, aiming each by a survey from the other four put the flange within 2.2 px of where
-all five put it. Of 40 tries with the camera's place 10 or 30 cm off or its zoom 3 or 10 % off, 39 were refused; the one
-taken was 10 cm off.
+On those calibrations Camera 1 draws the tool's tip within about 3.5 px of the real one, and Camera 2 within about 5 px (1.3 px in most
+pictures), where the arm alone left it 10 px off or more. Of 40 tries with Camera 1's place 10 or 30 cm off or its zoom 3 or 10 % off, 38 were refused; the two taken were 10 cm off.
+Camera 2 was tried on only one good calibration, looking one way, and is too far away to tell: places 30 cm off and a zoom 3 % off were taken, and only a zoom 10 % off was refused.
 
-If the camera itself is moved, every calibration says that the plate fits but the arm does not. Press **Calibrate camera**
-three times, then **Survey the plate again** under the camera: the plate and the camera's place are worked out from the
-newest three to five saved calibrations, which takes a few minutes. It is only taken when the plate and the arm agree in
-all of them; if not, calibrate once more and try again. The × next to it goes back to the app's own survey.
+After a calibration of Camera 1, when three or more are saved, the app surveys the plate and the camera's place again from
+them, which takes a few minutes. It is only taken when the plate and the arm agree in all of them. It uses the plate and the
+arm's outline, not the tool's tip, and moved the arm's end by up to 3 px in tests. The × under the camera goes back to the
+app's own survey. Camera 2 always goes by the app's own: from that far away a new one can be a metre off with nothing showing it.
+
+The 3D view shows the plate under the robot, where both cameras' pictures together have it: 2.76 m wide, 1.95 m deep, and 9 cm
+below the base's zero. That agrees with the edges Camera 1 sees to about 3 cm. Its thickness is a guess.
 
 The marked number-table and status-banner regions are excluded from the calibration pictures, including the local vision
 model's input, flange-bolt detection and later refits from saved pictures.
@@ -415,7 +420,7 @@ out from, and a developer can work it out again from them with the ignored test 
 calibration changes against saved pictures, run `cargo run --release --example calibration` before and after: it prints
 how much of the arm lands on yellow, whether saved marks match each picture set's view, and how the camera differs from
 the previous run. It draws the model on each picture in `target/calibration-bench`. With `--leave-one-out` it also surveys
-the plate from all the sets, and from all but each in turn.
+the plate from all of Camera 1's sets, and from all but each in turn.
 
 **From earlier pictures**, next to **Calibrate camera**, works the camera on the stream out again from pictures taken
 before, without moving the arm: those taken since the app was opened, if there are 6, or else the newest saved ones of

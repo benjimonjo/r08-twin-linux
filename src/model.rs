@@ -261,6 +261,14 @@ pub fn object_mesh(o: &Object, selected: bool, out: &mut Vec<Vertex>) {
     }
 }
 
+/// The steel plate the robot stands on, where the cameras' pictures have it, in the base frame.
+pub fn steel_plate() -> Vec<Vertex> {
+    let top = crate::camera::plate::corners();
+    let mut out = Vec::new();
+    prism(&mut out, top, top.map(|v| v - V3::z() * INCH), [122, 112, 96]);
+    out
+}
+
 /// Ground grid as pairs of line ends.
 pub fn floor_lines() -> Vec<Vertex> {
     let (extent, n) = (6.0f32, 12);

@@ -16,7 +16,7 @@ pub struct Scene {
     pub axes: bool,
     /// Where the robot can reach, as a wireframe.
     pub reach: bool,
-    /// Over a camera's picture: no floor, and the robot, objects and tarp see-through in one colour.
+    /// Over a camera's picture: no floor or steel plate, and the robot, objects and tarp see-through in one colour.
     pub see_through: bool,
     /// How opaque the twin is over a camera's picture, 0 to 0.95 (1 would draw it in its own colours).
     pub twin_alpha: f32,
@@ -64,6 +64,7 @@ pub struct Renderer {
     program: glow::Program,
     links: Vec<Mesh>,
     floor: Mesh,
+    plate: Mesh,
     axes: Mesh,
     /// Made the first time it is shown: working it out takes a moment.
     reach: Option<Mesh>,
@@ -113,6 +114,7 @@ impl Renderer {
                 program,
                 links: model::robot_parts().iter().map(|p| upload(gl, p)).collect::<Result<_, _>>()?,
                 floor: upload(gl, &model::floor_lines())?,
+                plate: upload(gl, &model::steel_plate())?,
                 axes: upload(gl, &model::axis_lines())?,
                 reach: None,
                 objects: upload(gl, &[])?,
@@ -165,6 +167,10 @@ impl Renderer {
             }
 
             gl.uniform_1_f32(at("lit").as_ref(), 1.0);
+            if !scene.see_through {
+                set_model(&Matrix4::identity());
+                draw(&self.plate, glow::TRIANGLES);
+            }
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.objects.vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&scene.objects), glow::STREAM_DRAW);
             self.objects.len = scene.objects.len() as i32;

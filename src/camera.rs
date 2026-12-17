@@ -239,20 +239,17 @@ impl Camera {
         }
     }
 
-    /// Whether it is the stream's camera 1, whose plate the app knows.
-    fn is_first(&self) -> bool {
-        match self.number {
-            Some(n) => n == 1,
-            None => {
-                let name: String = self.name.chars().filter(|c| c.is_alphanumeric()).collect();
-                name.eq_ignore_ascii_case("camera1")
-            }
-        }
+    /// Which of the stream's cameras it is: by the number the panel showed, or else by its name.
+    fn which(&self) -> Option<u32> {
+        self.number.or_else(|| {
+            let name: String = self.name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+            name.strip_prefix("camera")?.parse().ok()
+        })
     }
 
     /// The plate as surveyed for this camera, here or by the app's makers, when that was with its lens.
     pub fn surveyed(&self) -> Option<plate::Survey> {
-        let own = self.survey.clone().or_else(|| self.is_first().then(plate::Survey::camera_1));
+        let own = self.survey.clone().or_else(|| self.which().and_then(plate::Survey::of_camera));
         own.filter(|s| s.suits(self.fov))
     }
 
@@ -2345,6 +2342,12 @@ pub fn view_likeness(pictures: &[ArmPicture], view: &[u8]) -> f64 {
         })
         .sum();
     if pictures.is_empty() { -1.0 } else { sum / pictures.len() as f64 }
+}
+
+/// Likewise, but by the one picture most like the view. The arm stands elsewhere in each picture and, near and large, makes
+/// the others of the very same view look different; one with the arm about where it is in `view` tells.
+pub fn best_view_likeness(pictures: &[ArmPicture], view: &[u8]) -> f64 {
+    pictures.iter().map(|p| view_likeness(std::slice::from_ref(p), view)).fold(-1.0, f64::max)
 }
 
 /// Whether two saved camera views are alike enough to share image-coordinate marks.
