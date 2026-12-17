@@ -289,10 +289,11 @@ impl Core {
         let tool = self.tool_whole_until.is_some_and(|t| Instant::now() < t);
         let whole = self.whole_picture || tool || s.table.is_none();
         let parts = s.table.iter().chain(&s.banner);
+        let fps = if whole { self.settings.ocr_fps.max(self.settings.camera_fps) } else { self.settings.ocr_fps };
         let watch = Watch {
             stream: s.key.clone(),
             // The whole picture comes uncompressed, about 3.7 MB at 720p, and is copied out inside Discord.
-            fps: self.settings.ocr_fps.clamp(1.0, if whole { WHOLE_FPS } else { 30.0 }),
+            fps: fps.clamp(1.0, if whole { WHOLE_FPS } else { 30.0 }),
             size: s.size,
             regions: parts
                 .filter(|_| !whole)
@@ -1263,6 +1264,16 @@ mod tests {
         ));
 
         assert_eq!(core.watch().expect("Discord stream is watched").0.fps, 30.0);
+    }
+
+    #[test]
+    fn whole_picture_watch_uses_the_higher_camera_or_ocr_rate() {
+        let mut core = Core::new(Settings { camera_fps: 24.0, ocr_fps: 10.0, ..Settings::default() }, 3);
+        core.whole_picture = true;
+        let (_, feed) = Capture::discord();
+        core.discord = Some((crate::config::DiscordStream::default(), feed));
+
+        assert_eq!(core.watch().expect("Discord stream is watched").0.fps, 24.0);
     }
 
     #[test]

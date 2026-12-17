@@ -134,10 +134,21 @@ impl Config {
 
     /// A config as `save` writes it, brought up to date.
     pub fn from_json(data: &[u8]) -> Result<Self> {
-        let mut c: Self = serde_json::from_slice(data)?;
+        let mut value: Value = serde_json::from_slice(data)?;
+        if let Some(settings) = value.get_mut("settings").and_then(Value::as_object_mut)
+            && !settings.contains_key("camera_fps")
+        {
+            let fps =
+                settings.get("ocr_fps").and_then(Value::as_f64).unwrap_or(crate::common::Settings::default().ocr_fps);
+            settings.insert("camera_fps".into(), Value::from(fps));
+        }
+        let mut c: Self = serde_json::from_value(value)?;
         c.pad.upgrade();
         c.level = c.level.min(crate::common::STEP_LEVELS.len() - 1);
         // A fit made better by the arm's pictures is kept; one worked out in an older way is worked out again.
+        for cam in &mut c.cameras {
+            cam.aspect = crate::camera::upgraded_aspect(cam.aspect);
+        }
         c.cameras.iter_mut().filter(|c| c.stale()).for_each(Camera::refit);
         Ok(c)
     }
@@ -173,8 +184,10 @@ impl Config {
             }
         }
         let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        let mut settings: Settings = serde_json::from_value(settings)?;
+        settings.camera_fps = settings.ocr_fps;
         Ok(Self {
-            settings: serde_json::from_value(settings)?,
+            settings,
             setup_wizard_done: false,
             table: serde_json::from_value(v["region"].clone()).ok(),
             banner: serde_json::from_value(v["status"].clone()).ok(),
@@ -224,6 +237,12 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_camera_fps_defaults_to_the_saved_ocr_fps() {
+        let config = Config::from_json(br#"{"settings":{"ocr_fps":24}}"#).unwrap();
+        assert_eq!(config.settings.camera_fps, 24.0);
+    }
+
+    #[test]
     fn imports_python_config_and_round_trips() {
         let dir = std::env::temp_dir().join(format!("r08-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -237,7 +256,7 @@ mod tests {
         )
         .unwrap();
         let mut c = Config::import_python(&old).unwrap();
-        assert_eq!((c.settings.settle, c.settings.ocr_fps, c.level), (1.5, 10.0, 4));
+        assert_eq!((c.settings.settle, c.settings.ocr_fps, c.settings.camera_fps, c.level), (1.5, 10.0, 10.0, 4));
         assert_eq!(c.settings.ai_model, Settings::default().ai_model);
         assert_eq!(c.table.unwrap().width, 289);
         assert_eq!((c.banner, c.waypoints.len()), (None, 1));

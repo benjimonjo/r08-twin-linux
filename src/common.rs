@@ -143,6 +143,8 @@ pub struct Settings {
     pub ignore_step_error: bool,
     /// Does the panel's Step+ make the step bigger?
     pub step_plus_larger: bool,
+    /// Camera preview refresh and whole-picture stream request rate, capped by the source at 30 FPS.
+    pub camera_fps: f64,
     pub ocr_fps: f64,
     /// Maximum speed of the drawn arm (deg/s).
     pub viz_deg_s: f64,
@@ -203,6 +205,7 @@ impl Default for Settings {
             vote_on_go: false,
             warn_controllers: true,
             step_plus_larger: true,
+            camera_fps: 15.0,
             ocr_fps: 15.0,
             viz_deg_s: 25.0,
             pose_smoothing: 0.28,
@@ -240,6 +243,7 @@ mod tests {
     #[test]
     fn camera_calibration_uses_the_normal_fit_by_default() {
         assert!(!Settings::default().camera_ai_calibration);
+        assert_eq!(Settings::default().camera_fps, Settings::default().ocr_fps);
         let old_settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(!old_settings.camera_ai_calibration);
 
