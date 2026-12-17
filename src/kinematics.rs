@@ -10,10 +10,10 @@ pub type Joints = [f64; 6];
 type V3 = Vector3<f64>;
 
 /// Tool spikes in the tool's own frame: (length from the flange face, offset along the row), inches. The tip spike is
-/// the robot controller's tool: 0.38 m out and 0.025 m to the side.
+/// the longest one at 10.8" with a side offset: the actual origin point for the arm.
 pub const SPIKES_IN: [(f64, f64); 3] = [(10.8, 0.025 / INCH), (7.2, 0.0), (0.38 / INCH, -0.025 / INCH)];
-/// The panel's X/Y/Z is the tip of this spike.
-pub const TCP_SPIKE: usize = 2;
+/// The panel's X/Y/Z is the tip of this spike: the longest one.
+pub const TCP_SPIKE: usize = 0;
 
 /// Joints that may be unwound by whole turns (J4 and J6).
 const UNWRAP_JOINTS: [usize; 2] = [3, 5];
