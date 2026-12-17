@@ -1030,6 +1030,10 @@ impl Core {
                     Event::PressResult { button, error }
                 });
             }
+            BridgeEvent::Snapshot { channel, image } => {
+                // For now just log that we received it. The calibration UI will use this later.
+                self.log(Level::Info, format!("Received snapshot for channel {channel} ({} bytes)", image.len()));
+            }
         }
     }
 

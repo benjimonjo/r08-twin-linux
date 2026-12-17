@@ -5273,6 +5273,21 @@ impl App {
             }
             if auto {
                 self.auto_cal = None;
+                // After a calibration that saved its pictures, survey the plate automatically if enough sets exist.
+                let ci = self.cfg.cameras.iter().position(|c| &c.name == name);
+                if let Some(ci) = ci
+                    && self.survey_job.is_none()
+                    && self.arm_job.is_none()
+                {
+                    let cam = &self.cfg.cameras[ci];
+                    let sets = saved_pictures_of(&cam.name)
+                        .into_iter()
+                        .filter(|dir| camera::load_pictures(dir).is_ok())
+                        .count();
+                    if sets >= camera::plate::LEAST_VIEWS {
+                        self.start_survey(core, ci);
+                    }
+                }
             }
             self.arm_job = None;
         }
@@ -6382,8 +6397,8 @@ impl App {
         }
     }
 
-    /// For a camera whose plate is known: how it was aimed, and surveying the plate again.
-    fn plate_ui(&mut self, ui: &mut Ui, core: &mut Core, i: usize) {
+    /// For a camera whose plate is known: how it was aimed, and whether to forget the survey.
+    fn plate_ui(&mut self, ui: &mut Ui, _core: &mut Core, i: usize) {
         let cam = &self.cfg.cameras[i];
         if cam.surveyed().is_none() {
             return;
@@ -6403,12 +6418,6 @@ impl App {
                 ui.spinner();
                 ui.label(RichText::new(format!("Surveying for “{name}”, {:.0}%", at * 100.0)).color(MUTED).size(12.0));
                 return;
-            }
-            let busy = self.arm_job.is_some() || self.auto_cal.is_some();
-            let hint = "Only after the camera itself was moved, not just turned. Calibrate it three times first; the plate \
-                        and the camera's place are then worked out again from those.";
-            if ui.add_enabled(!busy, egui::Button::new("Survey the plate again")).on_hover_text(hint).clicked() {
-                self.start_survey(core, i);
             }
             if own && icon_button(ui, "×", "Forget this survey, and use the app's own").clicked() {
                 self.cfg.cameras[i].survey = None;

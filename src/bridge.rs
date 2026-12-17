@@ -10,6 +10,7 @@ use crate::chat;
 use crate::common::STEP_LEVELS;
 use crate::panel;
 use anyhow::{Context, Result};
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -96,6 +97,11 @@ pub enum BridgeEvent {
     VoteResult(Option<String>),
     /// The answer to [`Bridge::say`]: `None` if it was sent.
     SayResult(Option<String>),
+    /// A full uncropped frame of a stream, the answer to [`Bridge::snapshot`].
+    Snapshot {
+        channel: String,
+        image: Vec<u8>,
+    },
 }
 
 /// The Sunbird plugin, which asks over HTTP for what the app has for it.
@@ -205,6 +211,13 @@ impl Bridge {
         if let Some(tx) = &self.link.lock().unwrap().to_plugin {
             let _ = tx.send(json!({"type": "highlight", "custom_id": button.and_then(panel::id_of)}));
         }
+    }
+
+    /// Ask the plugin for a full uncropped frame of a stream. Returns when the snapshot arrives via BridgeEvent.
+    pub fn snapshot(&self, channel: &str) -> Result<(), &'static str> {
+        let link = self.link.lock().unwrap();
+        let tx = link.to_plugin.as_ref().ok_or("the Discord plugin is not connected")?;
+        tx.send(json!({"type": "snapshot", "channel_id": channel})).map_err(|_| "the Discord plugin is not connected")
     }
 }
 
@@ -571,6 +584,16 @@ fn parse(v: &Value, link: &mut Link) -> Option<BridgeEvent> {
         "press_result" => {
             let button = link.pending.remove(&v["id"].as_u64()?)?;
             Some(BridgeEvent::PressResult { button, error: v["error"].as_str().map(str::to_owned) })
+        }
+        "snapshot" => {
+            let channel = v["channel_id"].as_str()?.to_owned();
+            // The image is sent as base64 in the JSON message.
+            if let Some(data) = v["image"].as_str()
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+            {
+                return Some(BridgeEvent::Snapshot { channel, image: bytes });
+            }
+            None
         }
         _ => None,
     }
