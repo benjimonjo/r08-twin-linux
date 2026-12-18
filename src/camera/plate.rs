@@ -103,16 +103,18 @@ fn x_near() -> f64 {
     1.4167
 }
 
-/// The corners of the steel plate's top in the base frame, in order round it: from both cameras' pictures together. In
-/// camera 1's they are within 3 px (3 cm) of all the edges and corners it sees; camera 2 has the front up to 10 px off.
+/// The corners of the steel plate's top in the base frame, in order round it. The robot is bolted straight to it, so it is
+/// at the base's underside, z = 0; its edges are where both cameras' pictures together then have them. In camera 1's they
+/// are within 2 px of the edges it sees, in camera 2's within 9 px (of 360 high). Left free, the height came out 9 cm
+/// lower: looking this low, the pictures hardly tell the plate's height from where its edges are.
 pub fn corners() -> [V3; 4] {
     let s = Survey {
-        x_far: -0.5301,
-        x_near: x_near(),
-        y_left: -1.4149,
-        y_right: 1.3430,
-        turn: -0.0268,
-        z: -0.0911,
+        x_far: -0.3743,
+        x_near: 1.5660,
+        y_left: -1.3415,
+        y_right: 1.2956,
+        turn: -0.0307,
+        z: 0.0,
         ..Survey::camera_1()
     };
     [(s.x_far, s.y_left), (s.x_near, s.y_left), (s.x_near, s.y_right), (s.x_far, s.y_right)].map(|(x, y)| s.place(x, y))
@@ -1353,20 +1355,23 @@ mod tests {
         assert!(super::super::believable(&a.fit));
     }
 
-    /// Both cameras look at the same plate, so what each knows of it must be nearly the same.
+    /// The robot is bolted to the plate, so the plate drawn is right under its base, and what each camera knows of the
+    /// plate must lie about on it in that camera's picture.
     #[test]
-    fn the_cameras_agree_on_the_plate() {
-        let near = |p: V3| corners().iter().map(|c| (c - p).norm()).fold(f64::INFINITY, f64::min);
-        for p in Survey::camera_2().outline().into_iter().flatten() {
-            assert!(near(p) < 0.1, "{p:?} is {:.3} m from a corner", near(p));
-        }
-        // Camera 1 has the plate level with the base's zero: looking this low, that shows as further forward instead.
-        let top = corners()[0].z;
-        let s = Survey::camera_1();
-        for p in s.corners() {
+    fn the_plate_is_under_the_base_where_the_cameras_have_it() {
+        let drawn = corners();
+        assert!(drawn.iter().all(|c| c.z == 0.0), "{drawn:?}");
+        for (s, most) in [(Survey::camera_1(), 3.0), (Survey::camera_2(), 9.0)] {
             let eye = V3::from(s.at);
-            let on = eye + (p - eye) * ((top - eye.z) / (p.z - eye.z));
-            assert!(near(on) < 0.1, "{on:?} is {:.3} m from a corner", near(on));
+            // The middle of each edge the camera goes by, against the nearest drawn edge, as they look from there.
+            for [a, b] in s.outline() {
+                let to = ((a + b) / 2.0 - eye).normalize();
+                let angle = (0..4)
+                    .map(|i| (drawn[i] - eye).cross(&(drawn[(i + 1) % 4] - eye)).normalize().dot(&to).abs().asin())
+                    .fold(f64::INFINITY, f64::min);
+                let off = angle * s.focal * 360.0 / super::super::UNIT_H;
+                assert!(off < most, "{:?}: the edge {a:?} to {b:?} is {off:.1} px off", s.side);
+            }
         }
     }
 

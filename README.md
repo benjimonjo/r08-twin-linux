@@ -398,8 +398,8 @@ them, which takes a few minutes. It is only taken when the plate and the arm agr
 arm's outline, not the tool's tip, and moved the arm's end by up to 3 px in tests. The × under the camera goes back to the
 app's own survey. Camera 2 always goes by the app's own: from that far away a new one can be a metre off with nothing showing it.
 
-The 3D view shows the plate under the robot, where both cameras' pictures together have it: 2.76 m wide, 1.95 m deep, and 9 cm
-below the base's zero. That agrees with the edges Camera 1 sees to about 3 cm. Its thickness is a guess.
+The 3D view shows the plate right under the robot's base, which is bolted to it: 2.64 m wide and 1.94 m deep, with its edges
+where both cameras' pictures together have them. That is within 2 pixels of the edges Camera 1 sees. Its thickness is a guess.
 
 The marked number-table and status-banner regions are excluded from the calibration pictures, including the local vision
 model's input, flange-bolt detection and later refits from saved pictures.

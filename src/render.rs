@@ -358,8 +358,8 @@ impl Renderer {
 
             if !scene.see_through {
                 gl.uniform_1_f32(at("lit").as_ref(), 0.0);
-                // Under the ground when a picture is laid on that: the grid shows where the camera does not see.
-                let down = if projecting { model::GROUND - 0.005 } else { 0.0 };
+                // Just under the ground: with a picture laid on that, the grid shows where the camera does not see.
+                let down = model::GROUND - 0.005;
                 set_model(&Matrix4::new_translation(&nalgebra::Vector3::new(0.0, 0.0, down)));
                 draw(&self.floor, glow::LINES);
                 set_model(&Matrix4::identity());

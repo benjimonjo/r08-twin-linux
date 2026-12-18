@@ -261,7 +261,7 @@ pub fn object_mesh(o: &Object, selected: bool, out: &mut Vec<Vertex>) {
     }
 }
 
-/// The steel plate the robot stands on, where the cameras' pictures have it, in the base frame.
+/// The steel plate the robot is bolted to, its top at the base's underside, in the base frame.
 pub fn steel_plate() -> Vec<Vertex> {
     let top = crate::camera::plate::corners();
     let mut out = Vec::new();
@@ -270,7 +270,7 @@ pub fn steel_plate() -> Vec<Vertex> {
 }
 
 /// How high the ground round the plate is, in the base frame (m): at the plate's underside.
-pub const GROUND: f64 = -0.117;
+pub const GROUND: f64 = -INCH;
 
 /// The ground a camera's picture is laid on: as far as the grid goes.
 pub fn ground() -> Vec<Vertex> {
