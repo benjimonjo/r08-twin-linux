@@ -7337,8 +7337,8 @@ impl App {
         now: f64,
     ) {
         egui::Panel::right("side")
-            .exact_size(430.0)
-            .resizable(false)
+            .default_size(430.0)
+            .resizable(true)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(12))
             .show(ui, |ui| {
                 let fresh = core.obs.fresh(now);
