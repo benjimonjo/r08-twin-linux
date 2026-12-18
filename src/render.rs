@@ -86,7 +86,6 @@ struct Mesh {
 /// Textured mesh for camera projection (position + UV coordinates)
 struct TexturedMesh {
     vao: glow::VertexArray,
-    vbo: glow::Buffer,
     len: i32,
 }
 
@@ -105,6 +104,7 @@ pub struct Renderer {
     /// Camera projection mesh (will be created when texture is available)
     projection_mesh: Option<TexturedMesh>,
     camera_texture: Option<glow::Texture>,
+    overlay_quad: Option<TexturedMesh>,
 }
 
 fn bytes(v: &[Vertex]) -> &[u8] {
@@ -174,7 +174,47 @@ impl Renderer {
                 sheet_version: None,
                 projection_mesh: None,
                 camera_texture: None,
+                overlay_quad: None,
             })
+        }
+    }
+
+    /// Create a fullscreen quad for overlay mode (draws camera image as background)
+    pub fn create_overlay_quad(&mut self, gl: &glow::Context) -> Result<(), String> {
+        unsafe {
+            // Fullscreen quad in clip space (-1 to 1), with UV coordinates
+            // Format: [x, y, z, u, v] per vertex = 5 floats = 20 bytes per vertex
+            let vertices: Vec<f32> = vec![
+                // Position (x, y, z) and UV (u, v)
+                -1.0, -1.0, 0.0, 0.0, 1.0, // Bottom left
+                1.0, -1.0, 0.0, 1.0, 1.0, // Bottom right
+                1.0, 1.0, 0.0, 1.0, 0.0, // Top right
+                -1.0, 1.0, 0.0, 0.0, 0.0, // Top left
+            ];
+
+            let vao = gl.create_vertex_array()?;
+            gl.bind_vertex_array(Some(vao));
+
+            let vbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+
+            // Convert f32 slice to u8 bytes (already in unsafe block)
+            let byte_slice: &[u8] = std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), vertices.len() * 4);
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, byte_slice, glow::STATIC_DRAW);
+
+            // Position attribute (location 0): 3 floats starting at offset 0
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
+
+            // UV attribute (location 1): 2 floats starting at offset 12
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 12);
+
+            gl.bind_vertex_array(None);
+
+            // Store as TexturedMesh since we're using textured program
+            self.overlay_quad = Some(TexturedMesh { vao, len: 6 });
+            Ok(())
         }
     }
 
@@ -197,15 +237,16 @@ impl Renderer {
             let v2 = cam_pos + ahead * size + right * (size / 2.0) + down * (size / 2.0);
             let v3 = cam_pos + ahead * size - right * (size / 2.0) + down * (size / 2.0);
 
-            // Vertices with UV coordinates: [x, y, z, u, v]
-            let vertices: Vec<[f32; 5]> = vec![
+            // Corners with UV coordinates: [x, y, z, u, v]
+            let corners: [[f32; 5]; 4] = [
                 [v0.x as f32, v0.y as f32, v0.z as f32, 0.0, 0.0], // bottom-left
                 [v1.x as f32, v1.y as f32, v1.z as f32, 1.0, 0.0], // bottom-right
                 [v2.x as f32, v2.y as f32, v2.z as f32, 1.0, 1.0], // top-right
                 [v3.x as f32, v3.y as f32, v3.z as f32, 0.0, 1.0], // top-left
             ];
 
-            let indices: [u16; 6] = [0, 1, 2, 2, 3, 0]; // Two triangles
+            // Two triangles, as draw_arrays takes them: the shared corners twice.
+            let vertices = [0, 1, 2, 2, 3, 0].map(|i: usize| corners[i]);
 
             let (vao, vbo) = (gl.create_vertex_array()?, gl.create_buffer()?);
             gl.bind_vertex_array(Some(vao));
@@ -225,7 +266,7 @@ impl Renderer {
 
             gl.bind_vertex_array(None);
 
-            self.projection_mesh = Some(TexturedMesh { vao, vbo, len: 6 });
+            self.projection_mesh = Some(TexturedMesh { vao, len: vertices.len() as i32 });
             Ok(())
         }
     }
@@ -265,6 +306,40 @@ impl Renderer {
     /// Draw into the current viewport. egui restores its own OpenGL state afterwards.
     pub fn paint(&mut self, gl: &glow::Context, scene: &Scene) {
         unsafe {
+            // Draw camera overlay background first (before closures that borrow self)
+            if scene.see_through && scene.camera_frame.is_some() {
+                if let Some((w, h, rgba_data)) = &scene.camera_frame {
+                    let _ = self.upload_camera_texture(gl, *w, *h, rgba_data);
+
+                    // Create overlay quad if needed
+                    if self.overlay_quad.is_none() {
+                        let _ = self.create_overlay_quad(gl);
+                    }
+
+                    // Draw fullscreen textured quad with camera image
+                    if let (Some(mesh), Some(texture)) = (&self.overlay_quad, self.camera_texture) {
+                        gl.use_program(Some(self.textured_program));
+
+                        // Disable depth test and culling for overlay background
+                        gl.disable(glow::DEPTH_TEST);
+                        gl.disable(glow::CULL_FACE);
+
+                        // No transformation - draw in clip space
+                        let identity: nalgebra::Matrix4<f64> = nalgebra::Matrix4::identity();
+                        let mvp_at = gl.get_uniform_location(self.textured_program, "mvp");
+                        gl.uniform_matrix_4_f32_slice(mvp_at.as_ref(), false, identity.cast::<f32>().as_slice());
+
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        gl.bind_vertex_array(Some(mesh.vao));
+                        gl.draw_arrays(glow::TRIANGLES, 0, mesh.len);
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+
+                        // Re-enable depth test for twin rendering
+                        gl.enable(glow::DEPTH_TEST);
+                    }
+                }
+            }
+
             let at = |n: &str| gl.get_uniform_location(self.program, n);
             let model_at = at("model");
             let set_model = |m: &Matrix4<f64>| {
