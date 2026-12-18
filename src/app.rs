@@ -3091,6 +3091,31 @@ impl App {
             }
         });
 
+        card(ui, "Automatic detection", |ui| {
+            ui.label("Detect objects in the current camera view automatically.");
+
+            let cam_idx = self.panel_cam.unwrap_or(0);
+            if cam_idx >= self.cfg.cameras.len() as u32 {
+                ui.colored_label(MUTED, "Select a camera view first.");
+                return;
+            }
+
+            let cam = &self.cfg.cameras[cam_idx as usize];
+            if cam.fit.is_none() {
+                ui.colored_label(RED, "This camera is not calibrated yet.");
+                return;
+            }
+
+            ui.horizontal(|ui| {
+                if ui.button("Detect objects in this view").clicked() {
+                    // TODO: Get current frame and run detection
+                    self.map_error = "Detection not yet implemented - needs frame access".into();
+                }
+            });
+
+            ui.colored_label(MUTED, "Uses computer vision to find plates and pipes automatically.");
+        });
+
         card(ui, "Mapped objects", |ui| {
             if self.cfg.objects.is_empty() {
                 ui.colored_label(MUTED, "Touch an object with the tool tip to add it to the 3D view.");
