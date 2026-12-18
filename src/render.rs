@@ -307,7 +307,8 @@ impl Renderer {
     pub fn paint(&mut self, gl: &glow::Context, scene: &Scene) {
         unsafe {
             // Draw camera overlay background first (before closures that borrow self)
-            if scene.see_through && scene.camera_frame.is_some() {
+            // Only in overlay mode: see_through is true and camera_projection is None
+            if scene.see_through && scene.camera_projection.is_none() && scene.camera_frame.is_some() {
                 if let Some((w, h, rgba_data)) = &scene.camera_frame {
                     let _ = self.upload_camera_texture(gl, *w, *h, rgba_data);
 
@@ -324,12 +325,17 @@ impl Renderer {
                         gl.disable(glow::DEPTH_TEST);
                         gl.disable(glow::CULL_FACE);
 
-                        // No transformation - draw in clip space
+                        // Set up MVP matrix (identity for fullscreen quad in clip space)
                         let identity: nalgebra::Matrix4<f64> = nalgebra::Matrix4::identity();
                         let mvp_at = gl.get_uniform_location(self.textured_program, "mvp");
                         gl.uniform_matrix_4_f32_slice(mvp_at.as_ref(), false, identity.cast::<f32>().as_slice());
 
+                        // Bind texture and set texture unit
+                        let tex_at = gl.get_uniform_location(self.textured_program, "texture_unit");
+                        gl.active_texture(glow::TEXTURE0);
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        gl.uniform_1_i32(tex_at.as_ref(), 0);
+
                         gl.bind_vertex_array(Some(mesh.vao));
                         gl.draw_arrays(glow::TRIANGLES, 0, mesh.len);
                         gl.bind_texture(glow::TEXTURE_2D, None);
