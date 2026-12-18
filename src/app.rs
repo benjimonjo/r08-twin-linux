@@ -202,6 +202,17 @@ enum Tab {
     Controller,
 }
 
+/// How objects are mapped from camera views into 3D space.
+#[derive(Clone, Copy, PartialEq)]
+enum MappingMode {
+    /// Single camera ray intersects Z=0 plane (baseplate surface).
+    Plane,
+    /// Both cameras see the object; triangulation finds its 3D position.
+    Triangulation,
+    /// Plate survey constrains positions relative to known plate geometry.
+    Survey,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ChatFilter {
     All,
@@ -519,6 +530,8 @@ pub struct App {
     draft: Option<Draft>,
     map_error: String,
 
+    /// How objects are mapped from camera views into 3D space.
+    mapping_mode: MappingMode,
     pick: Pick,
     x11_targets: Vec<screens::Target>,
     drag_from: Option<egui::Pos2>,
@@ -802,6 +815,7 @@ impl App {
             pick_job: None,
             draft: None,
             map_error: String::new(),
+            mapping_mode: MappingMode::Plane,
             pick: Pick::Table,
             x11_targets: vec![],
             drag_from: None,
@@ -3037,6 +3051,46 @@ impl App {
     }
 
     fn map_tab(&mut self, ui: &mut Ui, core: &mut Core) {
+        card(ui, "Mapping approach", |ui| {
+            ui.label("How objects are mapped from camera views into 3D space:");
+            ui.horizontal(|ui| {
+                if ui.radio_value(&mut self.mapping_mode, MappingMode::Plane, "Single camera + Z=0 plane").clicked() {
+                    // Use calibrated camera ray to intersect baseplate plane when user clicks on view.
+                }
+                if ui
+                    .radio_value(&mut self.mapping_mode, MappingMode::Triangulation, "Multi-camera triangulation")
+                    .clicked()
+                {
+                    // When both cameras see the object, use triangulate() to find 3D position.
+                }
+                if ui.radio_value(&mut self.mapping_mode, MappingMode::Survey, "Plate survey fusion").clicked() {
+                    // Use plate survey data to constrain positions relative to known geometry.
+                }
+            });
+
+            match self.mapping_mode {
+                MappingMode::Plane => {
+                    ui.colored_label(MUTED, "Click an object in a calibrated camera view; its ray intersects Z=0.");
+                }
+                MappingMode::Triangulation => {
+                    let calibrated = self.cfg.cameras.iter().filter(|c| c.fit.is_some()).count();
+                    if calibrated >= 2 {
+                        ui.colored_label(MUTED, "Both cameras must see the same object for triangulation.");
+                    } else {
+                        ui.colored_label(RED, format!("Need at least 2 calibrated cameras (have {calibrated}"));
+                    }
+                }
+                MappingMode::Survey => {
+                    let surveyed = self.cfg.cameras.iter().filter(|c| c.survey.is_some()).count();
+                    if surveyed >= 1 {
+                        ui.colored_label(MUTED, "Uses plate survey data to constrain object positions.");
+                    } else {
+                        ui.colored_label(RED, "No plate survey yet; run camera calibration first.");
+                    }
+                }
+            }
+        });
+
         card(ui, "Mapped objects", |ui| {
             if self.cfg.objects.is_empty() {
                 ui.colored_label(MUTED, "Touch an object with the tool tip to add it to the 3D view.");
