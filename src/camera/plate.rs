@@ -35,7 +35,7 @@ const BEHIND_BASE: f64 = 0.4;
 /// An edge's contrast, over colour and roughness together, must be this strong.
 const LEAST_STEP: f32 = 7.0;
 /// What the stream draws over the picture: left, top, right, bottom as fractions.
-const OVERLAYS: [[f64; 4]; 4] = [
+pub const OVERLAYS: [[f64; 4]; 4] = [
     [0.0, 0.0, 232.0 / 640.0, 104.0 / 360.0],
     [412.0 / 640.0, 0.0, 1.0, 104.0 / 360.0],
     [8.0 / 640.0, 268.0 / 360.0, 158.0 / 640.0, 350.0 / 360.0],

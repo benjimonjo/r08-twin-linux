@@ -59,7 +59,7 @@ pub struct Config {
     pub twin_on_picture: bool,
     /// The main window shows the stream's picture with the twin over it, as the camera sees it.
     pub camera_view: bool,
-    /// With `camera_view`: the picture stands behind the robot in the free 3D view, instead of the view being the camera's.
+    /// With `camera_view`: the picture is laid on the models in the free 3D view, instead of the view being the camera's.
     pub camera_projection: bool,
     /// Lets the desktop reopen the same screen share without asking.
     pub capture_token: Option<String>,

@@ -6,7 +6,7 @@
 //! stream that changes quality keeps its calibration.
 use crate::kinematics::{Joints, forward, pose_of, world_to_base};
 use crate::reader::{Frame, Region};
-use nalgebra::{DMatrix, DVector, Matrix3, Matrix3x4, Rotation3, UnitQuaternion, Vector3};
+use nalgebra::{DMatrix, DVector, Matrix3, Matrix3x4, Matrix4, Rotation3, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -269,6 +269,23 @@ impl Camera {
     }
 }
 
+/// How much more than its picture a [`Projector`]'s depth takes in, each way.
+const DEPTH_MARGIN: f64 = 1.25;
+
+/// A camera as the 3D view's shader uses it, to lay its picture on the models.
+pub struct Projector {
+    /// From the base frame to the camera's: right, down and ahead.
+    pub turn: Matrix3<f64>,
+    pub at: V3,
+    /// A spot's share of the picture's width and height per unit of sideways or down over ahead.
+    pub scale: [f64; 2],
+    pub bend: f64,
+    /// The base frame to OpenGL's clip space, for the depth of what the camera sees first.
+    pub depth: Matrix4<f64>,
+    /// The nearest and furthest depth (m) that holds.
+    pub range: [f64; 2],
+}
+
 impl Fit {
     fn rotation(&self) -> Rotation3<f64> {
         Rotation3::new(V3::from(self.turn))
@@ -291,26 +308,31 @@ impl Fit {
         crate::model::View::looking(V3::from(self.at), right, -down, ahead, fov, w, h).stretched(w / h / aspect)
     }
 
-    /// The camera's picture as a surface in the base frame, for a scene of `aspect`: triangles of x, y, z and the
-    /// picture's spot there, as fractions across and down. It stands square to the camera's sight, `PICTURE_BEHIND`
-    /// beyond the robot's base, and as large as the camera sees it there, so that seen from the camera every spot covers
-    /// what it shows. In small pieces, which follow the lens's bending.
-    pub fn picture_surface(&self, aspect: f64) -> Vec<[f32; 5]> {
-        const PIECES: usize = 16;
-        let ahead = self.rotation().inverse() * V3::z();
-        let away = (crate::kinematics::world_origin() - V3::from(self.at)).dot(&ahead).max(0.0) + PICTURE_BEHIND;
-        let spot = |i: usize, j: usize| {
-            let uv = [i as f64 / PIECES as f64, j as f64 / PIECES as f64];
-            let (from, dir) = self.ray(uv, aspect);
-            let p = from + dir * (away / dir.dot(&ahead));
-            [p.x, p.y, p.z, uv[0], uv[1]].map(|v| v as f32)
-        };
-        (0..PIECES * PIECES)
-            .flat_map(|n| {
-                let (i, j) = (n % PIECES, n / PIECES);
-                [(i, j), (i + 1, j), (i + 1, j + 1), (i + 1, j + 1), (i, j + 1), (i, j)].map(|(i, j)| spot(i, j))
-            })
-            .collect()
+    /// What the 3D view needs to lay this camera's picture, of a scene of `aspect`, on the models.
+    pub fn projector(&self, aspect: f64) -> Projector {
+        const NEAR: f64 = 0.2;
+        const FAR: f64 = 120.0;
+        let turn = self.rotation();
+        // Straight lines stay straight for what hides what, so the lens's bending is left out there, and a little more
+        // is taken in all round, as a bent picture shows more than a straight one as large.
+        let tall = UNIT_H / 2.0 / self.focal * DEPTH_MARGIN;
+        let (a, b) = ((FAR + NEAR) / (FAR - NEAR), -2.0 * FAR * NEAR / (FAR - NEAR));
+        #[rustfmt::skip]
+        let lens = Matrix4::new(
+            1.0 / (tall * aspect), 0.0, 0.0, 0.0,
+            0.0, 1.0 / tall, 0.0, 0.0,
+            0.0, 0.0, a, b,
+            0.0, 0.0, 1.0, 0.0,
+        );
+        let depth = lens * turn.to_homogeneous() * Matrix4::new_translation(&-V3::from(self.at));
+        Projector {
+            turn: *turn.matrix(),
+            at: V3::from(self.at),
+            scale: [self.focal / (UNIT_H * aspect), self.focal / UNIT_H],
+            bend: self.bend,
+            depth,
+            range: [NEAR, FAR],
+        }
     }
 
     /// How high the lens sees, in degrees.
@@ -1775,9 +1797,6 @@ fn turn_of(r: &Matrix3<f64>) -> Vector3<f64> {
     UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix(r)).scaled_axis()
 }
 
-/// How far beyond the robot's base the camera's picture stands in the 3D view (m).
-const PICTURE_BEHIND: f64 = 1.0;
-
 /// Whether a camera like this can be real: not seeing wider or narrower than cameras do, not on top of the robot nor
 /// far off, above the floor and not too high, near level and the right way up, and with the robot's base in view.
 pub fn believable(f: &Fit) -> bool {
@@ -2473,21 +2492,27 @@ mod tests {
             .collect()
     }
 
+    /// The shader in `render.rs` works spots out as here.
     #[test]
-    fn the_picture_in_3d_covers_what_the_camera_sees() {
+    fn the_projector_puts_points_where_the_camera_sees_them() {
         for bend in [0.0, -0.18] {
-            let (fit, aspect) = (Fit { bend, ..true_fit() }, 16.0 / 9.0);
-            let surface = fit.picture_surface(aspect);
-            assert!(surface.len().is_multiple_of(3));
-            for [x, y, z, u, v] in surface.iter().map(|p| p.map(f64::from)) {
-                let at = fit.project(V3::new(x, y, z), aspect).expect("in front of the camera");
-                assert!((at[0] - u).abs() < 1e-4 && (at[1] - v).abs() < 1e-4, "{at:?} for {u} {v}, bend {bend}");
+            let (fit, aspect) = (Fit { bend, ..true_fit() }, 4.0 / 3.0);
+            let p = fit.projector(aspect);
+            for x in [V3::new(0.0, 0.0, 0.0), V3::new(1.5, -0.7, 0.4), V3::new(0.3, 0.9, 1.8)] {
+                let want = fit.project(x, aspect).expect("in front of the camera");
+                let c = p.turn * (x - p.at);
+                let (a, b) = (c.x / c.z, c.y / c.z);
+                let d = 1.0 + p.bend * (a * a + b * b);
+                let got = [0.5 + p.scale[0] * a * d, 0.5 + p.scale[1] * b * d];
+                assert!((got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9, "{got:?} for {want:?}");
+                // And its depth: the same spot when the lens does not bend, and how far ahead it is.
+                let clip = p.depth * x.push(1.0);
+                let ndc = clip.xyz() / clip.w;
+                let straight = [ndc.x * DEPTH_MARGIN / 2.0, ndc.y * DEPTH_MARGIN / 2.0];
+                assert!((straight[0] - p.scale[0] * a).abs() < 1e-9 && (straight[1] - p.scale[1] * b).abs() < 1e-9);
+                let [near, far] = p.range;
+                assert!((2.0 * near * far / (far + near - ndc.z * (far - near)) - c.z).abs() < 1e-6);
             }
-            let base = fit.project(crate::kinematics::world_origin(), aspect).unwrap();
-            let (from, sight) = fit.ray(base, aspect);
-            let depth = (crate::kinematics::world_origin() - from).dot(&sight);
-            let nearest = surface.iter().map(|p| (V3::new(p[0].into(), p[1].into(), p[2].into()) - from).norm());
-            assert!(nearest.fold(f64::INFINITY, f64::min) > depth, "behind the base");
         }
     }
 

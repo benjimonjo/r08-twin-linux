@@ -269,6 +269,17 @@ pub fn steel_plate() -> Vec<Vertex> {
     out
 }
 
+/// How high the ground round the plate is, in the base frame (m): at the plate's underside.
+pub const GROUND: f64 = -0.117;
+
+/// The ground a camera's picture is laid on: as far as the grid goes.
+pub fn ground() -> Vec<Vertex> {
+    let (e, z) = (6.0, GROUND as f32);
+    [[-e, -e], [e, -e], [e, e], [e, e], [-e, e], [-e, -e]]
+        .map(|[x, y]| Vertex { pos: [x, y, z], nrm: [0.0, 0.0, 1.0], col: [0.0; 3] })
+        .to_vec()
+}
+
 /// Ground grid as pairs of line ends.
 pub fn floor_lines() -> Vec<Vertex> {
     let (extent, n) = (6.0f32, 12);

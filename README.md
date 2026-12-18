@@ -530,9 +530,11 @@ at the higher of **Camera image FPS** and **Scans per second**, up to 30 times a
 **Camera image FPS**, which defaults to the same rate as **Scans per second**. Whole pictures are uncompressed, so
 Discord or a backed-up local transfer may deliver fewer.
 
-**3D Project**, next to it, keeps the 3D view free to turn and zoom, with the camera's picture standing 1 m behind the robot's
-base, as large as that camera sees it there. Robot and picture line up as seen from the camera, and come apart as the view
-turns away from it.
+**3D Project**, next to it, keeps the 3D view free to turn and zoom, with the camera's picture laid on the models: the
+robot, the steel plate, the ground round it and mapped objects, to show where things are. What the camera cannot see, such
+as the far side of the arm and the ground behind it, keeps its own colour, and the grid shows through the ground. Things
+that are not modelled lie flat on the ground, stretched away from the camera: they stand where they touch the ground
+nearest to it.
 
 **Overlay**, next to it and on the Setup tab, sets what is drawn over the picture: how see-through the twin is (lower it to
 see the real robot through it), the robot, the objects and items, the base's outline (where the camera puts the base and

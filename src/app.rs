@@ -1584,8 +1584,8 @@ impl App {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, Color32::from_rgb(0x12, 0x15, 0x1a));
 
-        // With the camera's picture: the twin over it as that camera sees it, or, in 3D, the picture standing behind the
-        // robot and the view free.
+        // With the camera's picture: the twin over it as that camera sees it, or, in 3D, the picture laid on the models and
+        // the view free.
         let picture = picture.filter(|_| self.cfg.camera_view);
         // Also looks which camera the stream shows.
         let texture = picture.as_ref().map(|f| self.picture_texture(ui.ctx(), f));
@@ -1830,8 +1830,9 @@ impl App {
 
                 if self.cfg.camera_view {
                     ui.toggle_value(&mut self.cfg.camera_projection, "3D Project").on_hover_text(
-                        "The camera's picture stands behind the robot in the 3D view, where that camera sees it, and the \
-                         view turns and zooms freely. Robot and picture line up as seen from the camera.",
+                        "The camera's picture laid on the robot, the plate, the ground and the objects in the 3D view, \
+                         which turns and zooms freely. What the camera cannot see keeps its own colour. Things that are \
+                         not modelled lie flat on the ground: they are where they touch it nearest the camera.",
                     );
                 }
 
