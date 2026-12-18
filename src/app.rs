@@ -6192,6 +6192,25 @@ impl App {
                     Ok(aim) => by_plate = format!("NOT aimed by the plate, so less sure. {} ", aim.describe()),
                     Err(e) => by_plate = format!("NOT aimed by the plate, so less sure. {e} "),
                 }
+                // The plate may not be to be seen as it was, but the camera's place still holds: turned there by the arm
+                // alone, unless the arm's own camera fits its outline better.
+                let by_arm = camera::plate::aim_by_arm(&surveyed, &pics, aspect, &guesses).filter(|a| {
+                    let own = found.fit.as_ref().map(|f| camera::plate::outline_off(f, &pics, aspect));
+                    a.good() && own.is_none_or(|own| a.arm_px <= own)
+                });
+                if let Some(aim) = by_arm {
+                    let near = camera::near_yellow_share(&aim.fit, &pics, aspect);
+                    let after = (near, camera::arm_off_score(&aim.fit, &pics, aspect));
+                    let detail = format!(
+                        "{by_plate}Aimed by the arm from the camera's known place instead ({}).",
+                        aim.describe()
+                    );
+                    let fit = Some(camera::Fit { arm: Some(near), ..aim.fit });
+                    let tried = camera::ArmTry { fit, before: found.before, after };
+                    tell(1.0);
+                    let _ = tx.send(CameraJobResult { tried, detail, points: None });
+                    return;
+                }
                 // Whatever aimed the camera before, the plate does not bear it out now.
                 had = had.map(|f| camera::Fit { plate: None, ..f });
             }
@@ -6525,6 +6544,12 @@ impl App {
         let (Some(fit), Some((pics, _))) = (cam.fit.clone(), self.arm_pics.get(&cam.name)) else { return };
         if cam.by_plate() {
             let text = "Kept as it is: it was aimed by the plate, which is surer than the arm's pictures.";
+            self.arm_tried.insert(cam.name.clone(), text.to_owned());
+            return;
+        }
+        if cam.at_known_place() {
+            let text = "Kept as it is: it was aimed from where the camera is known to be, which the arm's pictures alone \
+                        could only move it from. Calibrate it again if it was turned.";
             self.arm_tried.insert(cam.name.clone(), text.to_owned());
             return;
         }

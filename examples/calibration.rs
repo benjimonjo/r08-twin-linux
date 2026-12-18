@@ -221,10 +221,30 @@ fn main() {
         let from_arm = tried.fit.clone();
         let known = known_for(&name).filter(|s| s.suits(fov.or(saved_fov)));
         let suits = known.is_some() && name.ends_with("Camera-1");
-        let aimed =
-            from_arm.as_ref().zip(known.as_ref()).map(|(f, known)| plate::aim(known, &pics, aspect, &[f], None));
+        let guesses: Vec<&Fit> = from_arm.iter().collect();
+        let aimed = known.as_ref().map(|known| plate::aim(known, &pics, aspect, &guesses, None));
+        let by_arm = match (&aimed, &known) {
+            (Some(Ok(a)), _) if a.good() => None,
+            (_, Some(known)) => plate::aim_by_arm(known, &pics, aspect, &guesses),
+            _ => None,
+        };
+        let own = from_arm.as_ref().map(|f| plate::outline_off(f, &pics, aspect));
         let tried = match &aimed {
-            Some(Ok(a)) if a.good() => camera::ArmTry { fit: Some(a.fit.clone()), ..tried },
+            Some(Ok(a)) if a.good() => camera::ArmTry {
+                fit: Some(a.fit.clone()),
+                after: (camera::near_yellow_share(&a.fit, &pics, aspect), camera::arm_off_score(&a.fit, &pics, aspect)),
+                ..tried
+            },
+            _ if let Some(a) = by_arm.as_ref().filter(|a| a.good() && own.is_none_or(|own| a.arm_px <= own)) => {
+                camera::ArmTry {
+                    fit: Some(a.fit.clone()),
+                    after: (
+                        camera::near_yellow_share(&a.fit, &pics, aspect),
+                        camera::arm_off_score(&a.fit, &pics, aspect),
+                    ),
+                    ..tried
+                }
+            }
             _ => tried,
         };
         let outcome = Outcome {
@@ -255,6 +275,15 @@ fn main() {
             }
             Some(Err(e)) => println!("{:<28} plate: {e}", ""),
             None => {}
+        }
+        if let Some(a) = &by_arm {
+            let own = own.map_or("none".to_owned(), |o| format!("{o:.1} px"));
+            let good = if a.good() { "good" } else { "not good enough" };
+            println!(
+                "{:<28} by the arm from its known place: {good}, {}; the arm's own camera: {own}",
+                "",
+                a.describe()
+            );
         }
         if let Some(f) = &outcome.fit {
             let [b, p, c] = camera::marks_missed(f, &marks.points, aspect, marks.base.as_deref(), marks.plate.as_ref());

@@ -276,8 +276,8 @@ impl Aim {
             format!("The plate fits, but too little of the arm's outline is seen to check it ({sizes}).")
         } else {
             format!(
-                "The plate fits but the arm does not ({sizes}): the camera was probably moved or zoomed since the plate \
-                 was surveyed."
+                "The plate fits but the arm does not ({sizes}): the camera was moved or zoomed since the plate was \
+                 surveyed, or things were moved on the ground round it."
             )
         }
     }
@@ -753,8 +753,7 @@ pub fn aim(
     let still = Still::new(pictures).ok_or("The pictures are too small or not all of one size.")?;
     let far = s.corners();
     let mut seeds: Vec<(V3, [[f64; 2]; 2])> = Vec::new();
-    for g in guesses {
-        let turn = turn_by_arm(s, turn_like(s, g, pictures, aspect), pictures, aspect);
+    for turn in turns_by_arm(s, pictures, aspect, guesses) {
         let here = fit_of(s, turn);
         if let (Some(a), Some(b)) = (here.project(far[0], aspect), here.project(far[1], aspect)) {
             seeds.push((turn, [a, b]));
@@ -899,6 +898,98 @@ fn turn_like(s: &Survey, guess: &Fit, pictures: &[ArmPicture], aspect: f64) -> V
         seen.iter().flat_map(miss).collect()
     };
     turn3(&least(DVector::from_column_slice(&guess.turn), &misses, 30), 0)
+}
+
+/// The surveyed camera aimed by the arm's outline alone, its place and lens kept. For when the plate does not bear the aim
+/// out, as after things were moved on the ground round it: the place is still known, which the arm alone can get wrong.
+pub struct ArmAim {
+    pub fit: Fit,
+    /// How far off the arm's outline is (px, median), and at how many points.
+    pub arm_px: f64,
+    pub arm_points: usize,
+}
+
+impl ArmAim {
+    /// Nothing else bears this aim out, so it takes more of the outline than beside the plate.
+    pub fn good(&self) -> bool {
+        self.arm_px <= MOST_ARM_PX && self.arm_points >= 3 * LEAST_ARM_POINTS && super::believable(&self.fit)
+    }
+
+    pub fn describe(&self) -> String {
+        format!("arm outline {:.1} px off at {} points", self.arm_px, self.arm_points)
+    }
+}
+
+/// The best aim of the surveyed camera by the arm's outline; `guesses` as for [`aim`]. None when the arm is not seen.
+pub fn aim_by_arm(s: &Survey, pictures: &[ArmPicture], aspect: f64, guesses: &[&Fit]) -> Option<ArmAim> {
+    turns_by_arm(s, pictures, aspect, guesses)
+        .into_iter()
+        .map(|turn| {
+            let (arm_px, arm_points) = arm_off(&s.params(turn), pictures, aspect);
+            ArmAim { fit: fit_of(s, turn), arm_px, arm_points }
+        })
+        .min_by(|a, b| (!a.good()).cmp(&!b.good()).then(a.arm_px.total_cmp(&b.arm_px)))
+}
+
+/// How far off the arm's outline is for any camera (px, median).
+pub fn outline_off(fit: &Fit, pictures: &[ArmPicture], aspect: f64) -> f64 {
+    arm_off(&super::params(fit), pictures, aspect).0
+}
+
+/// Which ways the surveyed camera may look, by the arm's outline: from each guess, and from the arm's yellow. The place is
+/// known, so the yellow only has to say which way the camera looks from there. That holds where the arm alone cannot place
+/// the camera, or places it wrong, as with covers over much of it: then there is no guess, or a poor one.
+fn turns_by_arm(s: &Survey, pictures: &[ArmPicture], aspect: f64, guesses: &[&Fit]) -> Vec<V3> {
+    guesses
+        .iter()
+        .map(|g| turn_like(s, g, pictures, aspect))
+        .chain(turn_by_yellow(s, pictures, aspect))
+        .map(|turn| turn_by_arm(s, turn, pictures, aspect))
+        .collect()
+}
+
+/// Which way the surveyed camera looks, from where the arm's yellow is in the pictures: looked for all round the robot's
+/// base, then fitted. None when the pictures show no arm.
+fn turn_by_yellow(s: &Survey, pictures: &[ArmPicture], aspect: f64) -> Option<V3> {
+    /// How far round the base it is looked for, and in what steps, as shares of the picture's height.
+    const ROUND: i32 = 8;
+    const STEP: f64 = 0.06;
+    let covering = super::with_cover(pictures, aspect);
+    if covering.iter().all(|p| p.arm.is_empty() || p.cover.is_empty()) {
+        return None;
+    }
+    let misses = |turn: V3, reach: f32| -> Vec<f64> {
+        let p = s.params(turn);
+        let mut out = Vec::new();
+        for pic in &covering {
+            pic.misses(&p, aspect, reach, &mut out);
+            pic.uncovered(&p, aspect, reach, &mut out);
+        }
+        out
+    };
+    let cost = |turn: V3, reach: f32| misses(turn, reach).iter().map(|m| m * m).sum::<f64>();
+    let ahead = Rotation3::new(looking_at_base(s));
+    let angle = STEP * UNIT_H / s.focal;
+    let around: Vec<V3> = (-ROUND..=ROUND)
+        .flat_map(|x| (-ROUND..=ROUND).map(move |y| (x as f64 * angle, y as f64 * angle)))
+        .map(|(x, y)| (Rotation3::new(V3::y() * x) * Rotation3::new(V3::x() * y) * ahead).scaled_axis())
+        .collect();
+    let mut tried: Vec<(V3, f64)> = super::on_all_cores(&around, |&t| (t, cost(t, super::FAR_MOST)), &|_| {});
+    tried.sort_by(|a, b| a.1.total_cmp(&b.1));
+    tried.truncate(6);
+    let fitted = super::on_all_cores(
+        &tried,
+        |&(turn, _)| {
+            let mut x = DVector::from_column_slice(turn.as_slice());
+            for reach in [super::FAR_MOST, super::ARM_FAR] {
+                x = least(x, &|x| misses(turn3(x, 0), reach), 20);
+            }
+            let turn = turn3(&x, 0);
+            (turn, cost(turn, super::ARM_FAR))
+        },
+        &|_| {},
+    );
+    fitted.into_iter().filter(|f| f.1.is_finite()).min_by(|a, b| a.1.total_cmp(&b.1)).map(|f| f.0)
 }
 
 /// From a turn that is about right, the one that fits the arm's outline best: a start for the plate.
@@ -1215,6 +1306,36 @@ mod tests {
         });
         let a = aim(&s, &pictures, ASPECT, &[], Some(clicked)).expect("found");
         assert!(a.good() && flange_off(&a.fit, &truth) < 1.5, "{}", a.describe());
+    }
+
+    /// As when the ground round the plate changed: the arm's outline alone aims the camera from its known place, and does not
+    /// take a camera that stands elsewhere.
+    #[test]
+    fn the_arm_aims_a_camera_whose_place_is_known() {
+        for (s, right, down) in [(Survey::camera_1(), 2.0, 3.0), (Survey::camera_2(), 0.9, -0.6)] {
+            let truth = turned(&s, right, down);
+            let pictures: Vec<_> = POSES.iter().map(|q| picture(&s, &truth, *q)).collect();
+            let a = aim_by_arm(&s, &pictures, ASPECT, &[]).expect("the arm is seen");
+            assert!(a.good() && flange_off(&a.fit, &truth) < 1.5, "{}", a.describe());
+            assert!(a.fit.plate.is_none());
+            let away = (V3::from(s.at) - V3::new(0.0, 0.0, 0.67)) * 0.15;
+            let moved = Survey { at: (V3::from(s.at) + away).into(), ..s.clone() };
+            let a = aim_by_arm(&moved, &pictures, ASPECT, &[]).expect("the arm is seen");
+            assert!(!a.good(), "{}", a.describe());
+        }
+    }
+
+    /// As when the arm's pictures gave no camera: the place is known, so the way it looks is found from there.
+    #[test]
+    fn the_plate_is_found_without_a_camera_to_start_from() {
+        // Camera 2's made-up gravel puts it off by more, as in its own test below.
+        for (s, right, down, most) in [(Survey::camera_1(), 2.0, 3.0, 1.5), (Survey::camera_2(), 0.9, -0.6, 3.0)] {
+            let truth = turned(&s, right, down);
+            let pictures: Vec<_> = POSES.iter().map(|q| picture(&s, &truth, *q)).collect();
+            let a = aim(&s, &pictures, ASPECT, &[], None).expect("found");
+            let off = flange_off(&a.fit, &truth);
+            assert!(a.good() && off < most, "{:?}: {off:.2} px. {}", s.side, a.describe());
+        }
     }
 
     #[test]

@@ -258,6 +258,11 @@ impl Camera {
         !self.stale() && self.fit.as_ref().is_some_and(|f| f.plate.is_some())
     }
 
+    /// Aimed from the place it was surveyed at, by the plate or the arm: fitting it freely could only move it from there.
+    pub fn at_known_place(&self) -> bool {
+        !self.stale() && self.fit.as_ref().zip(self.surveyed()).is_some_and(|(f, s)| f.at == s.at)
+    }
+
     /// Worked out in an older way, or not at all.
     pub fn stale(&self) -> bool {
         self.fit.as_ref().is_none_or(|f| f.version != FIT_VERSION)
