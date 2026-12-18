@@ -286,7 +286,28 @@ impl Fit {
         crate::model::View::looking(V3::from(self.at), right, -down, ahead, fov, w, h).stretched(w / h / aspect)
     }
 
-    /// Where the camera is and which way it looks, in WORLD inches and degrees from straight ahead along X.
+    /// The camera's picture as a surface in the base frame, for a scene of `aspect`: triangles of x, y, z and the
+    /// picture's spot there, as fractions across and down. It stands square to the camera's sight, `PICTURE_BEHIND`
+    /// beyond the robot's base, and as large as the camera sees it there, so that seen from the camera every spot covers
+    /// what it shows. In small pieces, which follow the lens's bending.
+    pub fn picture_surface(&self, aspect: f64) -> Vec<[f32; 5]> {
+        const PIECES: usize = 16;
+        let ahead = self.rotation().inverse() * V3::z();
+        let away = (crate::kinematics::world_origin() - V3::from(self.at)).dot(&ahead).max(0.0) + PICTURE_BEHIND;
+        let spot = |i: usize, j: usize| {
+            let uv = [i as f64 / PIECES as f64, j as f64 / PIECES as f64];
+            let (from, dir) = self.ray(uv, aspect);
+            let p = from + dir * (away / dir.dot(&ahead));
+            [p.x, p.y, p.z, uv[0], uv[1]].map(|v| v as f32)
+        };
+        (0..PIECES * PIECES)
+            .flat_map(|n| {
+                let (i, j) = (n % PIECES, n / PIECES);
+                [(i, j), (i + 1, j), (i + 1, j + 1), (i + 1, j + 1), (i, j + 1), (i, j)].map(|(i, j)| spot(i, j))
+            })
+            .collect()
+    }
+
     /// How high the lens sees, in degrees.
     pub fn fov_deg(&self) -> f64 {
         2.0 * (UNIT_H / 2.0 / self.focal).atan().to_degrees()
@@ -1749,6 +1770,9 @@ fn turn_of(r: &Matrix3<f64>) -> Vector3<f64> {
     UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix(r)).scaled_axis()
 }
 
+/// How far beyond the robot's base the camera's picture stands in the 3D view (m).
+const PICTURE_BEHIND: f64 = 1.0;
+
 /// Whether a camera like this can be real: not seeing wider or narrower than cameras do, not on top of the robot nor
 /// far off, above the floor and not too high, near level and the right way up, and with the robot's base in view.
 pub fn believable(f: &Fit) -> bool {
@@ -2442,6 +2466,24 @@ mod tests {
                 Point { tip, at: [at[0] + wob / aspect, at[1] - wob], mark: Mark::Tip, q: None }
             })
             .collect()
+    }
+
+    #[test]
+    fn the_picture_in_3d_covers_what_the_camera_sees() {
+        for bend in [0.0, -0.18] {
+            let (fit, aspect) = (Fit { bend, ..true_fit() }, 16.0 / 9.0);
+            let surface = fit.picture_surface(aspect);
+            assert!(surface.len().is_multiple_of(3));
+            for [x, y, z, u, v] in surface.iter().map(|p| p.map(f64::from)) {
+                let at = fit.project(V3::new(x, y, z), aspect).expect("in front of the camera");
+                assert!((at[0] - u).abs() < 1e-4 && (at[1] - v).abs() < 1e-4, "{at:?} for {u} {v}, bend {bend}");
+            }
+            let base = fit.project(crate::kinematics::world_origin(), aspect).unwrap();
+            let (from, sight) = fit.ray(base, aspect);
+            let depth = (crate::kinematics::world_origin() - from).dot(&sight);
+            let nearest = surface.iter().map(|p| (V3::new(p[0].into(), p[1].into(), p[2].into()) - from).norm());
+            assert!(nearest.fold(f64::INFINITY, f64::min) > depth, "behind the base");
+        }
     }
 
     #[test]

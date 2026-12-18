@@ -20,7 +20,7 @@ use crate::objects::{Object, parse_points};
 use crate::pad_view::PadView;
 use crate::planner::{describe_plan, fmt_step, plan_presses};
 use crate::plugin_setup;
-use crate::reader::{Frame, Region, split_cells, to_gray};
+use crate::reader::{Frame, OtherState, Region, split_cells, to_gray};
 use crate::render::{Renderer, Scene};
 use crate::routes::{self, Leg, Route, Setup};
 use crate::sequence::{Next, Run, Step};
@@ -47,6 +47,7 @@ const YELLOW: Color32 = Color32::from_rgb(0xf2, 0xc2, 0x30);
 const GREEN: Color32 = Color32::from_rgb(0x4f, 0xbf, 0x7a);
 const AMBER: Color32 = Color32::from_rgb(0xf0, 0xa0, 0x20);
 const RED: Color32 = Color32::from_rgb(0xe5, 0x53, 0x4b);
+const BLUE: Color32 = Color32::from_rgb(0x4a, 0x9e, 0xf0);
 
 #[derive(Default)]
 pub struct Options {
@@ -1583,35 +1584,69 @@ impl App {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, Color32::from_rgb(0x12, 0x15, 0x1a));
 
-        // Check if camera projection is enabled
-        let project_camera = self.cfg.camera_view && self.cfg.camera_projection && picture.is_some();
-
-        // Always use normal 3D view controls (pan/zoom/orbit) regardless of camera projection
-        let d = resp.drag_delta();
-        if self.grab.is_some()
-            || self.grab_handle(
-                ui,
-                &resp,
-                core,
-                raw_pose,
-                &self.camera.view(rect.width() as f64, rect.height() as f64),
-                rect,
-            )
-        {
-            // A handle is dragged, not the view.
-        } else if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
-            self.camera.orbit(d.x as f64, d.y as f64);
-        } else if resp.dragged() {
-            self.camera.pan(d.x as f64, d.y as f64, rect.height() as f64);
-            self.follow = false;
-        }
-        if resp.hovered() {
-            self.camera.zoom(ui.input(|i| i.smooth_scroll_delta().y) as f64 / 50.0);
-        }
-
-        let (vrect, view) = (rect, Some(self.camera.view(rect.width() as f64, rect.height() as f64)));
-        let Some(view) = view else { return self.view_bar(ui, rect) };
-        if self.grab.is_none() {
+        // With the camera's picture: the twin over it as that camera sees it, or, in 3D, the picture standing behind the
+        // robot and the view free.
+        let picture = picture.filter(|_| self.cfg.camera_view);
+        // Also looks which camera the stream shows.
+        let texture = picture.as_ref().map(|f| self.picture_texture(ui.ctx(), f));
+        let fit = self
+            .shown_camera(&self.view_thumb)
+            .filter(|_| picture.is_some())
+            .and_then(|i| Some((self.cfg.cameras[i].fit.clone()?, self.cfg.cameras[i].aspect)))
+            .filter(|(f, _)| camera::believable(f));
+        let on_camera = picture.as_ref().filter(|_| !self.cfg.camera_projection);
+        let note = if !self.cfg.camera_view || fit.is_some() {
+            None
+        } else if picture.is_none() {
+            Some("No picture: share the stream on the Setup tab.")
+        } else if self.cfg.cameras.iter().any(|c| c.fit.is_some()) {
+            Some("The camera on the stream is not one that is set up: see 4. Cameras on the Setup tab.")
+        } else {
+            Some("No camera is set up yet: see 4. Cameras on the Setup tab.")
+        };
+        let (vrect, view) = match (on_camera, texture) {
+            (Some(frame), Some(texture)) => {
+                let scale = (rect.width() / frame.w as f32).min(rect.height() / frame.h as f32);
+                let vrect =
+                    Align2::CENTER_CENTER.align_size_within_rect(vec2(frame.w as f32, frame.h as f32) * scale, rect);
+                let full = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                p.image(texture, vrect, full, Color32::WHITE);
+                let view = fit.as_ref().map(|(f, a)| f.view(*a, vrect.width() as f64, vrect.height() as f64));
+                (vrect, view)
+            }
+            _ => {
+                let d = resp.drag_delta();
+                let view = self.camera.view(rect.width() as f64, rect.height() as f64);
+                if self.grab.is_some() || self.grab_handle(ui, &resp, core, raw_pose, &view, rect) {
+                    // A handle is dragged, not the view.
+                } else if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+                    self.camera.orbit(d.x as f64, d.y as f64);
+                } else if resp.dragged() {
+                    self.camera.pan(d.x as f64, d.y as f64, rect.height() as f64);
+                    self.follow = false;
+                }
+                if resp.hovered() {
+                    self.camera.zoom(ui.input(|i| i.smooth_scroll_delta().y) as f64 / 50.0);
+                }
+                (rect, Some(self.camera.view(rect.width() as f64, rect.height() as f64)))
+            }
+        };
+        let on_camera = on_camera.is_some();
+        let show_note = || {
+            let Some(text) = note else { return };
+            p.text(
+                rect.center_bottom() + vec2(0.0, -40.0),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(14.0),
+                AMBER,
+            );
+        };
+        let Some(view) = view else {
+            show_note();
+            return self.view_bar(ui, rect);
+        };
+        if on_camera && self.grab.is_none() {
             self.grab_handle(ui, &resp, core, raw_pose, &view, vrect);
         }
         self.drag_handle(ui, core, raw_pose, &view, vrect);
@@ -1619,24 +1654,11 @@ impl App {
             self.joints_to_fields(core);
         }
         let mut objects = Vec::new();
-        // Always show objects when camera overlay is on (transparency controlled separately)
-        for (i, o) in self.cfg.objects.iter().enumerate() {
+        let show_objects = !on_camera || self.cfg.settings.overlay_objects;
+        for (i, o) in self.cfg.objects.iter().enumerate().filter(|_| show_objects) {
             model::object_mesh(o, self.selected == Some(i), &mut objects);
         }
         let ghost_color = if self.ghost.as_ref().is_some_and(|g| g.1.reachable()) { GREEN } else { AMBER };
-
-        // If camera projection is enabled, create a textured quad at the camera position
-        let camera_projection = if project_camera && picture.is_some() {
-            // Get the first camera with valid fit
-            self.cfg.cameras.iter().find_map(|c| c.fit.as_ref()).cloned()
-        } else {
-            None
-        };
-
-        // Convert camera frame to RGBA for texture upload
-        let camera_frame = picture.as_ref().map(|f| {
-            (f.w as u32, f.h as u32, f.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect::<Vec<u8>>())
-        });
 
         let scene = Scene {
             view: view.clone(),
@@ -1651,25 +1673,23 @@ impl App {
             sheet: self.sheet.clone(),
             axes: self.cfg.settings.show_axes,
             reach: self.cfg.settings.show_reach,
-            // Use see-through mode for old camera overlay (not projection)
-            see_through: self.cfg.camera_view && !self.cfg.camera_projection,
-            twin_alpha: if self.cfg.camera_view && !self.cfg.camera_projection {
-                self.cfg.settings.overlay_alpha
-            } else {
-                1.0
-            },
-            robot: true,
-            camera_projection, // Pass camera fit for geometric projection
-            camera_frame,      // Pass camera frame data for texture upload
+            see_through: on_camera,
+            twin_alpha: self.cfg.settings.overlay_alpha,
+            robot: !on_camera || self.cfg.settings.overlay_robot,
+            picture: fit.filter(|_| !on_camera),
         };
         if let Some(r) = self.renderer.clone() {
             p.add(egui::PaintCallback {
                 rect: vrect,
                 callback: Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
-                    r.lock().unwrap().paint(painter.gl(), &scene);
+                    let texture = texture.filter(|_| scene.picture.is_some()).and_then(|t| painter.texture(t));
+                    r.lock().unwrap().paint(painter.gl(), &scene, texture);
                 })),
             });
         }
+
+        // Over the scene, which would cover it.
+        show_note();
 
         let at = |v: &nalgebra::Vector3<f64>| view.project(v).map(|[x, y]| vrect.min + vec2(x, y));
         let small = FontId::proportional(12.0);
@@ -1691,8 +1711,7 @@ impl App {
                 }
             }
         }
-        // Show base outline if overlay_base is enabled (works with camera overlay too)
-        if self.cfg.settings.overlay_base {
+        if on_camera && self.cfg.settings.overlay_base {
             self.base_on_picture(&p, vrect);
         }
         self.draw_handles(&p, &view, vrect, raw_pose, core.guide.active());
@@ -1709,8 +1728,7 @@ impl App {
             }
         }
         let picking = self.run.as_ref().filter(|r| r.pick).map(|r| r.name.clone());
-        // Always show items (no filtering by picture state)
-        for (i, it) in self.cfg.items.iter().enumerate() {
+        for (i, it) in self.cfg.items.iter().enumerate().filter(|_| show_objects) {
             let lit = self.item_sel == Some(i) || picking.as_deref() == Some(it.name.as_str());
             let color = if lit { YELLOW } else { Color32::from_rgb(0xf0, 0x9a, 0x38) };
             let (a, b) = it.line();
@@ -1810,11 +1828,10 @@ impl App {
                      4. Cameras on the Setup tab.",
                 );
 
-                // Show projection toggle only when camera view is enabled
                 if self.cfg.camera_view {
                     ui.toggle_value(&mut self.cfg.camera_projection, "3D Project").on_hover_text(
-                        "Project the camera image onto a quad in 3D space at the camera's calibrated position. \
-                         The twin can be viewed from any angle while seeing the projected image.",
+                        "The camera's picture stands behind the robot in the 3D view, where that camera sees it, and the \
+                         view turns and zooms freely. Robot and picture line up as seen from the camera.",
                     );
                 }
 
@@ -2127,10 +2144,10 @@ impl App {
             }
             let ready = !plan.is_empty() && beyond.is_none();
             let blocker = core.go_blocker();
-            let role_blocker = core.role_blocker();
+            let (state_blocker, role_blocker) = (core.state_blocker(), core.role_blocker());
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(ready && role_blocker.is_none(), primary("Guide me"))
+                    .add_enabled(ready && state_blocker.or(role_blocker).is_none(), primary("Guide me"))
                     .on_hover_text("Shows the next button; you press it")
                     .clicked()
                 {
@@ -2147,7 +2164,9 @@ impl App {
                     core.go(t, clock());
                 }
             });
-            if let (Some(_), None) = (role_blocker, blocker) {
+            if let Some(why) = state_blocker {
+                ui.colored_label(RED, format!("Moving is blocked: {why}"));
+            } else if let (Some(_), None) = (role_blocker, blocker) {
                 ui.colored_label(
                     AMBER,
                     "You do not have the Stream Controller role. “Press for me” votes for you first, and starts \
@@ -2234,7 +2253,8 @@ impl App {
                     if next.as_deref() == Some(name) {
                         b = b.stroke(Stroke::new(2.0, YELLOW));
                     }
-                    if ui.add(b).clicked() {
+                    let can = !crate::panel::moves_robot(name) || core.state_blocker().is_none();
+                    if ui.add_enabled(can, b).clicked() {
                         core.manual_press(name);
                     }
                 };
@@ -3508,7 +3528,7 @@ impl App {
             card(ui, "2. Mark the number table", |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.pick, Pick::Table, "Number table");
-                    ui.selectable_value(&mut self.pick, Pick::Banner, "IDLE/MOVING banner (optional)");
+                    ui.selectable_value(&mut self.pick, Pick::Banner, "Status banner (optional)");
                 });
                 ui.label(
                     RichText::new("Drag a box on the picture to the left. For the table, follow its outer border.")
@@ -3906,6 +3926,14 @@ impl App {
     fn robot_state(&self, core: &Core) -> (&'static str, Color32, &'static str) {
         let now = clock();
         let obs = &core.obs;
+        if let Some(other) = obs.other_state(now) {
+            let (word, color) = match other {
+                OtherState::Locked => ("LOCKED", BLUE),
+                OtherState::PowerOff => ("POWER OFF", RED),
+                OtherState::Unknown => ("OTHER STATE", RED),
+            };
+            return (word, color, other.detail());
+        }
         if core.sim.is_none() && !obs.fresh(now) {
             return if obs.pose.is_some() {
                 ("READ-OUT LOST", RED, "The numbers shown are old")
@@ -3918,7 +3946,6 @@ impl App {
         match obs.busy {
             Some(false) => ("IDLE", GREEN, "The panel shows IDLE"),
             Some(true) => ("MOVING", YELLOW, "The panel shows MOVING"),
-            None if obs.banner_other => ("OTHER STATE", RED, "The panel's banner is neither IDLE nor MOVING"),
             None if now - obs.t_change < 1.5 => ("MOVING", YELLOW, "Its numbers are changing"),
             None => ("IDLE", GREEN, "Its numbers are steady (mark the banner on the Setup tab to read it)"),
         }
@@ -3939,8 +3966,8 @@ impl App {
         if title == "Needs attention" {
             out.push((RED, "Needs attention".into(), detail.clone()));
         }
-        if word == "OTHER STATE" {
-            out.push(robot("in another state"));
+        if let Some(other) = core.obs.other_state(clock()) {
+            out.push(robot(other.words()));
         }
         if core.guide.active() {
             let what = run.clone().unwrap_or_else(|| "Move".into());
@@ -7019,7 +7046,7 @@ impl App {
                     } else if core.guide.active() || self.run.is_some() || self.arm_job.is_some() {
                         Some("Waiting for the move going on to end.")
                     } else {
-                        core.press_blocker()
+                        core.move_blocker()
                     };
                     let button = egui::Button::new(RichText::new("Calibrate camera").strong());
                     if ui
@@ -7403,7 +7430,13 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 4.5, dot);
                     ui.label(text);
-                    if fresh {
+                    if let Some(other) = core.obs.other_state(now) {
+                        match other {
+                            OtherState::Locked => ui.colored_label(BLUE, "Locked"),
+                            OtherState::PowerOff => ui.colored_label(RED, "Power off"),
+                            OtherState::Unknown => ui.colored_label(RED, "Other state"),
+                        };
+                    } else if fresh {
                         match core.obs.busy {
                             Some(true) => ui.colored_label(AMBER, "Moving"),
                             Some(false) => ui.colored_label(GREEN, "Idle"),
@@ -7767,7 +7800,7 @@ fn marks_colors(safe: bool) -> (Color32, Color32) {
 }
 
 /// The state's mark in the window bar: a shape for each colour, so that it does not rest on telling colours apart.
-/// Green a tick, yellow a dot, amber a pause, red a warning triangle, grey an empty ring.
+/// Green a tick, yellow a dot, amber a pause, red a warning triangle, blue a padlock, grey an empty ring.
 fn state_mark(p: &egui::Painter, c: egui::Pos2, color: Color32) {
     let dark = Stroke::new(1.6, Color32::from_black_alpha(200));
     let r = 6.0;
@@ -7784,6 +7817,10 @@ fn state_mark(p: &egui::Painter, c: egui::Pos2, color: Color32) {
         p.rect_filled(egui::Rect::from_center_size(c, vec2(2.0 * r - 1.0, 2.0 * r - 1.0)), 2.0, color);
         p.line_segment([c + vec2(-1.8, -2.8), c + vec2(-1.8, 2.8)], dark);
         p.line_segment([c + vec2(1.8, -2.8), c + vec2(1.8, 2.8)], dark);
+    } else if color == BLUE {
+        p.circle_stroke(c + vec2(0.0, -2.2), 3.2, Stroke::new(1.6, color));
+        p.rect_filled(egui::Rect::from_center_size(c + vec2(0.0, 2.2), vec2(10.0, 7.6)), 1.5, color);
+        p.line_segment([c + vec2(0.0, 1.0), c + vec2(0.0, 3.6)], dark);
     } else if color == MUTED {
         p.circle_stroke(c, r - 1.0, Stroke::new(1.6, color));
     } else {

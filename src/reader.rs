@@ -75,6 +75,55 @@ pub fn classify_banner(img: &Image<[u8; 3]>) -> Option<bool> {
     }
 }
 
+/// What the status banner shows when it is neither idle nor moving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherState {
+    /// Blue.
+    Locked,
+    /// Red.
+    PowerOff,
+    /// Strongly coloured, but in no colour known here.
+    Unknown,
+}
+
+impl OtherState {
+    /// From the banner's hue (degrees); `None` for idle and moving, see [`classify_banner`].
+    pub fn of(hue: f64) -> Option<Self> {
+        match hue {
+            h if (10.0..=190.0).contains(&h) => None,
+            h if !(10.0..340.0).contains(&h) => Some(Self::PowerOff),
+            h if h <= 260.0 => Some(Self::Locked),
+            _ => Some(Self::Unknown),
+        }
+    }
+
+    /// After "the robot is".
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Locked => "locked",
+            Self::PowerOff => "powered off",
+            Self::Unknown => "in another state",
+        }
+    }
+
+    /// Why the robot cannot be moved in this state, if it cannot.
+    pub fn blocks(self) -> Option<&'static str> {
+        match self {
+            Self::Locked => Some("The robot is locked (its panel's banner is blue)."),
+            Self::PowerOff => Some("The robot's power is off (its panel's banner is red)."),
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Locked => "The panel's banner is blue: the robot is locked",
+            Self::PowerOff => "The panel's banner is red: the robot's power is off",
+            Self::Unknown => "The panel's banner is not in a colour the app knows",
+        }
+    }
+}
+
 /// The banner's colour as a hue (degrees), if it is strongly coloured at all.
 pub fn banner_hue(img: &Image<[u8; 3]>) -> Option<f64> {
     let mut hues: Vec<f64> = img
@@ -240,8 +289,8 @@ pub struct Observation {
     pub t_read: f64,
     /// Status banner: moving, idle, or unknown.
     pub busy: Option<bool>,
-    /// The banner is strongly coloured, but neither as idle nor as moving: some other state of the robot.
-    pub banner_other: bool,
+    /// The banner is strongly coloured, but neither as idle nor as moving. See also [`Observation::other_state`].
+    pub banner_other: Option<OtherState>,
     pub has_banner: bool,
     pub last_moving: f64,
     /// Step size shown on the panel and when it was seen.
@@ -269,6 +318,13 @@ impl Observation {
 
     pub fn fresh(&self, now: f64) -> bool {
         self.pose.is_some() && now - self.t_read < 3.0
+    }
+
+    /// Locked, powered off or some other state, if the banner shows it now. Locked and powered off count without the
+    /// numbers too, which the panel may not show then.
+    pub fn other_state(&self, now: f64) -> Option<OtherState> {
+        let recent = now - self.t_frame < 3.0;
+        self.banner_other.filter(|o| self.fresh(now) || recent && *o != OtherState::Unknown)
     }
 
     /// Why the numbers are not read now, in a few words: no new picture, numbers that cannot be read, or ones held
@@ -313,7 +369,7 @@ impl TableReader {
         obs.has_banner = banner.is_some();
         let hue = banner.and_then(|b| frame.crop(b)).and_then(|img| banner_hue(&img));
         obs.busy = banner.and_then(|b| frame.crop(b)).and_then(|img| classify_banner(&img));
-        obs.banner_other = hue.is_some() && obs.busy.is_none();
+        obs.banner_other = hue.and_then(OtherState::of);
         if obs.busy == Some(true) {
             obs.last_moving = now;
         }
@@ -366,9 +422,34 @@ mod tests {
         assert_eq!(classify_banner(&solid([240, 160, 32])), Some(true));
         assert_eq!(classify_banner(&solid([60, 190, 100])), Some(false));
         assert_eq!(classify_banner(&solid([40, 42, 45])), None);
-        // Red is neither: some other state of the robot.
-        let red = solid([210, 40, 40]);
-        assert!(banner_hue(&red).is_some() && classify_banner(&red).is_none());
+        // The others are neither idle nor moving.
+        let other = |c| {
+            let img = solid(c);
+            assert_eq!(classify_banner(&img), None, "{c:?}");
+            banner_hue(&img).and_then(OtherState::of)
+        };
+        for red in [[210, 40, 40], [237, 66, 69], [231, 76, 60]] {
+            assert_eq!(other(red), Some(OtherState::PowerOff), "{red:?}");
+        }
+        for blue in [[52, 152, 219], [40, 90, 220], [88, 101, 242]] {
+            assert_eq!(other(blue), Some(OtherState::Locked), "{blue:?}");
+        }
+        assert_eq!(other([200, 40, 200]), Some(OtherState::Unknown));
+        assert_eq!(other([40, 42, 45]), None);
+        for known in [[240, 160, 32], [60, 190, 100]] {
+            assert_eq!(banner_hue(&solid(known)).and_then(OtherState::of), None);
+        }
+    }
+
+    #[test]
+    fn locked_and_powered_off_show_without_the_numbers() {
+        let mut obs = Observation { t_frame: 10.0, banner_other: Some(OtherState::PowerOff), ..Default::default() };
+        assert_eq!(obs.other_state(11.0), Some(OtherState::PowerOff));
+        assert_eq!(obs.other_state(14.0), None, "the picture is old");
+        obs.banner_other = Some(OtherState::Unknown);
+        assert_eq!(obs.other_state(11.0), None, "any colour may be something else in front of the panel");
+        obs.set_pose([0.0; 6], 10.0);
+        assert_eq!(obs.other_state(11.0), Some(OtherState::Unknown));
     }
 
     #[test]

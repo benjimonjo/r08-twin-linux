@@ -130,7 +130,12 @@ pub struct Core {
     role_wait: Option<(Target, f64)>,
     /// A standalone vote from the window bar, awaiting the plugin or the role update.
     role_vote: Option<RoleVote>,
+    /// Since when the robot has been locked or powered off.
+    blocked_since: Option<f64>,
 }
+
+/// How long the banner must show locked or power off before a running job stops (s): one bad picture does not end it.
+const STATE_STOPS: f64 = 0.5;
 
 pub type SharedCore = Arc<Mutex<Core>>;
 
@@ -181,6 +186,7 @@ impl Core {
             vote_start: None,
             role_wait: None,
             role_vote: None,
+            blocked_since: None,
         }
     }
 
@@ -373,6 +379,9 @@ impl Core {
 
     /// Why "Press for me" and the controller's Go cannot start a move. Without the role, Go may still vote for it.
     pub fn go_blocker(&self) -> Option<&'static str> {
+        if let Some(why) = self.state_blocker() {
+            return Some(why);
+        }
         if self.role_vote.is_some() {
             return Some("A vote for the Stream Controller role is already in progress.");
         }
@@ -496,7 +505,23 @@ impl Core {
         }
     }
 
-    /// Why the app cannot press panel buttons itself right now, if it cannot.
+    /// Why the robot itself cannot move now: locked or powered off, as its banner shows.
+    pub fn state_blocker(&self) -> Option<&'static str> {
+        self.obs.other_state(clock())?.blocks()
+    }
+
+    /// Why the app cannot move the robot by pressing buttons itself right now, if it cannot.
+    pub fn move_blocker(&self) -> Option<&'static str> {
+        self.state_blocker().or_else(|| self.press_blocker())
+    }
+
+    /// Why the app cannot press this button. Those that do not move the robot, such as the camera's, go while it is
+    /// locked or powered off.
+    pub fn button_blocker(&self, button: &str) -> Option<&'static str> {
+        if moves_robot(button) { self.move_blocker() } else { self.press_blocker() }
+    }
+
+    /// Why the app cannot press panel buttons itself right now, if it cannot, whatever the robot's own state.
     pub fn press_blocker(&self) -> Option<&'static str> {
         if self.camera_reset_running() {
             return Some("The camera is being reset for calibration.");
@@ -521,6 +546,10 @@ impl Core {
     pub fn start_job(&mut self, target: Target, mode: Mode) {
         // Asked for this move, whether it starts or not.
         let by = self.next_by.take().unwrap_or("you");
+        if let Some(why) = self.state_blocker() {
+            self.guide.banner = ("Not started".into(), why.into());
+            return self.log(Level::Warn, format!("Not started: {why}"));
+        }
         let why = if mode == Mode::Auto { self.press_blocker() } else { self.role_blocker() };
         if let Some(why) = why {
             return self.log(Level::Warn, why);
@@ -578,7 +607,7 @@ impl Core {
             } else {
                 self.log(Level::Warn, "Stop the running job first.");
             }
-        } else if let Some(why) = self.press_blocker() {
+        } else if let Some(why) = self.button_blocker(button) {
             self.log(Level::Warn, why);
         } else {
             self.send(button);
@@ -706,7 +735,8 @@ impl Core {
             } else if out.pause && self.guide.active() {
                 self.toggle_pause();
             } else if let Some(b) = &out.press {
-                let why = if self.guide.active() { Some("Stop the running job first.") } else { self.press_blocker() };
+                let why =
+                    if self.guide.active() { Some("Stop the running job first.") } else { self.button_blocker(b) };
                 match why {
                     Some(why) => {
                         self.log(Level::Warn, format!("Controller: {why}"));
@@ -1096,6 +1126,7 @@ impl Core {
         } else {
             self.guide.set_manual_wait(self.settings.motion_wait);
         }
+        self.stop_when_blocked(now);
         self.guide.joints = self.live.filter(IkSolution::reachable).map(|s| s.q);
         self.guide.press_gap = self.settings.press_gap;
         let events = std::mem::take(&mut self.events);
@@ -1116,6 +1147,19 @@ impl Core {
         self.notify_red(now);
     }
 
+    /// A running job ends when the robot is locked or loses its power: its presses would do nothing.
+    fn stop_when_blocked(&mut self, now: f64) {
+        let Some(why) = self.state_blocker() else { return self.blocked_since = None };
+        if now - *self.blocked_since.get_or_insert(now) < STATE_STOPS {
+            return;
+        }
+        if self.gap_test.as_ref().is_some_and(|t| t.done.is_none()) {
+            self.gap_test.iter_mut().for_each(|t| t.cancel(why));
+        }
+        let actions = self.guide.cancel(why);
+        self.run(actions);
+    }
+
     /// Measure the time the bot needs between presses: see [`crate::gap`].
     pub fn start_gap_test(&mut self, now: f64) {
         let why = if self.guide.active() {
@@ -1123,7 +1167,7 @@ impl Core {
         } else if !self.obs.fresh(now) {
             Some("The number table is not readable right now.")
         } else {
-            self.press_blocker()
+            self.move_blocker()
         };
         if let Some(why) = why {
             return self.log(Level::Warn, format!("Not measured: {why}"));
@@ -1138,13 +1182,13 @@ impl Core {
         }
     }
 
-    /// The red state the app is in, if any: as the window bar shows it. (title, detail)
+    /// The red state the app is in, if any, or that the robot is locked (blue): as the window bar shows it. (title, detail)
     fn red_state(&self, now: f64) -> Option<(String, String)> {
         let (title, detail) = &self.guide.banner;
         if title == "Needs attention" {
             Some((title.clone(), detail.clone()))
-        } else if self.obs.banner_other && self.obs.fresh(now) {
-            Some(("The robot is in another state".into(), "The panel's banner is neither IDLE nor MOVING".into()))
+        } else if let Some(other) = self.obs.other_state(now) {
+            Some((format!("The robot is {}", other.words()), other.detail().into()))
         } else if self.sim.is_none() && !self.obs.fresh(now) && self.obs.pose.is_some() {
             let why = self.obs.why_lost(now);
             Some((
@@ -1252,6 +1296,7 @@ pub fn spawn(core: &SharedCore, bank: &Arc<Mutex<DigitBank>>, repaint: impl Fn()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::OtherState;
 
     #[test]
     fn whole_picture_watch_can_request_thirty_fps() {
@@ -1354,6 +1399,55 @@ mod tests {
         assert!(core.vote_pending.is_none());
         assert!(core.role_wait.is_none());
         assert_eq!(core.guide.banner.0, "Voted");
+    }
+
+    /// A core whose plugin may press, with the numbers read and the banner in this state.
+    fn core_showing(state: Option<OtherState>) -> Core {
+        let mut core = Core::new(Settings::default(), 3);
+        core.plugin = Some(Status { role: "yes".into(), can_press: true, main: true, ..Default::default() });
+        core.obs.set_pose([60.0, 0.0, -18.0, 180.0, -3.0, 0.0], clock());
+        (core.obs.t_frame, core.obs.banner_other) = (clock(), state);
+        core
+    }
+
+    const ELSEWHERE: Target = [Some(62.0), None, None, None, None, None];
+
+    #[test]
+    fn no_move_starts_while_locked_or_powered_off() {
+        for state in [OtherState::Locked, OtherState::PowerOff] {
+            let mut core = core_showing(Some(state));
+            assert!(core.go_blocker().is_some() && core.move_blocker().is_some());
+            assert!(core.button_blocker("X+").is_some() && core.button_blocker("Cam Up").is_none());
+            for mode in [Mode::Assist, Mode::Auto] {
+                core.start_job(ELSEWHERE, mode);
+                assert!(!core.guide.active(), "{state:?} {mode:?}");
+                assert_eq!(core.guide.banner, ("Not started".into(), state.blocks().unwrap().into()));
+            }
+            core.go(ELSEWHERE, clock());
+            assert!(!core.guide.active());
+            core.obs.banner_other = None;
+            core.start_job(ELSEWHERE, Mode::Assist);
+            assert!(core.guide.active(), "unlocked: it goes");
+        }
+        assert!(core_showing(Some(OtherState::Unknown)).move_blocker().is_none());
+    }
+
+    #[test]
+    fn a_running_move_stops_when_the_robot_is_locked() {
+        let mut core = core_showing(None);
+        core.start_job(ELSEWHERE, Mode::Assist);
+        let now = clock();
+        core.obs.banner_other = Some(OtherState::Locked);
+        core.tick(now);
+        assert!(core.guide.active(), "one picture is not enough");
+        core.obs.banner_other = None;
+        core.tick(now + 0.4);
+        core.obs.banner_other = Some(OtherState::Locked);
+        core.tick(now + 0.6);
+        assert!(core.guide.active(), "counted from when it last turned locked");
+        core.tick(now + 1.2);
+        assert!(!core.guide.active());
+        assert_eq!(core.guide.banner, ("Stopped".into(), OtherState::Locked.blocks().unwrap().into()));
     }
 
     /// With no job running, the app's own presses count as clicks, which keeps the step size up to date. Not while the

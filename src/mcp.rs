@@ -12,7 +12,7 @@ use crate::guide::{Level, Mode};
 use crate::ipc::{UnixListener, UnixStream};
 use crate::limits;
 use crate::planner::describe_plan;
-use crate::reader::Frame;
+use crate::reader::{Frame, OtherState};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -360,7 +360,9 @@ fn status(c: &Core) -> String {
     }
     out.push(
         match (c.obs.busy, c.obs.banner_other) {
-            (_, true) => "Robot: in another state (see the stream)",
+            (_, Some(OtherState::Locked)) => "Robot: locked",
+            (_, Some(OtherState::PowerOff)) => "Robot: powered off",
+            (_, Some(OtherState::Unknown)) => "Robot: in another state (see the stream)",
             (Some(true), _) => "Robot: moving",
             (Some(false), _) => "Robot: idle",
             (None, _) => "Robot: state not read",
@@ -380,7 +382,7 @@ fn status(c: &Core) -> String {
             out.push(format!("Last: {title}: {detail}"));
         }
     }
-    out.push(match c.press_blocker() {
+    out.push(match c.move_blocker() {
         Some(why) => format!("A move cannot start now: {why}"),
         None => "A move can start now.".into(),
     });
@@ -461,7 +463,7 @@ fn move_to(core: &SharedCore, waypoints: &[Waypoint], args: &Value) -> Result<St
         if c.guide.active() {
             return Err("A move is already running. Wait for it (get_status), or stop it first.".into());
         }
-        if let Some(why) = c.press_blocker() {
+        if let Some(why) = c.move_blocker() {
             return Err(format!("A move cannot start: {why}"));
         }
         let others = c.other_controllers();
@@ -543,6 +545,7 @@ struct Shot {
     at: Instant,
     pose: Option<Pose>,
     busy: Option<bool>,
+    other: Option<OtherState>,
 }
 
 /// The first whole picture that came at `since` or later, waiting up to `wait` for it.
@@ -561,7 +564,7 @@ fn next_picture(core: &SharedCore, since: Instant, wait: Duration) -> Result<Sho
             if let Some(frame) = cap.whole_frame(since) {
                 let at = cap.whole_at().unwrap_or_else(Instant::now);
                 let pose = c.obs.pose.filter(|_| c.obs.fresh(clock()));
-                return Ok(Shot { frame, at, pose, busy: c.obs.busy });
+                return Ok(Shot { frame, at, pose, busy: c.obs.busy, other: c.obs.banner_other });
             }
         }
         if Instant::now() >= until {
@@ -618,7 +621,7 @@ fn shot_text(s: &Shot) -> String {
     let state = match s.busy {
         Some(true) => "moving",
         Some(false) => "idle",
-        None => "state not read",
+        None => s.other.map_or("state not read", OtherState::words),
     };
     format!("{pose}; robot {state}")
 }

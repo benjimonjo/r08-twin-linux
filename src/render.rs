@@ -22,10 +22,8 @@ pub struct Scene {
     pub twin_alpha: f32,
     /// Draw the robot and its tarp; off, only the objects (and the target, axes) are drawn.
     pub robot: bool,
-    /// Camera calibration for geometric projection of camera image into 3D space.
-    pub camera_projection: Option<crate::camera::Fit>,
-    /// Raw camera frame (BGRA) for texture upload during paint callback.
-    pub camera_frame: Option<(u32, u32, Vec<u8>)>,
+    /// The camera whose picture stands behind the robot, and the aspect of the scene it shows.
+    pub picture: Option<(crate::camera::Fit, f64)>,
 }
 
 /// How opaque the twin is over a camera's picture unless set, and its one colour there, so that it stands out from the
@@ -58,15 +56,14 @@ void main(){
   f_col = vec4(base*shade + vec3(spec), 1.0) * tint.a;
 }";
 
-/// Textured shader for camera projection
+/// For the camera's picture in the 3D view.
 const TEXTURED_VERTEX: &str = "#version 330
-uniform mat4 mvp; uniform mat4 model;
-layout(location=0) in vec3 in_pos;
-layout(location=1) in vec2 in_uv;
+uniform mat4 mvp;
+layout(location=0) in vec3 in_pos; layout(location=1) in vec2 in_uv;
 out vec2 v_uv;
 void main(){
   v_uv = in_uv;
-  gl_Position = mvp * model * vec4(in_pos, 1.0);
+  gl_Position = mvp * vec4(in_pos, 1.0);
 }";
 
 const TEXTURED_FRAGMENT: &str = "#version 330
@@ -74,18 +71,12 @@ uniform sampler2D texture_unit;
 in vec2 v_uv;
 out vec4 f_col;
 void main(){
-  f_col = texture(texture_unit, v_uv);
+  f_col = vec4(texture(texture_unit, v_uv).rgb, 1.0);
 }";
 
 struct Mesh {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
-    len: i32,
-}
-
-/// Textured mesh for camera projection (position + UV coordinates)
-struct TexturedMesh {
-    vao: glow::VertexArray,
     len: i32,
 }
 
@@ -101,10 +92,9 @@ pub struct Renderer {
     objects: Mesh,
     sheet: Mesh,
     sheet_version: Option<u64>,
-    /// Camera projection mesh (will be created when texture is available)
-    projection_mesh: Option<TexturedMesh>,
-    camera_texture: Option<glow::Texture>,
-    overlay_quad: Option<TexturedMesh>,
+    /// The camera's picture in 3D, and what it was made for.
+    picture: Mesh,
+    picture_for: Option<(crate::camera::Fit, f64)>,
 }
 
 fn bytes(v: &[Vertex]) -> &[u8] {
@@ -124,6 +114,21 @@ unsafe fn upload(gl: &glow::Context, v: &[Vertex]) -> Result<Mesh, String> {
         }
         gl.bind_vertex_array(None);
         Ok(Mesh { vao, vbo, len: v.len() as i32 })
+    }
+}
+
+/// An empty mesh of positions and the spots of a picture there.
+unsafe fn upload_textured(gl: &glow::Context) -> Result<Mesh, String> {
+    unsafe {
+        let (vao, vbo) = (gl.create_vertex_array()?, gl.create_buffer()?);
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        for (i, size, offset) in [(0, 3, 0), (1, 2, 12)] {
+            gl.enable_vertex_attrib_array(i);
+            gl.vertex_attrib_pointer_f32(i, size, glow::FLOAT, false, size_of::<[f32; 5]>() as i32, offset);
+        }
+        gl.bind_vertex_array(None);
+        Ok(Mesh { vao, vbo, len: 0 })
     }
 }
 
@@ -172,180 +177,45 @@ impl Renderer {
                 objects: upload(gl, &[])?,
                 sheet: upload(gl, &[])?,
                 sheet_version: None,
-                projection_mesh: None,
-                camera_texture: None,
-                overlay_quad: None,
+                picture: upload_textured(gl)?,
+                picture_for: None,
             })
         }
     }
 
-    /// Create a fullscreen quad for overlay mode (draws camera image as background)
-    pub fn create_overlay_quad(&mut self, gl: &glow::Context) -> Result<(), String> {
+    /// Draw the camera's picture behind everything, whichever side it is seen from.
+    unsafe fn paint_picture(&mut self, gl: &glow::Context, scene: &Scene, texture: glow::Texture) {
+        let Some((fit, aspect)) = &scene.picture else { return };
         unsafe {
-            // Fullscreen quad in clip space (-1 to 1), with UV coordinates
-            // Format: [x, y, z, u, v] per vertex = 5 floats = 20 bytes per vertex
-            let vertices: Vec<f32> = vec![
-                // Position (x, y, z) and UV (u, v)
-                -1.0, -1.0, 0.0, 0.0, 1.0, // Bottom left
-                1.0, -1.0, 0.0, 1.0, 1.0, // Bottom right
-                1.0, 1.0, 0.0, 1.0, 0.0, // Top right
-                -1.0, 1.0, 0.0, 0.0, 0.0, // Top left
-            ];
-
-            let vao = gl.create_vertex_array()?;
-            gl.bind_vertex_array(Some(vao));
-
-            let vbo = gl.create_buffer()?;
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-
-            // Convert f32 slice to u8 bytes (already in unsafe block)
-            let byte_slice: &[u8] = std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), vertices.len() * 4);
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, byte_slice, glow::STATIC_DRAW);
-
-            // Position attribute (location 0): 3 floats starting at offset 0
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
-
-            // UV attribute (location 1): 2 floats starting at offset 12
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 12);
-
-            gl.bind_vertex_array(None);
-
-            // Store as TexturedMesh since we're using textured program
-            self.overlay_quad = Some(TexturedMesh { vao, len: 6 });
-            Ok(())
-        }
-    }
-
-    /// Create a textured quad mesh for camera projection at the specified position and orientation
-    pub fn create_projection_mesh(&mut self, gl: &glow::Context, fit: &crate::camera::Fit) -> Result<(), String> {
-        unsafe {
-            // Create vertices for a quad in 3D space with UV coordinates
-            // Position the quad at the camera's location, facing its viewing direction
-            let rotation = nalgebra::Rotation3::new(nalgebra::Vector3::from(fit.turn));
-            let m = rotation.matrix();
-            let (right, down, ahead) = (m.row(0).transpose(), m.row(1).transpose(), m.row(2).transpose());
-
-            // Create a quad 1 unit in front of the camera
-            let cam_pos = nalgebra::Vector3::from(fit.at);
-            let size = 1.0;
-
-            // Four corners of the quad in camera space, transformed to world space
-            let v0 = cam_pos + ahead * size - right * (size / 2.0) - down * (size / 2.0);
-            let v1 = cam_pos + ahead * size + right * (size / 2.0) - down * (size / 2.0);
-            let v2 = cam_pos + ahead * size + right * (size / 2.0) + down * (size / 2.0);
-            let v3 = cam_pos + ahead * size - right * (size / 2.0) + down * (size / 2.0);
-
-            // Corners with UV coordinates: [x, y, z, u, v]
-            let corners: [[f32; 5]; 4] = [
-                [v0.x as f32, v0.y as f32, v0.z as f32, 0.0, 0.0], // bottom-left
-                [v1.x as f32, v1.y as f32, v1.z as f32, 1.0, 0.0], // bottom-right
-                [v2.x as f32, v2.y as f32, v2.z as f32, 1.0, 1.0], // top-right
-                [v3.x as f32, v3.y as f32, v3.z as f32, 0.0, 1.0], // top-left
-            ];
-
-            // Two triangles, as draw_arrays takes them: the shared corners twice.
-            let vertices = [0, 1, 2, 2, 3, 0].map(|i: usize| corners[i]);
-
-            let (vao, vbo) = (gl.create_vertex_array()?, gl.create_buffer()?);
-            gl.bind_vertex_array(Some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-
-            // Upload vertex data (position + UV)
-            let data: Vec<u8> = vertices.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &data, glow::STATIC_DRAW);
-
-            // Position attribute (location 0): 3 floats
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
-
-            // UV attribute (location 1): 2 floats
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 12);
-
-            gl.bind_vertex_array(None);
-
-            self.projection_mesh = Some(TexturedMesh { vao, len: vertices.len() as i32 });
-            Ok(())
-        }
-    }
-
-    /// Upload camera image texture from raw RGBA data
-    pub fn upload_camera_texture(
-        &mut self,
-        gl: &glow::Context,
-        width: u32,
-        height: u32,
-        data: &[u8],
-    ) -> Result<(), String> {
-        unsafe {
-            let texture = if let Some(tex) = self.camera_texture { tex } else { gl.create_texture()? };
-
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA as i32,
-                width as i32,
-                height as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(data)),
-            );
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-
-            self.camera_texture = Some(texture);
-            Ok(())
-        }
-    }
-
-    /// Draw into the current viewport. egui restores its own OpenGL state afterwards.
-    pub fn paint(&mut self, gl: &glow::Context, scene: &Scene) {
-        unsafe {
-            // Draw camera overlay background first (before closures that borrow self)
-            // Only in overlay mode: see_through is true and camera_projection is None
-            if scene.see_through && scene.camera_projection.is_none() && scene.camera_frame.is_some() {
-                if let Some((w, h, rgba_data)) = &scene.camera_frame {
-                    let _ = self.upload_camera_texture(gl, *w, *h, rgba_data);
-
-                    // Create overlay quad if needed
-                    if self.overlay_quad.is_none() {
-                        let _ = self.create_overlay_quad(gl);
-                    }
-
-                    // Draw fullscreen textured quad with camera image
-                    if let (Some(mesh), Some(texture)) = (&self.overlay_quad, self.camera_texture) {
-                        gl.use_program(Some(self.textured_program));
-
-                        // Disable depth test and culling for overlay background
-                        gl.disable(glow::DEPTH_TEST);
-                        gl.disable(glow::CULL_FACE);
-
-                        // Set up MVP matrix (identity for fullscreen quad in clip space)
-                        let identity: nalgebra::Matrix4<f64> = nalgebra::Matrix4::identity();
-                        let mvp_at = gl.get_uniform_location(self.textured_program, "mvp");
-                        gl.uniform_matrix_4_f32_slice(mvp_at.as_ref(), false, identity.cast::<f32>().as_slice());
-
-                        // Bind texture and set texture unit
-                        let tex_at = gl.get_uniform_location(self.textured_program, "texture_unit");
-                        gl.active_texture(glow::TEXTURE0);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                        gl.uniform_1_i32(tex_at.as_ref(), 0);
-
-                        gl.bind_vertex_array(Some(mesh.vao));
-                        gl.draw_arrays(glow::TRIANGLES, 0, mesh.len);
-                        gl.bind_texture(glow::TEXTURE_2D, None);
-
-                        // Re-enable depth test for twin rendering
-                        gl.enable(glow::DEPTH_TEST);
-                    }
-                }
+            if self.picture_for != scene.picture {
+                let surface = fit.picture_surface(*aspect);
+                let data: Vec<u8> = surface.iter().flatten().flat_map(|v| v.to_ne_bytes()).collect();
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.picture.vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &data, glow::STATIC_DRAW);
+                (self.picture.len, self.picture_for) = (surface.len() as i32, scene.picture.clone());
             }
+            let at = |n: &str| gl.get_uniform_location(self.textured_program, n);
+            gl.use_program(Some(self.textured_program));
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::BLEND);
+            gl.uniform_matrix_4_f32_slice(at("mvp").as_ref(), false, scene.view.mvp().cast::<f32>().as_slice());
+            gl.uniform_1_i32(at("texture_unit").as_ref(), 0);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.bind_vertex_array(Some(self.picture.vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, self.picture.len);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
 
+    /// Draw into the current viewport. egui restores its own OpenGL state afterwards. `texture` is the picture for
+    /// [`Scene::picture`].
+    pub fn paint(&mut self, gl: &glow::Context, scene: &Scene, texture: Option<glow::Texture>) {
+        unsafe {
+            if let Some(texture) = texture {
+                self.paint_picture(gl, scene, texture);
+            }
             let at = |n: &str| gl.get_uniform_location(self.program, n);
             let model_at = at("model");
             let set_model = |m: &Matrix4<f64>| {
@@ -456,52 +326,6 @@ impl Renderer {
                 gl.uniform_1_f32(at("lit").as_ref(), 0.0);
                 set_model(&Matrix4::new_translation(&fk.tip));
                 draw(&self.axes, glow::LINES);
-            }
-
-            // Render camera projection as textured quad at camera position if enabled
-            if let Some(camera_fit) = &scene.camera_projection {
-                // Upload camera frame texture if available
-                if let Some((w, h, rgba_data)) = &scene.camera_frame {
-                    let _ = self.upload_camera_texture(gl, *w, *h, rgba_data);
-                }
-
-                // Create projection mesh if needed
-                if self.projection_mesh.is_none() {
-                    let _ = self.create_projection_mesh(gl, camera_fit);
-                }
-
-                if let (Some(mesh), Some(texture)) = (&self.projection_mesh, self.camera_texture) {
-                    // Switch to textured program
-                    gl.use_program(Some(self.textured_program));
-
-                    // Set up MVP matrix
-                    let mvp_at = gl.get_uniform_location(self.textured_program, "mvp");
-                    gl.uniform_matrix_4_f32_slice(mvp_at.as_ref(), false, scene.view.mvp().cast::<f32>().as_slice());
-
-                    let model_at = gl.get_uniform_location(self.textured_program, "model");
-                    let identity: nalgebra::Matrix4<f64> = nalgebra::Matrix4::identity();
-                    gl.uniform_matrix_4_f32_slice(model_at.as_ref(), false, identity.cast::<f32>().as_slice());
-
-                    // Bind texture
-                    let tex_at = gl.get_uniform_location(self.textured_program, "texture_unit");
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    gl.uniform_1_i32(tex_at.as_ref(), 0);
-
-                    // Enable blending for transparency
-                    gl.enable(glow::BLEND);
-                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-
-                    // Draw the textured quad
-                    gl.bind_vertex_array(Some(mesh.vao));
-                    gl.draw_arrays(glow::TRIANGLES, 0, mesh.len);
-
-                    gl.disable(glow::BLEND);
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-
-                    // Switch back to main program
-                    gl.use_program(Some(self.program));
-                }
             }
 
             gl.bind_vertex_array(None);

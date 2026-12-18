@@ -132,7 +132,7 @@ writes; delete those to undo it.
    optional capture plugin (native code, Linux) where Phoenix keeps the video readable; otherwise use **Share a window…**.
 2. Watch the stream in Discord, then choose it in **Setup**. Or use **Share a window…** there, which also works without the
    plugin.
-3. Drag a box around the number table, and optionally around the IDLE/MOVING banner.
+3. Drag a box around the number table, and optionally around the status banner (IDLE, MOVING, locked or power off).
 4. On **Move**, type a target and choose:
    - **Guide me**: the next button is outlined in Discord and you press it.
    - **Press for me**: the app presses the buttons. It stops if a press has no effect, a move goes the wrong way, the
@@ -204,8 +204,8 @@ and drag an edge to resize. The settings open in a window of their own.
 Next to the name, the bar says what the robot and the app are doing, and the whole bar takes its colour. It shows the
 most pressing of these (and, for anything that takes a while, a progress bar: calibrating a camera and working it out, a
 picture or click tour, a route, a pick-up, the presses of a move, measuring the time between presses): a move that needs
-attention (red); the robot's panel in some other state than IDLE or MOVING (red); a paused move (amber); a move going
-on, with the route or tour and which press of how many (yellow); a vote or a second press of Go (amber); calibrating a
+attention (red); the robot locked (blue), powered off (red) or in some other state than IDLE or MOVING (red), as the
+panel's banner shows; a paused move (amber); a move going on, with the route or tour and which press of how many (yellow); a vote or a second press of Go (amber); calibrating a
 camera, taking the tour's pictures or making a camera better (yellow); the robot moving without a move of the app's
 (yellow); a route waiting for its next move (green); the robot idle (green); the read-out lost (red); nothing read yet
 (grey). Hover to see all that apply, in that order. Without the banner marked, moving is told from the numbers changing.
@@ -243,6 +243,9 @@ Moving the robot needs the **Stream Controller** role on its Discord server. The
 role, "Guide me", the panel buttons and a running job stop; "Press for me" and the controller's Go can only vote for it, as
 described above. Without the plugin
 the app cannot check, and cannot press anything either.
+
+While the panel's banner shows the robot locked (blue) or powered off (red), no move starts, the panel's buttons that move the
+robot are off, and a running job stops. ABORT and the camera's buttons still work. This needs the banner marked in **Setup**.
 
 If the numbers cannot be read for a moment, the job pauses without pressing anything and goes on when they are back. **Press for
 me** gives up after 30 s. Turns use no steps below 2° (0.5° if the angle tolerance is under 1°), as the stream shows whole degrees.
@@ -527,6 +530,10 @@ at the higher of **Camera image FPS** and **Scans per second**, up to 30 times a
 **Camera image FPS**, which defaults to the same rate as **Scans per second**. Whole pictures are uncompressed, so
 Discord or a backed-up local transfer may deliver fewer.
 
+**3D Project**, next to it, keeps the 3D view free to turn and zoom, with the camera's picture standing 1 m behind the robot's
+base, as large as that camera sees it there. Robot and picture line up as seen from the camera, and come apart as the view
+turns away from it.
+
 **Overlay**, next to it and on the Setup tab, sets what is drawn over the picture: how see-through the twin is (lower it to
 see the real robot through it), the robot, the objects and items, the base's outline (where the camera puts the base and
 corners marked for it; for a traced outline, pink points show matched mesh locations and links show the fit error), the
@@ -710,15 +717,16 @@ Touchpad and Mute need SDL's direct access to the controller, which needs the ud
 
 ## Settings
 
-When the app turns red (a move that needs attention, the robot in another state, or the read-out lost), a desktop notification
-says so, once each time, also while the window is minimised, and the window bar says why. **Play a sound when the app turns
-red**, under **Window**, gives that notification a warning sound, where the desktop plays notification sounds.
+When the app turns red (a move that needs attention, the robot powered off or in another state, or the read-out lost) or
+the robot is locked (blue), a desktop notification says so, once each time, also while the window is minimised, and the
+window bar says why. **Play a sound when the app turns red**, under **Window**, gives that notification a warning sound, where the desktop plays notification sounds.
 
 **Size of text and controls**, under **Window**, makes everything bigger or smaller; **Ctrl +** and **Ctrl −** do too, and
 **Ctrl 0** sets it back. The size is kept for the next start.
 
 The state in the window bar has a shape as well as a colour: a tick when idle, a dot while moving, a pause sign while the
-app waits for you, and a warning triangle when red. **?** in the window bar, or **F1**, lists every key and mouse action.
+app waits for you, a padlock when the robot is locked, and a warning triangle when red.
+**?** in the window bar, or **F1**, lists every key and mouse action.
 With **Tab** and **Shift Tab** the keyboard goes from control to control, the one it is on outlined in yellow, and
 **Enter** or **Space** presses it. The app can be used with a screen reader: its buttons and controls have names, and the
 drawn ones say what they do.
