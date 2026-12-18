@@ -1582,69 +1582,55 @@ impl App {
         });
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, Color32::from_rgb(0x12, 0x15, 0x1a));
-        // On a camera: its picture, and the twin over it as that camera sees it.
-        let picture = picture.filter(|_| self.cfg.camera_view);
-        let mut note = None;
-        let (vrect, view) = match &picture {
-            Some(frame) => {
+
+        // Draw camera image as overlay if enabled and picture exists
+        if self.cfg.camera_view {
+            if let Some(frame) = &picture {
                 let texture = self.picture_texture(ui.ctx(), frame);
                 let scale = (rect.width() / frame.w as f32).min(rect.height() / frame.h as f32);
                 let vrect =
                     Align2::CENTER_CENTER.align_size_within_rect(vec2(frame.w as f32, frame.h as f32) * scale, rect);
                 let full = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                p.image(texture, vrect, full, Color32::WHITE);
-                let fit = self
-                    .shown_camera(&self.view_thumb)
-                    .and_then(|i| self.cfg.cameras[i].fit.as_ref().map(|f| (f, self.cfg.cameras[i].aspect)))
-                    .filter(|(f, _)| camera::believable(f));
-                if fit.is_none() {
-                    note = Some(if self.cfg.cameras.iter().any(|c| c.fit.is_some()) {
-                        "The camera on the stream is not one that is set up: see 4. Cameras on the Setup tab."
-                    } else {
-                        "No camera is set up yet: see 4. Cameras on the Setup tab."
-                    });
-                }
-                (vrect, fit.map(|(f, aspect)| f.view(aspect, vrect.width() as f64, vrect.height() as f64)))
+                // Draw camera image with transparency so the 3D view is still visible and movable
+                p.image(texture, vrect, full, Color32::from_rgba_premultiplied(255, 255, 255, 180));
+            } else {
+                // No picture available message
+                p.text(
+                    rect.center_bottom() + vec2(0.0, -40.0),
+                    Align2::CENTER_CENTER,
+                    "No picture: share the stream on the Setup tab.",
+                    FontId::proportional(14.0),
+                    AMBER,
+                );
             }
-            None => {
-                let d = resp.drag_delta();
-                if self.grab.is_some()
-                    || self.grab_handle(
-                        ui,
-                        &resp,
-                        core,
-                        raw_pose,
-                        &self.camera.view(rect.width() as f64, rect.height() as f64),
-                        rect,
-                    )
-                {
-                    // A handle is dragged, not the view.
-                } else if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
-                    self.camera.orbit(d.x as f64, d.y as f64);
-                } else if resp.dragged() {
-                    self.camera.pan(d.x as f64, d.y as f64, rect.height() as f64);
-                    self.follow = false;
-                }
-                if resp.hovered() {
-                    self.camera.zoom(ui.input(|i| i.smooth_scroll_delta().y) as f64 / 50.0);
-                }
-                if self.cfg.camera_view {
-                    note = Some("No picture: share the stream on the Setup tab.");
-                }
-                (rect, Some(self.camera.view(rect.width() as f64, rect.height() as f64)))
-            }
-        };
-        if let Some(text) = note {
-            p.text(
-                rect.center_bottom() + vec2(0.0, -40.0),
-                Align2::CENTER_CENTER,
-                text,
-                FontId::proportional(14.0),
-                AMBER,
-            );
         }
+
+        // Always use normal 3D view controls (pan/zoom/orbit) regardless of camera overlay
+        let d = resp.drag_delta();
+        if self.grab.is_some()
+            || self.grab_handle(
+                ui,
+                &resp,
+                core,
+                raw_pose,
+                &self.camera.view(rect.width() as f64, rect.height() as f64),
+                rect,
+            )
+        {
+            // A handle is dragged, not the view.
+        } else if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+            self.camera.orbit(d.x as f64, d.y as f64);
+        } else if resp.dragged() {
+            self.camera.pan(d.x as f64, d.y as f64, rect.height() as f64);
+            self.follow = false;
+        }
+        if resp.hovered() {
+            self.camera.zoom(ui.input(|i| i.smooth_scroll_delta().y) as f64 / 50.0);
+        }
+
+        let (vrect, view) = (rect, Some(self.camera.view(rect.width() as f64, rect.height() as f64)));
         let Some(view) = view else { return self.view_bar(ui, rect) };
-        if picture.is_some() && self.grab.is_none() {
+        if self.grab.is_none() {
             self.grab_handle(ui, &resp, core, raw_pose, &view, vrect);
         }
         self.drag_handle(ui, core, raw_pose, &view, vrect);
@@ -1652,8 +1638,8 @@ impl App {
             self.joints_to_fields(core);
         }
         let mut objects = Vec::new();
-        let show_objects = picture.is_none() || self.cfg.settings.overlay_objects;
-        for (i, o) in self.cfg.objects.iter().enumerate().filter(|_| show_objects) {
+        // Always show objects when camera overlay is on (transparency controlled separately)
+        for (i, o) in self.cfg.objects.iter().enumerate() {
             model::object_mesh(o, self.selected == Some(i), &mut objects);
         }
         let ghost_color = if self.ghost.as_ref().is_some_and(|g| g.1.reachable()) { GREEN } else { AMBER };
@@ -1670,9 +1656,9 @@ impl App {
             sheet: self.sheet.clone(),
             axes: self.cfg.settings.show_axes,
             reach: self.cfg.settings.show_reach,
-            see_through: picture.is_some(),
-            twin_alpha: self.cfg.settings.overlay_alpha,
-            robot: picture.is_none() || self.cfg.settings.overlay_robot,
+            see_through: false, // Camera overlay doesn't use see-through mode anymore
+            twin_alpha: 1.0,    // Full opacity for normal 3D view
+            robot: true,        // Always show robot in normal 3D mode
         };
         if let Some(r) = self.renderer.clone() {
             p.add(egui::PaintCallback {
@@ -1703,7 +1689,8 @@ impl App {
                 }
             }
         }
-        if picture.is_some() && self.cfg.settings.overlay_base {
+        // Show base outline if overlay_base is enabled (works with camera overlay too)
+        if self.cfg.settings.overlay_base {
             self.base_on_picture(&p, vrect);
         }
         self.draw_handles(&p, &view, vrect, raw_pose, core.guide.active());
@@ -1720,7 +1707,8 @@ impl App {
             }
         }
         let picking = self.run.as_ref().filter(|r| r.pick).map(|r| r.name.clone());
-        for (i, it) in self.cfg.items.iter().enumerate().filter(|_| show_objects) {
+        // Always show items (no filtering by picture state)
+        for (i, it) in self.cfg.items.iter().enumerate() {
             let lit = self.item_sel == Some(i) || picking.as_deref() == Some(it.name.as_str());
             let color = if lit { YELLOW } else { Color32::from_rgb(0xf0, 0x9a, 0x38) };
             let (a, b) = it.line();
