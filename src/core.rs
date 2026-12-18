@@ -106,6 +106,8 @@ pub struct Core {
     pub pad_free: [f64; 6],
     /// Is the app's window in the foreground? Set by the window. The controller moves nothing while it is not.
     pub window_focused: bool,
+    /// Keeps when the numbers were lost.
+    losses: crate::losses::Watch,
     /// The red state that was last notified, so that each is notified once.
     red_notified: Option<String>,
     /// Measuring the time the bot needs between presses.
@@ -166,6 +168,7 @@ impl Core {
             pad_stop: false,
             pad_free: [f64::NEG_INFINITY; 6],
             window_focused: true,
+            losses: Default::default(),
             red_notified: None,
             gap_test: None,
             measured_gap: None,
@@ -267,7 +270,7 @@ impl Core {
     /// Keep where the robot goes past the model's limits.
     fn look_beyond(&mut self, pose: &crate::common::Pose, q: &Joints) {
         use crate::beyond::Seen;
-        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let wall = wall_clock();
         match self.beyond.look(wall, pose, q) {
             Seen::Within | Seen::Going => {}
             Seen::Began(what) => self.log(
@@ -904,6 +907,7 @@ impl Core {
         self.refusals = crate::refusals::recent(&path, 200);
         if let Some(dir) = path.parent() {
             self.beyond.lines = crate::refusals::recent(&dir.join(crate::beyond::FILE), 100);
+            self.losses.file = Some(dir.join(crate::losses::FILE));
         }
         self.refusal_file = Some(path);
     }
@@ -1145,6 +1149,24 @@ impl Core {
         let actions = self.guide.tick(now, &self.obs, &events, &self.settings);
         self.run(actions);
         self.notify_red(now);
+        if self.sim.is_none() {
+            let line = self.losses.look(&self.obs, now, wall_clock(), self.whole_picture);
+            self.keep_loss(line);
+        }
+    }
+
+    fn keep_loss(&mut self, line: Option<String>) {
+        if let Some(line) = line
+            && let Err(e) = self.losses.keep(&line)
+        {
+            self.log(Level::Warn, format!("The lost read-out was not kept in {}: {e}", crate::losses::FILE));
+        }
+    }
+
+    /// The app is closing: if the numbers are lost now, that is kept too.
+    pub fn close_losses(&mut self, now: f64) {
+        let line = self.losses.close(now, wall_clock());
+        self.keep_loss(line);
     }
 
     /// A running job ends when the robot is locked or loses its power: its presses would do nothing.
@@ -1291,6 +1313,11 @@ pub fn spawn(core: &SharedCore, bank: &Arc<Mutex<DigitBank>>, repaint: impl Fn()
             }
         }
     });
+}
+
+/// Seconds since 1970.
+fn wall_clock() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

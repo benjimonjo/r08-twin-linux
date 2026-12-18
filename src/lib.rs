@@ -27,6 +27,8 @@ pub mod items;
 pub mod kinematics;
 pub mod latency;
 pub mod limits;
+#[cfg(target_os = "linux")]
+pub mod losses;
 pub mod mcp;
 pub mod model;
 pub mod moves;
@@ -36,7 +38,6 @@ pub mod pad_view;
 pub mod panel;
 pub mod planner;
 mod plugin_setup;
-#[cfg(target_os = "linux")]
 pub mod portal;
 pub mod reach;
 pub mod reader;

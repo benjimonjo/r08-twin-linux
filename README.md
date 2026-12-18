@@ -616,6 +616,11 @@ more outside the box the controller is taken to keep it in, the furthest place i
 lists them under **Seen past the model's limits**, and `beyond.txt` in the settings' folder keeps them, one line each,
 with the pose and joints, so the limits can be put right.
 
+When the robot's numbers cannot be read for 3 seconds, a line is added to `readout-losses.txt` in the settings' folder at
+once: when they were last read (UTC), why (no new picture of the stream, which numbers could not be read, or numbers held
+back as jumps), whether the whole picture was being fetched, and the last position. Another line says when they came back
+and after how long, or that the app was closed before that.
+
 ## Stream tab
 
 Shows what the plugin knows about the streams on the robot's server (who, where, channel status, viewers, picture size), the

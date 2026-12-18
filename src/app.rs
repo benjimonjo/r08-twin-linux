@@ -7625,6 +7625,7 @@ impl eframe::App for App {
         let mut core = self.core.lock().unwrap();
         core.cancel_camera_reset_sequence();
         core.stop_job();
+        core.close_losses(clock());
         drop(core);
         self.save_at = 0.0;
         self.save_if_changed(clock());

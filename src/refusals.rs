@@ -38,14 +38,6 @@ impl Refusal {
     }
 
     fn line_ending(&self, how: &str) -> String {
-        let at: Vec<String> = (0..6)
-            .map(|i| {
-                let (v, unit) = (self.pose[i], UNITS[i].trim());
-                let gap = if i < 3 { " " } else { "" };
-                let digits = if i < 3 { 1 } else { 0 };
-                format!("{} {v:+.digits$}{gap}{unit}", AXES[i])
-            })
-            .collect();
         let joints = self.joints.map_or("not known".to_owned(), |j| {
             (0..6).map(|i| format!("J{} {:+.1}°", i + 1, j[i])).collect::<Vec<_>>().join(", ")
         });
@@ -54,7 +46,7 @@ impl Refusal {
             utc(self.when),
             self.button,
             fmt_step(self.level),
-            at.join(", "),
+            place(&self.pose),
             joints,
             how
         )
@@ -171,6 +163,19 @@ pub fn recent(path: &Path, n: usize) -> Vec<String> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
+}
+
+/// A whole position in words, as the panel has it.
+pub fn place(pose: &Pose) -> String {
+    let at: Vec<String> = (0..6)
+        .map(|i| {
+            let (v, unit) = (pose[i], UNITS[i].trim());
+            let gap = if i < 3 { " " } else { "" };
+            let digits = if i < 3 { 1 } else { 0 };
+            format!("{} {v:+.digits$}{gap}{unit}", AXES[i])
+        })
+        .collect();
+    at.join(", ")
 }
 
 /// Seconds since 1970 as a date and time, UTC.
