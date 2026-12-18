@@ -3,18 +3,18 @@
 Finds Camera 1 from the steel plate the robot stands on. Survey the plate once; after that, every time the camera is
 re-aimed, two rough clicks on the plate's far corners are enough.
 
-## Fix this in the app first
+The app does all this itself now: **Calibrate camera** aims the camera by the plate and surveys it again (`src/camera/plate.rs`).
+These scripts are what that was worked out with, and check it.
 
-**The stream is a 4:3 picture stretched to 16:9.** The app assumes square pixels, so no camera can fit: its saved fits
+## The picture's shape
+
+**The stream is a 4:3 picture stretched to 16:9.** The app once assumed square pixels, so no camera could fit: its fits
 put the flange 22-59 px from where it is (640 x 360), although their "arm" scores were 71-85 %.
 
 - Arm geometry: freeing the pixel shape gives 0.750 and drops the misfit from 10.4 to 1.9 px. Nothing else does.
 - Background only, no robot involved: 0.765 +/- 0.016.
 
-In the app, pass **4/3** as `aspect` to the `camera.rs` and `flange.rs` functions instead of width / height, including
-the `"aspect"` written to `pictures.json`. `Fit::view()` (the 3D overlay) needs the same 4:3 shape, then stretched to the
-window. Also use `bend` = -0.183 at zoom 1; it was 0. Old fits must be redone. I could not build the app from the zip, so
-this change is untested there.
+The app now uses 4/3 (`scene_aspect` in `src/camera.rs`) and a `bend` of -0.1835 at zoom 1.
 
 ## The surveyed plate (base frame: metres, z = 0 on the plate)
 

@@ -355,12 +355,12 @@ surface, its joints as a blue line, the panel's X, Y and Z at the spike's tip, a
 model and the tool fit the real robot.
 
 On the **Setup** tab, with the picture shared and the arm somewhere the camera sees it well, press **Calibrate camera**
-under **4. Cameras**. It first presses **Reset Camera**, **Cam Left**, **Cam Up**, then **Reset Camera** again, waiting
-between each press and for the view to settle. It then:
+under **4. Cameras**, and leave the camera still until it is done. Do this once for each camera. It goes by itself:
 
-1. It uses that reset view for calibration. Leave the camera still until calibration finishes. If that view differs from
-   the previous fit, its zoom is worked out again. It makes an entry for the camera on the stream if there is none yet,
-   linked to the panel's camera number.
+1. It makes an entry for the camera on the stream if there is none yet, linked to the panel's camera number. Then it presses
+   **Reset Camera**, **Cam Left**, **Cam Up** and **Reset Camera** again, waiting after each for the view to settle, and
+   calibrates in that view: cameras 1 and 2 at the zoom the reset gives them, 1× and 4×, any other at the zoom set for it.
+   If the view is not the one it had before, the old fit and the points clicked in the old view are dropped.
 2. It moves the arm by itself, pressing for you, to up to 14 poses swung round the base to 42° each side (as far as
    J1's limits allow with room to spare) and in and out of where it is now, never lower, so the camera is worked out
    over the whole of where the arm goes. Only the joint limits are checked, not other things in the cell, so start it
@@ -427,9 +427,10 @@ the plate from all of Camera 1's sets, and from all but each in turn.
 
 **From earlier pictures**, next to **Calibrate camera**, works the camera on the stream out again from pictures taken
 before, without moving the arm: those taken since the app was opened, if there are 6, or else the newest saved ones of
-its view.
-Camera calibration uses the normal yellow-arm image fit by default. Turn on **Use local AI to find the spike tip during
-calibration** to try local vision landmarks instead; the fit checks still apply and it falls back to the normal method
+its view. It needs neither the plugin nor the robot's numbers.
+
+Calibration uses the yellow arm by default. Turn on **Use local AI to find the spike tip during calibration**, under
+**Local AI (optional)**, to try local vision landmarks instead; the fit checks still apply and it falls back to the normal method
 if the AI is unavailable or its marks do not fit. Only a loopback Ollama address is used; calibration pictures are
 never sent to a remote AI server.
 
@@ -472,8 +473,7 @@ correspondences refine the fit together with the plate edges and saved arm pictu
 16:9 picture) behind a 4.7–94 mm zoom lens: at 1× they see 37° high, at 2× 19°, at 4× 9.6°. After Reset Camera, the
 front camera is at 1× and the side camera at 4×. Set it next to **Calibrate camera** for the camera on the stream (for
 one that is not set up yet, tick **known** and type it), or under the camera; the fit then keeps to it, and × forgets it.
-Calibration keeps the current PTZ position. If the zoom is unknown or has changed since the previous fit, it is estimated
-from the pictures; set it next to **Calibrate camera** if you know it for a surer distance.
+**Calibrate camera** sets it itself for cameras 1 and 2, as it resets the view first.
 It matters: a camera far away and zoomed in looks much like one nearer and wider, so without the zoom the camera's
 distance comes from small differences and may be some way off. Unknown, it is worked out, never wider than 1×; where a lens left free
 slides to a narrow one far beyond where any stream camera stands, the fit keeps the lens it started from instead. When the zoom of a
