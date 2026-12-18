@@ -1633,6 +1633,11 @@ impl App {
             None
         };
 
+        // Convert camera frame to RGBA for texture upload
+        let camera_frame = picture.as_ref().map(|f| {
+            (f.w as u32, f.h as u32, f.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect::<Vec<u8>>())
+        });
+
         let scene = Scene {
             view: view.clone(),
             joints: self.q_vis,
@@ -1650,6 +1655,7 @@ impl App {
             twin_alpha: 1.0,    // Full opacity for normal 3D view
             robot: true,        // Always show robot in normal 3D mode
             camera_projection,  // Pass camera fit for geometric projection
+            camera_frame,       // Pass camera frame data for texture upload
         };
         if let Some(r) = self.renderer.clone() {
             p.add(egui::PaintCallback {

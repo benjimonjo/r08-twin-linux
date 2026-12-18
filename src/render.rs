@@ -24,6 +24,8 @@ pub struct Scene {
     pub robot: bool,
     /// Camera calibration for geometric projection of camera image into 3D space.
     pub camera_projection: Option<crate::camera::Fit>,
+    /// Raw camera frame (BGRA) for texture upload during paint callback.
+    pub camera_frame: Option<(u32, u32, Vec<u8>)>,
 }
 
 /// How opaque the twin is over a camera's picture unless set, and its one colour there, so that it stands out from the
@@ -56,7 +58,33 @@ void main(){
   f_col = vec4(base*shade + vec3(spec), 1.0) * tint.a;
 }";
 
+/// Textured shader for camera projection
+const TEXTURED_VERTEX: &str = "#version 330
+uniform mat4 mvp; uniform mat4 model;
+layout(location=0) in vec3 in_pos;
+layout(location=1) in vec2 in_uv;
+out vec2 v_uv;
+void main(){
+  v_uv = in_uv;
+  gl_Position = mvp * model * vec4(in_pos, 1.0);
+}";
+
+const TEXTURED_FRAGMENT: &str = "#version 330
+uniform sampler2D texture_unit;
+in vec2 v_uv;
+out vec4 f_col;
+void main(){
+  f_col = texture(texture_unit, v_uv);
+}";
+
 struct Mesh {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    len: i32,
+}
+
+/// Textured mesh for camera projection (position + UV coordinates)
+struct TexturedMesh {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     len: i32,
@@ -64,6 +92,7 @@ struct Mesh {
 
 pub struct Renderer {
     program: glow::Program,
+    textured_program: glow::Program,
     links: Vec<Mesh>,
     floor: Mesh,
     plate: Mesh,
@@ -73,6 +102,9 @@ pub struct Renderer {
     objects: Mesh,
     sheet: Mesh,
     sheet_version: Option<u64>,
+    /// Camera projection mesh (will be created when texture is available)
+    projection_mesh: Option<TexturedMesh>,
+    camera_texture: Option<glow::Texture>,
 }
 
 fn bytes(v: &[Vertex]) -> &[u8] {
@@ -112,8 +144,26 @@ impl Renderer {
             if !gl.get_program_link_status(program) {
                 return Err(gl.get_program_info_log(program));
             }
+
+            // Create textured program for camera projection
+            let textured_program = gl.create_program()?;
+            for (kind, src) in [(glow::VERTEX_SHADER, TEXTURED_VERTEX), (glow::FRAGMENT_SHADER, TEXTURED_FRAGMENT)] {
+                let s = gl.create_shader(kind)?;
+                gl.shader_source(s, src);
+                gl.compile_shader(s);
+                if !gl.get_shader_compile_status(s) {
+                    return Err(gl.get_shader_info_log(s));
+                }
+                gl.attach_shader(textured_program, s);
+            }
+            gl.link_program(textured_program);
+            if !gl.get_program_link_status(textured_program) {
+                return Err(gl.get_program_info_log(textured_program));
+            }
+
             Ok(Self {
                 program,
+                textured_program,
                 links: model::robot_parts().iter().map(|p| upload(gl, p)).collect::<Result<_, _>>()?,
                 floor: upload(gl, &model::floor_lines())?,
                 plate: upload(gl, &model::steel_plate())?,
@@ -122,7 +172,93 @@ impl Renderer {
                 objects: upload(gl, &[])?,
                 sheet: upload(gl, &[])?,
                 sheet_version: None,
+                projection_mesh: None,
+                camera_texture: None,
             })
+        }
+    }
+
+    /// Create a textured quad mesh for camera projection at the specified position and orientation
+    pub fn create_projection_mesh(&mut self, gl: &glow::Context, fit: &crate::camera::Fit) -> Result<(), String> {
+        unsafe {
+            // Create vertices for a quad in 3D space with UV coordinates
+            // Position the quad at the camera's location, facing its viewing direction
+            let rotation = nalgebra::Rotation3::new(nalgebra::Vector3::from(fit.turn));
+            let m = rotation.matrix();
+            let (right, down, ahead) = (m.row(0).transpose(), m.row(1).transpose(), m.row(2).transpose());
+
+            // Create a quad 1 unit in front of the camera
+            let cam_pos = nalgebra::Vector3::from(fit.at);
+            let size = 1.0;
+
+            // Four corners of the quad in camera space, transformed to world space
+            let v0 = cam_pos + ahead * size - right * (size / 2.0) - down * (size / 2.0);
+            let v1 = cam_pos + ahead * size + right * (size / 2.0) - down * (size / 2.0);
+            let v2 = cam_pos + ahead * size + right * (size / 2.0) + down * (size / 2.0);
+            let v3 = cam_pos + ahead * size - right * (size / 2.0) + down * (size / 2.0);
+
+            // Vertices with UV coordinates: [x, y, z, u, v]
+            let vertices: Vec<[f32; 5]> = vec![
+                [v0.x as f32, v0.y as f32, v0.z as f32, 0.0, 0.0], // bottom-left
+                [v1.x as f32, v1.y as f32, v1.z as f32, 1.0, 0.0], // bottom-right
+                [v2.x as f32, v2.y as f32, v2.z as f32, 1.0, 1.0], // top-right
+                [v3.x as f32, v3.y as f32, v3.z as f32, 0.0, 1.0], // top-left
+            ];
+
+            let indices: [u16; 6] = [0, 1, 2, 2, 3, 0]; // Two triangles
+
+            let (vao, vbo) = (gl.create_vertex_array()?, gl.create_buffer()?);
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+
+            // Upload vertex data (position + UV)
+            let data: Vec<u8> = vertices.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &data, glow::STATIC_DRAW);
+
+            // Position attribute (location 0): 3 floats
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
+
+            // UV attribute (location 1): 2 floats
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 12);
+
+            gl.bind_vertex_array(None);
+
+            self.projection_mesh = Some(TexturedMesh { vao, vbo, len: 6 });
+            Ok(())
+        }
+    }
+
+    /// Upload camera image texture from raw RGBA data
+    pub fn upload_camera_texture(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> Result<(), String> {
+        unsafe {
+            let texture = if let Some(tex) = self.camera_texture { tex } else { gl.create_texture()? };
+
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                width as i32,
+                height as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(data)),
+            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            self.camera_texture = Some(texture);
+            Ok(())
         }
     }
 
@@ -242,17 +378,49 @@ impl Renderer {
             }
 
             // Render camera projection as textured quad at camera position if enabled
-            if let Some(_camera_fit) = &scene.camera_projection {
-                // Create a quad in 3D space at the camera's position and orientation
-                // This would require:
-                // 1. Getting the camera texture
-                // 2. Creating a textured quad mesh
-                // 3. Rendering it with proper UV coordinates
+            if let Some(camera_fit) = &scene.camera_projection {
+                // Upload camera frame texture if available
+                if let Some((w, h, rgba_data)) = &scene.camera_frame {
+                    let _ = self.upload_camera_texture(gl, *w, *h, rgba_data);
+                }
 
-                // For now, this is a placeholder - full implementation would need:
-                // - Access to the camera image texture from app.rs
-                // - Shader support for textured rendering
-                // - Mesh generation for the projection surface
+                // Create projection mesh if needed
+                if self.projection_mesh.is_none() {
+                    let _ = self.create_projection_mesh(gl, camera_fit);
+                }
+
+                if let (Some(mesh), Some(texture)) = (&self.projection_mesh, self.camera_texture) {
+                    // Switch to textured program
+                    gl.use_program(Some(self.textured_program));
+
+                    // Set up MVP matrix
+                    let mvp_at = gl.get_uniform_location(self.textured_program, "mvp");
+                    gl.uniform_matrix_4_f32_slice(mvp_at.as_ref(), false, scene.view.mvp().cast::<f32>().as_slice());
+
+                    let model_at = gl.get_uniform_location(self.textured_program, "model");
+                    let identity: nalgebra::Matrix4<f64> = nalgebra::Matrix4::identity();
+                    gl.uniform_matrix_4_f32_slice(model_at.as_ref(), false, identity.cast::<f32>().as_slice());
+
+                    // Bind texture
+                    let tex_at = gl.get_uniform_location(self.textured_program, "texture_unit");
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    gl.uniform_1_i32(tex_at.as_ref(), 0);
+
+                    // Enable blending for transparency
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+
+                    // Draw the textured quad
+                    gl.bind_vertex_array(Some(mesh.vao));
+                    gl.draw_arrays(glow::TRIANGLES, 0, mesh.len);
+
+                    gl.disable(glow::BLEND);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+
+                    // Switch back to main program
+                    gl.use_program(Some(self.program));
+                }
             }
 
             gl.bind_vertex_array(None);
