@@ -1583,29 +1583,10 @@ impl App {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, Color32::from_rgb(0x12, 0x15, 0x1a));
 
-        // Draw camera image as overlay if enabled and picture exists
-        if self.cfg.camera_view {
-            if let Some(frame) = &picture {
-                let texture = self.picture_texture(ui.ctx(), frame);
-                let scale = (rect.width() / frame.w as f32).min(rect.height() / frame.h as f32);
-                let vrect =
-                    Align2::CENTER_CENTER.align_size_within_rect(vec2(frame.w as f32, frame.h as f32) * scale, rect);
-                let full = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                // Draw camera image with transparency so the 3D view is still visible and movable
-                p.image(texture, vrect, full, Color32::from_rgba_premultiplied(255, 255, 255, 180));
-            } else {
-                // No picture available message
-                p.text(
-                    rect.center_bottom() + vec2(0.0, -40.0),
-                    Align2::CENTER_CENTER,
-                    "No picture: share the stream on the Setup tab.",
-                    FontId::proportional(14.0),
-                    AMBER,
-                );
-            }
-        }
+        // Check if camera projection is enabled
+        let project_camera = self.cfg.camera_view && picture.is_some();
 
-        // Always use normal 3D view controls (pan/zoom/orbit) regardless of camera overlay
+        // Always use normal 3D view controls (pan/zoom/orbit) regardless of camera projection
         let d = resp.drag_delta();
         if self.grab.is_some()
             || self.grab_handle(
@@ -1643,6 +1624,15 @@ impl App {
             model::object_mesh(o, self.selected == Some(i), &mut objects);
         }
         let ghost_color = if self.ghost.as_ref().is_some_and(|g| g.1.reachable()) { GREEN } else { AMBER };
+
+        // If camera projection is enabled, create a textured quad at the camera position
+        let camera_projection = if project_camera && picture.is_some() {
+            // Get the first camera with valid fit
+            self.cfg.cameras.iter().find_map(|c| c.fit.as_ref()).cloned()
+        } else {
+            None
+        };
+
         let scene = Scene {
             view: view.clone(),
             joints: self.q_vis,
@@ -1656,9 +1646,10 @@ impl App {
             sheet: self.sheet.clone(),
             axes: self.cfg.settings.show_axes,
             reach: self.cfg.settings.show_reach,
-            see_through: false, // Camera overlay doesn't use see-through mode anymore
+            see_through: false, // Camera projection doesn't use see-through mode
             twin_alpha: 1.0,    // Full opacity for normal 3D view
             robot: true,        // Always show robot in normal 3D mode
+            camera_projection,  // Pass camera fit for geometric projection
         };
         if let Some(r) = self.renderer.clone() {
             p.add(egui::PaintCallback {

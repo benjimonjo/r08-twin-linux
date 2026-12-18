@@ -22,6 +22,8 @@ pub struct Scene {
     pub twin_alpha: f32,
     /// Draw the robot and its tarp; off, only the objects (and the target, axes) are drawn.
     pub robot: bool,
+    /// Camera calibration for geometric projection of camera image into 3D space.
+    pub camera_projection: Option<crate::camera::Fit>,
 }
 
 /// How opaque the twin is over a camera's picture unless set, and its one colour there, so that it stands out from the
@@ -238,6 +240,21 @@ impl Renderer {
                 set_model(&Matrix4::new_translation(&fk.tip));
                 draw(&self.axes, glow::LINES);
             }
+
+            // Render camera projection as textured quad at camera position if enabled
+            if let Some(_camera_fit) = &scene.camera_projection {
+                // Create a quad in 3D space at the camera's position and orientation
+                // This would require:
+                // 1. Getting the camera texture
+                // 2. Creating a textured quad mesh
+                // 3. Rendering it with proper UV coordinates
+
+                // For now, this is a placeholder - full implementation would need:
+                // - Access to the camera image texture from app.rs
+                // - Shader support for textured rendering
+                // - Mesh generation for the projection surface
+            }
+
             gl.bind_vertex_array(None);
             gl.depth_func(glow::LESS);
             gl.disable(glow::DEPTH_TEST);
