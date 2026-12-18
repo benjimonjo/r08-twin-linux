@@ -1,6 +1,6 @@
 //! Automatic object detection from camera frames.
-use crate::model::Camera;
-use image::{GrayImage, Luma};
+use crate::camera::Camera;
+use crate::imgproc::Gray;
 
 /// A detected object in a camera frame.
 #[derive(Debug, Clone)]
@@ -27,30 +27,30 @@ pub enum Shape {
 }
 
 /// Detect objects in a camera frame.
-pub fn detect_objects(img: &GrayImage, camera: &Camera) -> Vec<Detection> {
+pub fn detect_objects(img: &Gray, _camera: &Camera) -> Vec<Detection> {
     let mut detections = Vec::new();
 
     // Simple thresholding to find bright objects against background
     let threshold = 128u8;
-    let mut mask = GrayImage::new(img.width(), img.height());
+    let mut mask_data = vec![0u8; img.w * img.h];
 
-    for (x, y, pixel) in img.enumerate_pixels() {
-        if pixel[0] > threshold {
-            mask.put_pixel(x, y, Luma([255u8]));
+    for i in 0..img.data.len() {
+        if img.data[i] > threshold {
+            mask_data[i] = 255;
         }
     }
 
     // Find connected components (simple flood-fill approach)
-    let mut visited = vec![false; (img.width() * img.height()) as usize];
-    let width = img.width();
-    let height = img.height();
+    let mut visited = vec![false; img.w * img.h];
+    let width = img.w;
+    let height = img.h;
 
     for y in 0..height {
         for x in 0..width {
-            let idx = (y * width + x) as usize;
-            if !visited[idx] && mask.get_pixel(x, y)[0] > 0 {
+            let idx = y * width + x;
+            if !visited[idx] && mask_data[idx] > 0 {
                 // Found a region - analyze it
-                if let Some(detection) = analyze_region(&mask, x, y, &mut visited, camera) {
+                if let Some(detection) = analyze_region(&mask_data, x, y, &mut visited, width, height) {
                     detections.push(detection);
                 }
             }
@@ -62,21 +62,19 @@ pub fn detect_objects(img: &GrayImage, camera: &Camera) -> Vec<Detection> {
 
 /// Analyze a connected region to determine shape.
 fn analyze_region(
-    mask: &GrayImage,
-    start_x: u32,
-    start_y: u32,
+    mask: &[u8],
+    start_x: usize,
+    start_y: usize,
     visited: &mut Vec<bool>,
-    _camera: &Camera,
+    width: usize,
+    height: usize,
 ) -> Option<Detection> {
-    let width = mask.width();
-    let height = mask.height();
-
     // Simple flood fill to collect all pixels in the region
     let mut region = Vec::new();
     let mut stack = vec![(start_x, start_y)];
-    let mut min_x = u32::MAX;
+    let mut min_x = usize::MAX;
     let mut max_x = 0;
-    let mut min_y = u32::MAX;
+    let mut min_y = usize::MAX;
     let mut max_y = 0;
 
     while let Some((x, y)) = stack.pop() {
@@ -84,8 +82,8 @@ fn analyze_region(
             continue;
         }
 
-        let idx = (y * width + x) as usize;
-        if visited[idx] || mask.get_pixel(x, y)[0] == 0 {
+        let idx = y * width + x;
+        if visited[idx] || mask[idx] == 0 {
             continue;
         }
 

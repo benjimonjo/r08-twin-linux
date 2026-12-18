@@ -3106,12 +3106,39 @@ impl App {
                 return;
             }
 
-            ui.horizontal(|ui| {
-                if ui.button("Detect objects in this view").clicked() {
-                    // TODO: Get current frame and run detection
-                    self.map_error = "Detection not yet implemented - needs frame access".into();
-                }
-            });
+            let frame_opt = core.capture.as_ref().and_then(Capture::frame);
+            if let Some(frame) = frame_opt {
+                ui.horizontal(|ui| {
+                    if ui.button("Detect objects in this view").clicked() {
+                        // Convert Frame to grayscale using crop method
+                        let region =
+                            crate::reader::Region { left: 0, top: 0, width: frame.w as u32, height: frame.h as u32 };
+
+                        if let Some(img) = frame.crop(&region) {
+                            let gray_img = crate::reader::to_gray(&img);
+
+                            // Run detection (using camera::Camera type)
+                            let detections = crate::detect::detect_objects(&gray_img, cam);
+
+                            if detections.is_empty() {
+                                self.map_error = "No objects detected in this view".into();
+                            } else {
+                                // For now, just report what was found
+                                let count = detections.len();
+                                self.map_error =
+                                    format!("Found {} potential objects (integration with 3D mapping pending)", count);
+
+                                // TODO: Convert pixel coordinates to 3D world coordinates using camera calibration
+                                // and add detected objects to self.cfg.objects
+                            }
+                        } else {
+                            self.map_error = "Failed to process frame data".into();
+                        }
+                    }
+                });
+            } else {
+                ui.colored_label(MUTED, "No camera frame available.");
+            }
 
             ui.colored_label(MUTED, "Uses computer vision to find plates and pipes automatically.");
         });
