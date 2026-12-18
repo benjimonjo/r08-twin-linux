@@ -16,6 +16,7 @@ use crate::limits;
 use crate::sequence::Step;
 use nalgebra::{Matrix3, Rotation3, Vector3};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 type V3 = Vector3<f64>;
 
@@ -125,6 +126,31 @@ impl Item {
             Taught::Hole { ends: [a, b] } => (V3::from(*a), V3::from(*b)),
         }
     }
+
+    /// For the AI: where and how the item lies, so that a request can name it. Positions are the centre of the hole on
+    /// each side ([X, Y, Z]), or where the spike is in it when taught with the spike. The direction goes from the first
+    /// end towards the second; `depth` is how far the spike goes in to carry the item.
+    pub fn describe(&self) -> Value {
+        let round = |v: f64| (v * 10.0).round() / 10.0;
+        let at = |p: V3| json!([round(p.x), round(p.y), round(p.z)]);
+        match &self.taught {
+            Taught::Spike { pose } => {
+                let axis = spike_axis(pose);
+                json!({
+                    "name": self.name, "type": "item", "depth": self.depth,
+                    "spike_in": at(point(pose)), "direction": [round(axis.x), round(axis.y), round(axis.z)],
+                })
+            }
+            Taught::Hole { ends: [a, b] } => {
+                let (a, b) = (V3::from(*a), V3::from(*b));
+                let axis = (b - a).normalize();
+                json!({
+                    "name": self.name, "type": "item", "depth": self.depth,
+                    "hole_ends": [at(a), at(b)], "direction": [round(axis.x), round(axis.y), round(axis.z)],
+                })
+            }
+        }
+    }
 }
 
 /// The moves for the spike's tip to end at `tip`, `depth` inside the item: above the start, the start, the push in,
@@ -222,6 +248,28 @@ mod tests {
     fn on_line(p: &Pose, through: V3, dir: V3) -> bool {
         let off = point(p) - through;
         (off - dir * off.dot(&dir)).norm() < 1e-6
+    }
+
+    #[test]
+    fn an_item_describes_itself_for_the_ai() {
+        let hole = Item {
+            name: "Log".into(),
+            depth: 3.0,
+            taught: Taught::Hole { ends: [[10.0, 4.0, -6.0], [18.25, 4.0, -6.0]] },
+        };
+        let d = hole.describe();
+        assert_eq!(d["type"], "item");
+        assert_eq!(d["hole_ends"][0], json!([10.0, 4.0, -6.0]));
+        assert_eq!(d["direction"], json!([1.0, 0.0, 0.0]));
+        let spike = Item {
+            name: "Board".into(),
+            depth: 2.5,
+            taught: Taught::Spike { pose: [30.0, -8.0, -4.0, 180.0, 0.0, 0.0] },
+        };
+        let d = spike.describe();
+        assert_eq!(d["spike_in"], json!([30.0, -8.0, -4.0]));
+        // The tool points straight down, so the direction is −Z.
+        assert_eq!(d["direction"], json!([0.0, 0.0, -1.0]));
     }
 
     #[test]

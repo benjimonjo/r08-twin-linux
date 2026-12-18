@@ -297,7 +297,7 @@ for on the way, each with its moment: a leg too close to a joint limit, a pose t
 where the robot refused a press before (from `refusals.txt`).
 
 **Undo** and **Redo** next to the route, or **Ctrl Z** and **Ctrl Shift Z** (or **Ctrl Y**), take back changes to the
-waypoints, routes and mapped objects: typing a name or dragging something is one step. Not while a route or move runs.
+waypoints, routes, mapped objects and items: typing a name or dragging something is one step. Not while a route or move runs.
 
 **Reach**, above the 3D view, draws where the robot can reach as a wireframe. Green is where the spike's tip can go
 pointing straight down within the joint limits: its outline every 10° round J1, from one limit to the other, joined by
@@ -311,11 +311,11 @@ pick-up runs, its own stops are drawn, with a ring round the one it is going to.
 way, from a small ring where it starts: from the robot to the target fields, or, while a move runs, its plan from where
 the robot was when it was made. The paths are worked out away from the window, so a new one shows a moment later.
 
-**Export…** saves all waypoints, routes and mapped objects in one file. **Import…**, or dropping such a file on the window
-while the Move tab is open, reads one. If it has routes, choose which one (when there are several) and where it goes:
-**Add its stops to** the route chosen next to **Route**, after the stops it has, or **Make a new route** under the name
-you type. The file's waypoints and objects that are not here yet are added as well. Nothing is replaced: something whose
-name is taken gets a number, and the route's stops follow it.
+**Export…** saves all waypoints, routes, mapped objects and items in one file. **Import…**, or dropping such a file on
+the window while the Move tab is open, reads one. If it has routes, choose which one (when there are several) and where
+it goes: **Add its stops to** the route chosen next to **Route**, after the stops it has, or **Make a new route** under
+the name you type. The file's waypoints, objects and items that are not here yet are added as well. Nothing is replaced:
+something whose name is taken gets a number, and the route's stops follow it.
 
 ## Items for the spike
 

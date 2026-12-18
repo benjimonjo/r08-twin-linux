@@ -5,6 +5,7 @@
 use crate::common::{Pose, Settings};
 use crate::config::Waypoint;
 use crate::files;
+use crate::items::Item;
 use crate::limits;
 use crate::objects::Object;
 use anyhow::{Result, bail, ensure};
@@ -185,6 +186,8 @@ pub struct Setup {
     pub routes: Vec<Route>,
     #[serde(default)]
     pub objects: Vec<Object>,
+    #[serde(default)]
+    pub items: Vec<Item>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -215,6 +218,15 @@ impl Setup {
                 bail!("object “{}” is not a shape", o.name());
             }
         }
+        for i in &s.items {
+            ensure!(!i.name.trim().is_empty(), "an item has no name");
+            let coords = match &i.taught {
+                crate::items::Taught::Spike { pose } => pose.to_vec(),
+                crate::items::Taught::Hole { ends } => ends.iter().flatten().copied().collect::<Vec<f64>>(),
+            };
+            ensure!(coords.iter().all(|v| v.is_finite()), "item “{}” is not taught", i.name);
+            ensure!(i.depth.is_finite() && i.depth > 0.0, "item “{}” has no depth", i.name);
+        }
         for r in &s.routes {
             ensure!(!r.name.trim().is_empty(), "a route has no name");
             if let Err(missing) = r.resolve(&s.waypoints) {
@@ -225,13 +237,13 @@ impl Setup {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.waypoints.is_empty() && self.routes.is_empty() && self.objects.is_empty()
+        self.waypoints.is_empty() && self.routes.is_empty() && self.objects.is_empty() && self.items.is_empty()
     }
 
     /// Add what `other` has and this lacks. Nothing is replaced: something with a name that is taken by something
     /// else gets a number, and routes follow their waypoints' new names. Returns how many of each were added.
-    pub fn merge(&mut self, other: Setup) -> [usize; 3] {
-        let ([w, o], routes) = self.merge_points(other);
+    pub fn merge(&mut self, other: Setup) -> [usize; 4] {
+        let ([w, o, i], routes) = self.merge_points(other);
         let mut r = 0;
         for route in routes {
             if self.routes.iter().any(|x| x.stops == route.stops && same_name(&x.name, &route.name)) {
@@ -241,13 +253,13 @@ impl Setup {
             self.routes.push(Route { name, ..route });
             r += 1;
         }
-        [w, r, o]
+        [w, r, o, i]
     }
 
     /// Add the waypoints and objects of `other` that this lacks, as [`Setup::merge`] does, and give back its routes
     /// with their stops named as the waypoints are called here. Returns how many waypoints and objects were added.
-    pub fn merge_points(&mut self, mut other: Setup) -> ([usize; 2], Vec<Route>) {
-        let mut added = [0; 2];
+    pub fn merge_points(&mut self, mut other: Setup) -> ([usize; 3], Vec<Route>) {
+        let mut added = [0; 3];
         let mut called = std::collections::HashMap::new();
         for w in other.waypoints {
             // Already here, perhaps under the number it got when the same file was imported before.
@@ -281,11 +293,20 @@ impl Setup {
             self.objects.push(o);
             added[1] += 1;
         }
+        for mut i in other.items {
+            let known = self.items.iter().any(|x| *x == i && same_name(&x.name, &i.name));
+            if known {
+                continue;
+            }
+            i.name = free_name(&i.name, |n| self.items.iter().any(|x| x.name == n));
+            self.items.push(i);
+            added[2] += 1;
+        }
         (added, other.routes)
     }
 }
 
-const KIND: files::Kind = files::Kind { what: "Waypoints and objects", fallback_name: "r08-setup", ext: "json" };
+const KIND: files::Kind = files::Kind { what: "Waypoints, objects and items", fallback_name: "r08-setup", ext: "json" };
 
 /// Ask where to save `setup`. Without a file dialog it goes into `fallback`. Blocks until the user has answered.
 pub fn export(setup: &Setup, fallback: &Path) -> Result<files::Done<Setup>> {
@@ -410,6 +431,7 @@ pub fn sweep_stops(p: Pose, level: usize, s: &Settings) -> Vec<Pose> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::items::Taught;
 
     #[test]
     fn a_route_plays_press_by_press_to_its_last_stop() {
@@ -487,6 +509,10 @@ mod tests {
         }
     }
 
+    fn item(name: &str) -> Item {
+        Item { name: name.into(), taught: Taught::Hole { ends: [[60.0, 0.0, -18.0], [62.0, 0.0, -18.0]] }, depth: 1.0 }
+    }
+
     #[test]
     fn a_route_names_its_waypoints() {
         let ws = [wp("a", 60.0), wp("b", 70.0)];
@@ -516,15 +542,21 @@ mod tests {
             waypoints: vec![wp("a", 60.0), wp("b", 99.0)],
             routes: vec![Route { name: "tour".into(), stops: vec!["a".into(), "b".into()] }],
             objects: vec![plate("Plate 1")],
+            items: vec![item("Bolt 1")],
         };
         let text = theirs.to_json();
         assert_eq!(Setup::from_json(&text).unwrap(), theirs);
 
-        let mut mine = Setup { waypoints: vec![wp("a", 60.0), wp("b", 70.0)], routes: vec![], objects: vec![] };
-        assert_eq!(mine.merge(theirs.clone()), [1, 1, 1]);
+        let mut mine = Setup {
+            waypoints: vec![wp("a", 60.0), wp("b", 70.0)],
+            routes: vec![],
+            objects: vec![],
+            items: vec![item("Bolt 1")],
+        };
+        assert_eq!(mine.merge(theirs.clone()), [1, 1, 1, 0], "my Bolt 1 is their Bolt 1");
         assert_eq!(mine.waypoints[2], wp("b (2)", 99.0), "their b is not my b");
         assert_eq!(mine.routes[0].stops, ["a", "b (2)"], "the route still goes to their b");
-        assert_eq!(mine.merge(theirs), [0, 0, 0], "the same file again adds nothing");
+        assert_eq!(mine.merge(theirs), [0, 0, 0, 0], "the same file again adds nothing");
         let mut other = plate("Plate 1");
         if let Object::Plate { thickness, .. } = &mut other {
             *thickness = 2.0;
@@ -534,13 +566,18 @@ mod tests {
         // A route can also be taken on its own, to go into a route of mine or under a new name.
         let mut mine = Setup { waypoints: vec![wp("b", 70.0)], ..Default::default() };
         let (added, routes) = mine.merge_points(Setup::from_json(&text).unwrap());
-        assert_eq!((added, routes[0].stops.clone()), ([2, 1], vec!["a".to_owned(), "b (2)".to_owned()]));
+        assert_eq!(
+            (added, routes[0].stops.clone()),
+            ([2, 1, 1], vec!["a".to_owned(), "b (2)".to_owned()]),
+            "their Bolt 1 is new here"
+        );
         assert!(mine.routes.is_empty(), "the route is left to the caller");
         // Their "b" becomes "b (2)", which is also the name of another of theirs, which becomes "b (3)".
         let two = Setup {
             waypoints: vec![wp("b", 1.0), wp("b (2)", 2.0)],
             routes: vec![Route { name: "r".into(), stops: vec!["b".into(), "b (2)".into()] }],
             objects: vec![],
+            items: vec![],
         };
         let mut mine = Setup { waypoints: vec![wp("b", 70.0)], ..Default::default() };
         let (_, routes) = mine.merge_points(two);
@@ -555,6 +592,7 @@ mod tests {
             waypoints: vec![wp("a", 60.0)],
             routes: vec![Route { name: "r".into(), stops: vec!["a".into()] }],
             objects: vec![plate("p")],
+            items: vec![item("Bolt 1")],
         }
         .to_json();
         assert!(Setup::from_json(&good).is_ok());
@@ -569,5 +607,15 @@ mod tests {
             assert!(Setup::from_json(&good.replace(from, to)).is_err(), "{from}");
         }
         assert!(Setup::from_json("[]").is_err());
+        // An item with no name, a hole that is not taught, or no depth to push to.
+        let base = Setup { items: vec![item("Bolt 1")], ..Default::default() }.to_json();
+        for (from, to) in [
+            ("\"name\": \"Bolt 1\"", "\"name\": \" \""),
+            ("\"ends\"", "\"bogus\""),
+            ("\"depth\": 1.0", "\"depth\": 0.0"),
+        ] {
+            assert!(base.contains(from), "{from}");
+            assert!(Setup::from_json(&base.replace(from, to)).is_err(), "{from}");
+        }
     }
 }

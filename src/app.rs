@@ -2880,13 +2880,14 @@ impl App {
                 }
                 Ok(theirs) => {
                     let mut mine = self.take_setup();
-                    let [w, r, o] = mine.merge(theirs);
+                    let [w, r, o, i] = mine.merge(theirs);
                     self.put_setup(mine);
-                    self.setup_note = if w + r + o == 0 {
-                        ("Nothing new in that file: everything in it is here already.".into(), true)
+                    if w + r + o + i == 0 {
+                        self.setup_note = ("Nothing new in that file: everything in it is here already.".into(), true);
                     } else {
-                        (format!("Imported {}.", counted(&[(w, "waypoint"), (o, "object")])), true)
-                    };
+                        self.setup_note =
+                            (format!("Imported {}.", counted(&[(w, "waypoint"), (o, "object"), (i, "item")])), true);
+                    }
                 }
                 Err(e) => self.setup_note = (format!("That did not work: {e:#}."), false),
             }
@@ -2897,6 +2898,7 @@ impl App {
                 waypoints: self.cfg.waypoints.clone(),
                 routes: self.cfg.routes.clone(),
                 objects: self.cfg.objects.clone(),
+                items: self.cfg.items.clone(),
             };
             let ctx = ui.ctx().clone();
             let mut start = |job: Box<dyn FnOnce() -> anyhow::Result<files::Done<Setup>> + Send>| {
@@ -2909,7 +2911,7 @@ impl App {
                 self.setup_file = Some(rx);
             };
             let export = ui.add_enabled(idle && !mine.is_empty(), egui::Button::new("Export…"));
-            if export.on_hover_text("Save the waypoints, routes and mapped objects as a file").clicked() {
+            if export.on_hover_text("Save the waypoints, routes, mapped objects and items as a file").clicked() {
                 let dir = self.dir.clone().unwrap_or_else(config::dir).join("exports");
                 start(Box::new(move || routes::export(&mine, &dir)));
             }
@@ -3000,7 +3002,7 @@ impl App {
 
     fn finish_import(&mut self, imp: Import, into: Option<usize>) {
         let mut mine = self.take_setup();
-        let ([w, o], mut routes) = mine.merge_points(imp.setup);
+        let ([w, o, i], mut routes) = mine.merge_points(imp.setup);
         self.put_setup(mine);
         let stops = routes.swap_remove(imp.route).stops;
         let k = counted(&[(stops.len(), "stop")]);
@@ -3017,8 +3019,8 @@ impl App {
                 did
             }
         };
-        let also = if w + o > 0 {
-            format!(", and added {}", counted(&[(w, "waypoint"), (o, "object")]))
+        let also = if w + o + i > 0 {
+            format!(", and added {}", counted(&[(w, "waypoint"), (o, "object"), (i, "item")]))
         } else {
             String::new()
         };
@@ -3034,11 +3036,13 @@ impl App {
             waypoints: std::mem::take(&mut self.cfg.waypoints),
             routes: std::mem::take(&mut self.cfg.routes),
             objects: std::mem::take(&mut self.cfg.objects),
+            items: std::mem::take(&mut self.cfg.items),
         }
     }
 
     fn put_setup(&mut self, s: Setup) {
-        (self.cfg.waypoints, self.cfg.routes, self.cfg.objects) = (s.waypoints, s.routes, s.objects);
+        (self.cfg.waypoints, self.cfg.routes, self.cfg.objects, self.cfg.items) =
+            (s.waypoints, s.routes, s.objects, s.items);
     }
 
     /// Send the question once the picture for it is there. Without one after a while, it goes without.
@@ -3059,6 +3063,7 @@ impl App {
         let scene = ai::Scene {
             pose,
             objects: self.cfg.objects.clone(),
+            items: self.cfg.items.clone(),
             picture,
             level: core.guide.panel.level,
             joints: core.guide.joints,
