@@ -1584,7 +1584,7 @@ impl App {
         p.rect_filled(rect, 0.0, Color32::from_rgb(0x12, 0x15, 0x1a));
 
         // Check if camera projection is enabled
-        let project_camera = self.cfg.camera_view && picture.is_some();
+        let project_camera = self.cfg.camera_view && self.cfg.camera_projection && picture.is_some();
 
         // Always use normal 3D view controls (pan/zoom/orbit) regardless of camera projection
         let d = resp.drag_delta();
@@ -1651,11 +1651,16 @@ impl App {
             sheet: self.sheet.clone(),
             axes: self.cfg.settings.show_axes,
             reach: self.cfg.settings.show_reach,
-            see_through: false, // Camera projection doesn't use see-through mode
-            twin_alpha: 1.0,    // Full opacity for normal 3D view
-            robot: true,        // Always show robot in normal 3D mode
-            camera_projection,  // Pass camera fit for geometric projection
-            camera_frame,       // Pass camera frame data for texture upload
+            // Use see-through mode for old camera overlay (not projection)
+            see_through: self.cfg.camera_view && !self.cfg.camera_projection,
+            twin_alpha: if self.cfg.camera_view && !self.cfg.camera_projection {
+                self.cfg.settings.overlay_alpha
+            } else {
+                1.0
+            },
+            robot: true,
+            camera_projection, // Pass camera fit for geometric projection
+            camera_frame,      // Pass camera frame data for texture upload
         };
         if let Some(r) = self.renderer.clone() {
             p.add(egui::PaintCallback {
@@ -1804,6 +1809,15 @@ impl App {
                     "The stream's picture with the twin over it, as the camera sees it. Needs the camera set up under \
                      4. Cameras on the Setup tab.",
                 );
+
+                // Show projection toggle only when camera view is enabled
+                if self.cfg.camera_view {
+                    ui.toggle_value(&mut self.cfg.camera_projection, "3D Project").on_hover_text(
+                        "Project the camera image onto a quad in 3D space at the camera's calibrated position. \
+                         The twin can be viewed from any angle while seeing the projected image.",
+                    );
+                }
+
                 let joints = ui.toggle_value(&mut self.by_joints, "Joints").on_hover_text(
                     "Rings on the joints, to turn each by dragging it round: the target is the pose they give. The same \
                      as By joints under Go to pose on the Move tab, where the angles can be typed too.",

@@ -59,6 +59,8 @@ pub struct Config {
     pub twin_on_picture: bool,
     /// The main window shows the stream's picture with the twin over it, as the camera sees it.
     pub camera_view: bool,
+    /// Use geometric projection (textured quad at camera position) instead of background overlay.
+    pub camera_projection: bool,
     /// Lets the desktop reopen the same screen share without asking.
     pub capture_token: Option<String>,
     /// What was last captured in an X11 session.
@@ -93,6 +95,7 @@ impl Default for Config {
             cameras: vec![],
             twin_on_picture: true,
             camera_view: false,
+            camera_projection: false,
             capture_token: None,
             x11_target: None,
             discord: None,
@@ -200,6 +203,7 @@ impl Config {
             cameras: vec![],
             twin_on_picture: true,
             camera_view: false,
+            camera_projection: false,
             capture_token: None,
             x11_target: None,
             discord: None,
