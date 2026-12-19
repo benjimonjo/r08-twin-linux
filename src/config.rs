@@ -74,6 +74,9 @@ pub struct Config {
     pub pad: PadConfig,
     /// Bindings saved under a name.
     pub pad_sets: Vec<Bindings>,
+    /// The empty yard each camera's picture is compared against when detecting objects; see [`crate::detect`].
+    #[serde(default)]
+    pub reference: crate::detect::Reference,
     /// Settings this version does not know, such as those of a newer or experimental one, kept as they are.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -102,6 +105,7 @@ impl Default for Config {
             use_discord: false,
             pad: PadConfig::default(),
             pad_sets: vec![],
+            reference: crate::detect::Reference::default(),
             other: Default::default(),
         }
     }
@@ -208,6 +212,7 @@ impl Config {
             x11_target: None,
             discord: None,
             use_discord: false,
+            reference: crate::detect::Reference::default(),
             // The old mapping uses raw button numbers, which mean something else on every controller.
             pad: PadConfig::default(),
             pad_sets: vec![],

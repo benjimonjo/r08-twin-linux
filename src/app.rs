@@ -8,6 +8,7 @@ use crate::cloth::Cloth;
 use crate::common::*;
 use crate::config::{self, Config, DiscordStream, Waypoint};
 use crate::core::{self, Core, SharedCore};
+use crate::detect::{Found, MappingMode};
 use crate::digits::DigitBank;
 use crate::files;
 use crate::gamepad::{self, Layer, PadConfig, PadMode};
@@ -201,17 +202,6 @@ enum Tab {
     Log,
     /// Takes up the whole window.
     Controller,
-}
-
-/// How objects are mapped from camera views into 3D space.
-#[derive(Clone, Copy, PartialEq)]
-enum MappingMode {
-    /// Single camera ray intersects Z=0 plane (baseplate surface).
-    Plane,
-    /// Both cameras see the object; triangulation finds its 3D position.
-    Triangulation,
-    /// Plate survey constrains positions relative to known plate geometry.
-    Survey,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -533,6 +523,8 @@ pub struct App {
 
     /// How objects are mapped from camera views into 3D space.
     mapping_mode: MappingMode,
+    /// What the last detection found in the yard, so the next picture can keep the same things' ids steady.
+    map_found: Vec<Found>,
     pick: Pick,
     x11_targets: Vec<screens::Target>,
     drag_from: Option<egui::Pos2>,
@@ -817,6 +809,7 @@ impl App {
             draft: None,
             map_error: String::new(),
             mapping_mode: MappingMode::Plane,
+            map_found: Vec::new(),
             pick: Pick::Table,
             x11_targets: vec![],
             drag_from: None,
@@ -3079,36 +3072,33 @@ impl App {
         card(ui, "Mapping approach", |ui| {
             ui.label("How objects are mapped from camera views into 3D space:");
             ui.horizontal(|ui| {
-                if ui.radio_value(&mut self.mapping_mode, MappingMode::Plane, "Single camera + Z=0 plane").clicked() {
-                    // Use calibrated camera ray to intersect baseplate plane when user clicks on view.
-                }
-                if ui
-                    .radio_value(&mut self.mapping_mode, MappingMode::Triangulation, "Multi-camera triangulation")
-                    .clicked()
-                {
-                    // When both cameras see the object, use triangulate() to find 3D position.
-                }
-                if ui.radio_value(&mut self.mapping_mode, MappingMode::Survey, "Plate survey fusion").clicked() {
-                    // Use plate survey data to constrain positions relative to known geometry.
-                }
+                ui.radio_value(&mut self.mapping_mode, MappingMode::Plane, "Single camera + Z=0 plane");
+                ui.radio_value(&mut self.mapping_mode, MappingMode::Triangulation, "Multi-camera triangulation");
+                ui.radio_value(&mut self.mapping_mode, MappingMode::Survey, "Plate survey fusion");
             });
 
             match self.mapping_mode {
                 MappingMode::Plane => {
-                    ui.colored_label(MUTED, "Click an object in a calibrated camera view; its ray intersects Z=0.");
+                    ui.colored_label(MUTED, "One camera puts things on the ground plane; its height is assumed. Two cameras or a tip touch gives it truly.");
                 }
                 MappingMode::Triangulation => {
                     let calibrated = self.cfg.cameras.iter().filter(|c| c.fit.is_some()).count();
                     if calibrated >= 2 {
-                        ui.colored_label(MUTED, "Both cameras must see the same object for triangulation.");
+                        ui.colored_label(
+                            MUTED,
+                            "Both cameras must see the same object; rays crossed for a place and height both certain.",
+                        );
                     } else {
-                        ui.colored_label(RED, format!("Need at least 2 calibrated cameras (have {calibrated}"));
+                        ui.colored_label(RED, format!("Need at least 2 calibrated cameras (have {calibrated})"));
                     }
                 }
                 MappingMode::Survey => {
                     let surveyed = self.cfg.cameras.iter().filter(|c| c.survey.is_some()).count();
                     if surveyed >= 1 {
-                        ui.colored_label(MUTED, "Uses plate survey data to constrain object positions.");
+                        ui.colored_label(
+                            MUTED,
+                            "Places things on the steel plate's surveyed plane; points off the plate are dropped.",
+                        );
                     } else {
                         ui.colored_label(RED, "No plate survey yet; run camera calibration first.");
                     }
@@ -3117,55 +3107,87 @@ impl App {
         });
 
         card(ui, "Automatic detection", |ui| {
-            ui.label("Detect objects in the current camera view automatically.");
+            ui.label("Compare the live picture with the stored reference of the empty yard.");
 
-            let cam_idx = self.panel_cam.unwrap_or(0);
-            if cam_idx >= self.cfg.cameras.len() as u32 {
+            let Some(i) = self.shown_camera(&self.view_thumb).filter(|&i| i < self.cfg.cameras.len()) else {
                 ui.colored_label(MUTED, "Select a camera view first.");
                 return;
-            }
-
-            let cam = &self.cfg.cameras[cam_idx as usize];
+            };
+            let cam = &self.cfg.cameras[i];
             if cam.fit.is_none() {
                 ui.colored_label(RED, "This camera is not calibrated yet.");
                 return;
             }
 
             let frame_opt = core.capture.as_ref().and_then(Capture::frame);
-            if let Some(frame) = frame_opt {
-                ui.horizontal(|ui| {
-                    if ui.button("Detect objects in this view").clicked() {
-                        // Convert Frame to grayscale using crop method
-                        let region =
-                            crate::reader::Region { left: 0, top: 0, width: frame.w as u32, height: frame.h as u32 };
-
-                        if let Some(img) = frame.crop(&region) {
-                            let gray_img = crate::reader::to_gray(&img);
-
-                            // Run detection (using camera::Camera type)
-                            let detections = crate::detect::detect_objects(&gray_img, cam);
-
-                            if detections.is_empty() {
-                                self.map_error = "No objects detected in this view".into();
-                            } else {
-                                // For now, just report what was found
-                                let count = detections.len();
-                                self.map_error =
-                                    format!("Found {} potential objects (integration with 3D mapping pending)", count);
-
-                                // TODO: Convert pixel coordinates to 3D world coordinates using camera calibration
-                                // and add detected objects to self.cfg.objects
-                            }
-                        } else {
-                            self.map_error = "Failed to process frame data".into();
-                        }
-                    }
-                });
-            } else {
+            let Some(frame) = frame_opt else {
                 ui.colored_label(MUTED, "No camera frame available.");
+                return;
+            };
+            let region = Region { left: 0, top: 0, width: frame.w as u32, height: frame.h as u32 };
+            let Some(img) = frame.crop(&region) else {
+                ui.colored_label(RED, "Failed to process frame data.");
+                return;
+            };
+            let gray_img = to_gray(&img);
+
+            let number = cam.number.unwrap_or(i as u32 + 1);
+            let has_ref = self.cfg.reference.get(number, gray_img.w, gray_img.h).is_some();
+            if !has_ref {
+                ui.colored_label(MUTED, format!("No reference for camera {number} yet. Capture the empty yard first."));
             }
 
-            ui.colored_label(MUTED, "Uses computer vision to find plates and pipes automatically.");
+            let mut capture_ref = false;
+            let mut detect_now = false;
+            ui.horizontal(|ui| {
+                if ui.button("Capture empty yard").clicked() {
+                    capture_ref = true;
+                }
+                if ui.add_enabled(has_ref, primary("Detect objects")).clicked() {
+                    detect_now = true;
+                }
+            });
+
+            if capture_ref {
+                self.cfg.reference.set(number, &gray_img);
+                self.map_error = format!("Reference stored for camera {number}.");
+            }
+
+            if detect_now {
+                let Some(reference) = self.cfg.reference.get(number, gray_img.w, gray_img.h) else {
+                    self.map_error = "No reference of the same size stored for this camera.".into();
+                    return;
+                };
+                let others: Vec<&camera::Camera> =
+                    self.cfg.cameras.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, c)| c).collect();
+                let mut found = crate::detect::detect(&gray_img, &reference, cam, &others, self.mapping_mode);
+                crate::detect::track(&self.map_found, &mut found);
+                if found.is_empty() {
+                    self.map_error = "No new objects in this view".into();
+                } else {
+                    self.map_error.clear();
+                }
+                self.map_found = found;
+            }
+
+            if !self.map_found.is_empty() {
+                ui.separator();
+                ui.label(format!("Found {} object(s):", self.map_found.len()));
+                for f in &self.map_found {
+                    let where_str = if f.exact { "exact" } else { "assumed height" };
+                    ui.label(format!(
+                        "  #{}: ({:.1}, {:.1}, {:.1}) in, confidence {:.0}%, {}",
+                        f.id,
+                        f.at[0],
+                        f.at[1],
+                        f.at[2],
+                        f.confidence * 100.0,
+                        where_str
+                    ));
+                }
+            }
+
+            ui.colored_label(MUTED, "Regions keep their ids between pictures so the count stays steady.");
         });
 
         card(ui, "Mapped objects", |ui| {

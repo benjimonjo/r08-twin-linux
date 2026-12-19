@@ -143,7 +143,8 @@ impl Item {
             }
             Taught::Hole { ends: [a, b] } => {
                 let (a, b) = (V3::from(*a), V3::from(*b));
-                let axis = (b - a).normalize();
+                // A hole with both ends at the same point has no direction; report zero rather than NaN.
+                let axis = if a == b { V3::zeros() } else { (b - a).normalize() };
                 json!({
                     "name": self.name, "type": "item", "depth": self.depth,
                     "hole_ends": [at(a), at(b)], "direction": [round(axis.x), round(axis.y), round(axis.z)],
@@ -270,6 +271,17 @@ mod tests {
         assert_eq!(d["spike_in"], json!([30.0, -8.0, -4.0]));
         // The tool points straight down, so the direction is −Z.
         assert_eq!(d["direction"], json!([0.0, 0.0, -1.0]));
+    }
+
+    #[test]
+    fn a_hole_with_both_ends_at_one_point_describes_zero_direction() {
+        let item = Item {
+            name: "Dot".into(),
+            depth: 1.0,
+            taught: Taught::Hole { ends: [[5.0, 2.0, -3.0], [5.0, 2.0, -3.0]] },
+        };
+        let d = item.describe();
+        assert_eq!(d["direction"], json!([0.0, 0.0, 0.0]));
     }
 
     #[test]

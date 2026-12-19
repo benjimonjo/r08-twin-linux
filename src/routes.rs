@@ -222,7 +222,10 @@ impl Setup {
             ensure!(!i.name.trim().is_empty(), "an item has no name");
             let coords = match &i.taught {
                 crate::items::Taught::Spike { pose } => pose.to_vec(),
-                crate::items::Taught::Hole { ends } => ends.iter().flatten().copied().collect::<Vec<f64>>(),
+                crate::items::Taught::Hole { ends: [a, b] } => {
+                    ensure!(a != b, "item “{}” has both hole ends at the same point", i.name);
+                    a.iter().chain(b.iter()).copied().collect::<Vec<f64>>()
+                }
             };
             ensure!(coords.iter().all(|v| v.is_finite()), "item “{}” is not taught", i.name);
             ensure!(i.depth.is_finite() && i.depth > 0.0, "item “{}” has no depth", i.name);
@@ -607,11 +610,12 @@ mod tests {
             assert!(Setup::from_json(&good.replace(from, to)).is_err(), "{from}");
         }
         assert!(Setup::from_json("[]").is_err());
-        // An item with no name, a hole that is not taught, or no depth to push to.
+        // An item with no name, a hole that is not taught, both ends of a hole at the same point, or no depth.
         let base = Setup { items: vec![item("Bolt 1")], ..Default::default() }.to_json();
         for (from, to) in [
             ("\"name\": \"Bolt 1\"", "\"name\": \" \""),
             ("\"ends\"", "\"bogus\""),
+            ("60.0", "62.0"),
             ("\"depth\": 1.0", "\"depth\": 0.0"),
         ] {
             assert!(base.contains(from), "{from}");
