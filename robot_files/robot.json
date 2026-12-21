@@ -49,7 +49,6 @@
     {
       "name": "link0_base",
       "ply": "meshes/link0_base.ply",
-      "stl": "meshes/link0_base.stl",
       "frame": 0,
       "triangles": 4412,
       "sub_meshes": 1
@@ -57,7 +56,6 @@
     {
       "name": "link1",
       "ply": "meshes/link1.ply",
-      "stl": "meshes/link1.stl",
       "frame": 1,
       "triangles": 6156,
       "sub_meshes": 12
@@ -65,7 +63,6 @@
     {
       "name": "link2",
       "ply": "meshes/link2.ply",
-      "stl": "meshes/link2.stl",
       "frame": 2,
       "triangles": 3778,
       "sub_meshes": 1
@@ -73,7 +70,6 @@
     {
       "name": "link3",
       "ply": "meshes/link3.ply",
-      "stl": "meshes/link3.stl",
       "frame": 3,
       "triangles": 6500,
       "sub_meshes": 22
@@ -81,7 +77,6 @@
     {
       "name": "link4",
       "ply": "meshes/link4.ply",
-      "stl": "meshes/link4.stl",
       "frame": 4,
       "triangles": 1264,
       "sub_meshes": 1
@@ -89,7 +84,6 @@
     {
       "name": "link5",
       "ply": "meshes/link5.ply",
-      "stl": "meshes/link5.stl",
       "frame": 5,
       "triangles": 2302,
       "sub_meshes": 5
@@ -97,7 +91,6 @@
     {
       "name": "link6",
       "ply": "meshes/link6.ply",
-      "stl": "meshes/link6.stl",
       "frame": 6,
       "triangles": 1062,
       "sub_meshes": 1
@@ -105,7 +98,6 @@
     {
       "name": "balancer_cylinder",
       "ply": "meshes/balancer_cylinder.ply",
-      "stl": "meshes/balancer_cylinder.stl",
       "frame": 2,
       "triangles": 2606,
       "sub_meshes": 1
@@ -113,7 +105,6 @@
     {
       "name": "balancer_rod",
       "ply": "meshes/balancer_rod.ply",
-      "stl": "meshes/balancer_rod.stl",
       "frame": 3,
       "triangles": 328,
       "sub_meshes": 1

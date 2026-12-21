@@ -12,9 +12,10 @@ Collected 2026-12-17 from R08 Twin.
 | `pictures/` | 5 original picture sets, each with the robot's joints for every picture |
 | `camera-2-drawn-only/` | Camera 2 pictures with the model drawn on them. Not originals; see below |
 | `results/` | Earlier fits from the calibration bench (2026-12-14) and from the old Python app |
-| `robot/` | Kinematics (`robot.json`), meshes, controller limits and the RoboDK model |
 | `limit-logs/` | Where the robot refused a move or went past the modelled limits |
-| `code/` | The calibration, flange, kinematics and model source, and the bench |
+
+The robot's kinematics, meshes and RoboDK model are in the repository's `robot_files`, the decals and covers in
+`assets/robot`, and the calibration code in `src/camera.rs`, `src/camera/plate.rs` and `examples/calibration.rs`.
 
 ## Picture sets
 
@@ -29,7 +30,7 @@ Collected 2026-12-17 from R08 Twin.
 Folder names start with the Unix time. Pictures are 640 x 360 PNG. `picture-N.png` goes with entry N of each list in
 `pictures.json`:
 
-- `joints`: J1 to J6 in radians, in the convention of `robot/robot.json`
+- `joints`: J1 to J6 in radians, in the convention of `robot_files/robot.json`
 - `tips`: spike tip as the panel reads it, WORLD inches
 - `fov`: vertical field of view in degrees
 - `excluded`: stream overlay areas to ignore, in picture pixels (not recorded in the two oldest sets)
