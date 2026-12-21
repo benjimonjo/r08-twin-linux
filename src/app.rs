@@ -659,39 +659,14 @@ impl App {
         style(&cc.egui_ctx);
         let mut notes: Vec<(Level, String)> = Vec::new();
         let mut dir = Some(opts.config_dir.clone());
-        let bank_path = opts.config_dir.join("digits.npz");
         std::fs::create_dir_all(&opts.config_dir)?;
-        let mut bank = DigitBank::open(Some(bank_path.clone()));
+        let bank = DigitBank::open(Some(opts.config_dir.join("digits.npz")));
         let mut first_start = false;
         let cfg = match Config::load(&opts.config_dir) {
             Ok(Some(c)) => c,
             Ok(None) => {
                 first_start = true;
-                // Take over the Python app's setup if we are run from its folder.
-                let old = Some(PathBuf::from("r08_config.json")).filter(|p| p.is_file());
-                match old.as_deref().map(Config::import_python) {
-                    Some(Ok(c)) => {
-                        let old_bank = old.unwrap().with_file_name("r08_digits.npz");
-                        if !bank_path.exists()
-                            && let Ok(n) = bank.import(&old_bank)
-                        {
-                            notes.push((
-                                Level::Good,
-                                format!("Took over {n} learned digit samples from the Python app."),
-                            ));
-                        }
-                        notes.push((
-                            Level::Good,
-                            "Took over settings, waypoints and objects from the Python app.".into(),
-                        ));
-                        c
-                    }
-                    Some(Err(e)) => {
-                        notes.push((Level::Warn, format!("Could not read the Python app's config: {e:#}")));
-                        Config::default()
-                    }
-                    None => Config::default(),
-                }
+                Config::default()
             }
             Err(e) => {
                 notes.push((Level::Bad, format!("{e:#}. Using defaults; changes will not be saved.")));

@@ -95,7 +95,7 @@ pub struct DigitBank {
 }
 
 impl DigitBank {
-    /// Templates rendered from fonts plus whatever was learned earlier in `path` (same `.npz` as the Python app).
+    /// Templates rendered from fonts plus whatever was learned earlier in `path`.
     pub fn open(path: Option<PathBuf>) -> Self {
         let learned = path.as_deref().and_then(|p| load_npz(p).ok()).unwrap_or_default();
         Self { path, seeds: render_seeds(), learned, dirty: false }

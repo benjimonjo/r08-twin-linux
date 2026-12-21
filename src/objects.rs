@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_python_apps_objects() {
+    fn reads_objects() {
         let o: Vec<Object> = serde_json::from_str(
             r#"[{"type":"plate","name":"Plate 1","pts":[[57.2,51.1,-26.3],[57.2,-52.1,-26.3],[-20.0,-46.3,-26.3]],"t":0.5},
                 {"type":"pipe","name":"P","pts":[[0,0,0],[0,0,10]],"d":4.0,"id":3.0}]"#,

@@ -1,6 +1,6 @@
 //! FANUC R-2000iA/200F forward and inverse kinematics (metres, radians).
 //!
-//! The DH chain comes from `robot_files/robot.json`, the same file the Python app uses.
+//! The DH chain comes from `robot_files/robot.json`.
 use crate::common::{INCH, Pose, wrap180};
 use nalgebra::{Matrix3, Matrix4, Matrix6, Rotation3, Vector3, Vector6};
 use serde::Deserialize;

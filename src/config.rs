@@ -173,52 +173,6 @@ impl Config {
         std::fs::rename(tmp, dir.join("config.json"))?;
         Ok(())
     }
-
-    /// Take over what makes sense from the Python app's `r08_config.json`. That file is only read.
-    ///
-    /// Screen-share tokens are left out: they belong to the other app.
-    pub fn import_python(path: &Path) -> Result<Self> {
-        let v: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        // Start from the defaults and keep every old setting that still exists with the same type.
-        let mut settings = serde_json::to_value(Settings::default())?;
-        for (k, new) in settings.as_object_mut().expect("settings are an object") {
-            let old = &v["settings"][k];
-            let same_kind = (old.is_number() && new.is_number())
-                || (old.is_boolean() && new.is_boolean())
-                || (old.is_string() && new.is_string());
-            if same_kind {
-                *new = old.clone();
-            }
-        }
-        let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
-        let mut settings: Settings = serde_json::from_value(settings)?;
-        settings.camera_fps = settings.ocr_fps;
-        Ok(Self {
-            settings,
-            setup_wizard_done: false,
-            table: serde_json::from_value(v["region"].clone()).ok(),
-            banner: serde_json::from_value(v["status"].clone()).ok(),
-            level: v["level"].as_u64().unwrap_or(2).min(5) as usize,
-            objects: list("objects").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
-            waypoints: list("waypoints").into_iter().filter_map(|o| serde_json::from_value(o).ok()).collect(),
-            routes: vec![],
-            items: vec![],
-            pick: PickSettings::default(),
-            cameras: vec![],
-            twin_on_picture: true,
-            camera_view: false,
-            camera_projection: false,
-            capture_token: None,
-            x11_target: None,
-            discord: None,
-            use_discord: false,
-            reference: crate::detect::Reference::default(),
-            // The old mapping uses raw button numbers, which mean something else on every controller.
-            pad: PadConfig::default(),
-            pad_sets: vec![],
-            other: Default::default(),
-        })
-    }
 }
 
 #[cfg(test)]
@@ -252,23 +206,10 @@ mod tests {
     }
 
     #[test]
-    fn imports_python_config_and_round_trips() {
+    fn round_trips() {
         let dir = std::env::temp_dir().join(format!("r08-config-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = dir.join("r08_config.json");
-        std::fs::write(
-            &old,
-            r#"{"settings": {"settle": 1.5, "gpu": true, "ocr_fps": 10, "ai_model": 3},
-            "region": {"left": 168, "top": 114, "width": 289, "height": 81}, "status": null, "level": 4,
-            "waypoints": [{"name": "a", "pose": [1,2,3,4,5,6]}, {"bad": 1}],
-            "pipewire_restore_tokens": {"main": "secret"}}"#,
-        )
-        .unwrap();
-        let mut c = Config::import_python(&old).unwrap();
+        let mut c = Config::from_json(br#"{"settings":{"settle":1.5,"ocr_fps":10},"level":4}"#).unwrap();
         assert_eq!((c.settings.settle, c.settings.ocr_fps, c.settings.camera_fps, c.level), (1.5, 10.0, 10.0, 4));
-        assert_eq!(c.settings.ai_model, Settings::default().ai_model);
-        assert_eq!(c.table.unwrap().width, 289);
-        assert_eq!((c.banner, c.waypoints.len()), (None, 1));
         c.pad_sets = vec![Bindings::of(&c.pad, "Mine")];
         c.save(&dir).unwrap();
         assert_eq!(Config::load(&dir).unwrap(), Some(c));
