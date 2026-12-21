@@ -173,7 +173,7 @@ impl Cloth {
     /// The sheet as it lies on the robot while joint 2 is at zero.
     pub fn new() -> Self {
         let mut c = Self::flat();
-        let rest = include_bytes!("../assets/robot/sheet.bin").chunks_exact(6);
+        let rest = include_bytes!("../../assets/robot/sheet.bin").chunks_exact(6);
         assert_eq!(rest.len(), c.x.len(), "the bundled sheet is valid");
         for (x, b) in c.x.iter_mut().zip(rest) {
             *x = V::from_fn(|k, _| i16::from_le_bytes([b[k * 2], b[k * 2 + 1]]) as f32 * 1e-4);
@@ -250,9 +250,9 @@ impl Cloth {
         }
         Self {
             solids: [
-                Solid::new(include_bytes!("../assets/robot/turntable.sdf")),
-                Solid::new(include_bytes!("../assets/robot/arm.sdf")),
-                Solid::new(include_bytes!("../assets/robot/balancer.sdf")),
+                Solid::new(include_bytes!("../../assets/robot/turntable.sdf")),
+                Solid::new(include_bytes!("../../assets/robot/arm.sdf")),
+                Solid::new(include_bytes!("../../assets/robot/balancer.sdf")),
             ],
             before: x.clone(),
             x,

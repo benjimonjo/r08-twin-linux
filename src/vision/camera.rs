@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+#[path = "camera/plate.rs"]
 pub mod plate;
 
 type V3 = Vector3<f64>;

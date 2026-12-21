@@ -54,7 +54,7 @@ impl Art {
     fn new(f: Family) -> Self {
         let (png, left, top, width, sticks, cap, trigger): (&[u8], _, _, _, _, _, _) = match f {
             Family::DualSense => (
-                include_bytes!("../assets/controllers/dualsense.png"),
+                include_bytes!("../../assets/controllers/dualsense.png"),
                 229.0,
                 140.0,
                 800.0,
@@ -63,7 +63,7 @@ impl Art {
                 [180.0, 80.0],
             ),
             Family::DualShock4 => (
-                include_bytes!("../assets/controllers/dualshock4.png"),
+                include_bytes!("../../assets/controllers/dualshock4.png"),
                 229.0,
                 140.0,
                 800.0,
@@ -72,7 +72,7 @@ impl Art {
                 [200.0, 42.0],
             ),
             Family::Xbox => (
-                include_bytes!("../assets/controllers/xbox.png"),
+                include_bytes!("../../assets/controllers/xbox.png"),
                 249.0,
                 125.0,
                 760.0,
@@ -81,7 +81,7 @@ impl Art {
                 [235.0, 24.0],
             ),
             Family::SwitchPro => (
-                include_bytes!("../assets/controllers/switch_pro.png"),
+                include_bytes!("../../assets/controllers/switch_pro.png"),
                 309.0,
                 135.0,
                 640.0,

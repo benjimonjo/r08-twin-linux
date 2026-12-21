@@ -29,20 +29,20 @@ const SEG: usize = 24;
 pub const PARTS: usize = 9;
 
 static MESHES: [&[u8]; PARTS] = [
-    include_bytes!("../robot_files/meshes/link0_base.ply"),
-    include_bytes!("../robot_files/meshes/link1.ply"),
-    include_bytes!("../robot_files/meshes/link2.ply"),
-    include_bytes!("../robot_files/meshes/link3.ply"),
-    include_bytes!("../robot_files/meshes/link4.ply"),
-    include_bytes!("../robot_files/meshes/link5.ply"),
-    include_bytes!("../robot_files/meshes/link6.ply"),
-    include_bytes!("../robot_files/meshes/balancer_cylinder.ply"),
-    include_bytes!("../robot_files/meshes/balancer_rod.ply"),
+    include_bytes!("../../robot_files/meshes/link0_base.ply"),
+    include_bytes!("../../robot_files/meshes/link1.ply"),
+    include_bytes!("../../robot_files/meshes/link2.ply"),
+    include_bytes!("../../robot_files/meshes/link3.ply"),
+    include_bytes!("../../robot_files/meshes/link4.ply"),
+    include_bytes!("../../robot_files/meshes/link5.ply"),
+    include_bytes!("../../robot_files/meshes/link6.ply"),
+    include_bytes!("../../robot_files/meshes/balancer_cylinder.ply"),
+    include_bytes!("../../robot_files/meshes/balancer_rod.ply"),
 ];
 
 /// Decals and covers with the number of their part, made by `assets/robot/make.py` from photos of the robot.
 static EXTRAS: [(usize, &[u8]); 2] =
-    [(2, include_bytes!("../assets/robot/link2.ply")), (3, include_bytes!("../assets/robot/link3.ply"))];
+    [(2, include_bytes!("../../assets/robot/link2.ply")), (3, include_bytes!("../../assets/robot/link3.ply"))];
 
 /// The pins that the balancing cylinder and its rod turn on: behind joint 2 in frame 1, and on the upper arm in frame 2.
 /// Both are measured from the meshes, and the parts' own origins are on them.

@@ -191,7 +191,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// DejaVu Sans, for systems that have neither it nor Liberation Sans. Its license is in `assets/fonts`.
-const BUNDLED_FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+const BUNDLED_FONT: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
 
 /// Digits drawn from whatever common sans fonts are installed. Only used until real samples are learned.
 fn render_seeds() -> Vec<Template> {

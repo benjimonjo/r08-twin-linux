@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 /// Not `r08-twin`: the Python app's installer uses that name.
 pub const APP_ID: &str = "r08-twin-rust";
-const SVG: &[u8] = include_bytes!("../assets/logo/r08-twin.svg");
-const PNG: &[u8] = include_bytes!("../assets/logo/r08-twin.png");
+const SVG: &[u8] = include_bytes!("../../assets/logo/r08-twin.svg");
+const PNG: &[u8] = include_bytes!("../../assets/logo/r08-twin.png");
 
 pub fn icon() -> std::sync::Arc<eframe::egui::IconData> {
     static ICON: std::sync::LazyLock<std::sync::Arc<eframe::egui::IconData>> = std::sync::LazyLock::new(|| {

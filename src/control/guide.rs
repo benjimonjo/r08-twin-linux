@@ -1033,9 +1033,7 @@ mod tests {
     const AT_TARGET: Pose = [62.0, 0.0, -18.0, 180.0, -3.0, 0.0];
 
     fn settings() -> Settings {
-        let mut s = Settings::default();
-        s.press_ahead = false;
-        s
+        Settings { press_ahead: false, ..Default::default() }
     }
 
     fn observe(pose: Pose, now: f64) -> Observation {

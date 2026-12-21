@@ -328,12 +328,7 @@ mod tests {
     }
 
     fn camera(fit: Option<Fit>, number: u32) -> Camera {
-        let mut cam = Camera::default();
-        cam.name = format!("Camera {number}");
-        cam.number = Some(number);
-        cam.aspect = 16.0 / 9.0;
-        cam.fit = fit;
-        cam
+        Camera { name: format!("Camera {number}"), number: Some(number), aspect: 16.0 / 9.0, fit, ..Default::default() }
     }
 
     #[test]
