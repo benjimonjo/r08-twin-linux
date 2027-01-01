@@ -520,6 +520,8 @@ pub struct App {
     pick_job: Option<Receiver<(String, Option<items::Pick>)>>,
     draft: Option<Draft>,
     map_error: String,
+    /// Recent live pictures per camera, for learning a background reference.
+    learn_frames: std::collections::HashMap<usize, Vec<crate::imgproc::Gray>>,
 
     /// How objects are mapped from camera views into 3D space.
     mapping_mode: MappingMode,
@@ -783,6 +785,7 @@ impl App {
             pick_job: None,
             draft: None,
             map_error: String::new(),
+            learn_frames: Default::default(),
             mapping_mode: MappingMode::Plane,
             map_found: Vec::new(),
             pick: Pick::Table,
@@ -3112,8 +3115,19 @@ impl App {
                 ui.colored_label(MUTED, format!("No reference for camera {number} yet. Capture the empty yard first."));
             }
 
+            // Keep recent pictures so a background can be learned from them.
+            let entry = self.learn_frames.entry(i).or_default();
+            if entry.is_empty() || (entry[0].w == gray_img.w && entry[0].h == gray_img.h) {
+                entry.push(gray_img.clone());
+                if entry.len() > 90 {
+                    entry.remove(0);
+                }
+            }
+            let enough = self.learn_frames.get(&i).is_some_and(|v| v.len() >= 5);
+
             let mut capture_ref = false;
             let mut detect_now = false;
+            let mut learn_bg = false;
             ui.horizontal(|ui| {
                 if ui.button("Capture empty yard").clicked() {
                     capture_ref = true;
@@ -3121,11 +3135,36 @@ impl App {
                 if ui.add_enabled(has_ref, primary("Detect objects")).clicked() {
                     detect_now = true;
                 }
+                if ui.add_enabled_ui(enough, |ui| ui.button("Learn background")).inner.clicked() {
+                    learn_bg = true;
+                }
             });
+            ui.colored_label(MUTED, "Learning needs no empty plate: it takes the median of the recent pictures, so anything always present becomes the background.");
 
             if capture_ref {
+                let others: Vec<&camera::Camera> =
+                    self.cfg.cameras.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, c)| c).collect();
+                let visible = match self.cfg.reference.get(number, gray_img.w, gray_img.h) {
+                    Some(reference) => {
+                        let found = crate::detect::detect(&gray_img, &reference, cam, &others, self.mapping_mode);
+                        if found.is_empty() { None } else { Some(found.len()) }
+                    }
+                    None => None,
+                };
                 self.cfg.reference.set(number, &gray_img);
-                self.map_error = format!("Reference stored for camera {number}.");
+                self.map_error = match visible {
+                    Some(n) => format!(
+                        "Reference stored for camera {number}, but {n} object(s) were visible in the view — they are now part of the reference."
+                    ),
+                    None => format!("Reference stored for camera {number}."),
+                };
+            }
+
+            if learn_bg {
+                let pics: Vec<&crate::imgproc::Gray> =
+                    self.learn_frames.get(&i).map(|v| v.iter().collect()).unwrap_or_default();
+                self.cfg.reference.learn(number, &pics);
+                self.map_error = format!("Background learned for camera {number} from {} pictures.", pics.len());
             }
 
             if detect_now {

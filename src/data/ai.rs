@@ -699,6 +699,35 @@ mod tests {
     }
 
     #[test]
+    fn items_go_to_the_model_with_the_request() {
+        use crate::items::Taught;
+        let log = Item {
+            name: "Log".into(),
+            depth: 3.0,
+            taught: Taught::Hole { ends: [[60.0, 4.0, -20.0], [64.0, 4.0, -20.0]] },
+        };
+        let scene = Scene {
+            pose: Some([60.0, 0.0, -10.0, 180.0, 0.0, 0.0]),
+            objects: vec![],
+            items: vec![log.clone()],
+            picture: None,
+            level: 2,
+            joints: None,
+        };
+        let (s, chats) = pretend(&[("text", "completion")]);
+        suggest("pick up the log", &scene, &s).unwrap();
+        let chat = chats.lock().unwrap().pop().unwrap();
+        let content: Value = serde_json::from_str(chat["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["request"], "pick up the log");
+        assert_eq!(content["items"], json!([log.describe()]));
+        assert_eq!(content["items"][0]["name"], "Log");
+        assert!(
+            chat["messages"][0]["content"].as_str().unwrap().contains("hole_ends"),
+            "the model is told what items are"
+        );
+    }
+
+    #[test]
     fn tells_the_user_to_start_ollama_when_it_is_not_running() {
         let error = check_local_ollama("http://127.0.0.1:1/api/chat", "model").unwrap_err().to_string();
         assert!(error.contains("ollama serve"), "{error}");

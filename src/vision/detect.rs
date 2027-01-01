@@ -128,6 +128,23 @@ impl Reference {
     pub fn empty(&self) -> bool {
         self.pics.is_empty()
     }
+
+    /// Build a reference from several pictures of the same scene by taking the median grey level of each pixel.
+    /// Moving things wash out; what stays in every picture becomes the background.
+    pub fn learn(&mut self, number: u32, pics: &[&Gray]) {
+        let Some(first) = pics.first() else { return };
+        let (w, h) = (first.w, first.h);
+        let mut col: Vec<u8> = Vec::with_capacity(pics.len());
+        let gray = Gray::from_fn(w, h, |x, y| {
+            col.clear();
+            for p in pics {
+                col.push(p.at(x, y));
+            }
+            col.sort_unstable();
+            col[col.len() / 2]
+        });
+        self.set(number, &gray);
+    }
 }
 
 /// Whether the stream draws an on-screen panel over this pixel (fractions across and down). The panels are part of
@@ -329,6 +346,17 @@ mod tests {
 
     fn camera(fit: Option<Fit>, number: u32) -> Camera {
         Camera { name: format!("Camera {number}"), number: Some(number), aspect: 16.0 / 9.0, fit, ..Default::default() }
+    }
+
+    #[test]
+    fn learn_takes_median() {
+        let a = Gray::from_fn(2, 1, |x, _| if x == 0 { 10 } else { 200 });
+        let b = Gray::from_fn(2, 1, |x, _| if x == 0 { 200 } else { 10 });
+        let c = Gray::from_fn(2, 1, |_, _| 100);
+        let mut r = Reference::default();
+        r.learn(1, &[&a, &b, &c]);
+        let got = r.get(1, 2, 1).unwrap();
+        assert_eq!(got.data, vec![100, 100]);
     }
 
     #[test]

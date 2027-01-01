@@ -297,7 +297,9 @@ impl Setup {
             added[1] += 1;
         }
         for mut i in other.items {
-            let known = self.items.iter().any(|x| *x == i && same_name(&x.name, &i.name));
+            // Already here, perhaps under the number it got when the same file was imported before.
+            let known =
+                self.items.iter().any(|x| x.taught == i.taught && x.depth == i.depth && same_name(&x.name, &i.name));
             if known {
                 continue;
             }
@@ -621,5 +623,20 @@ mod tests {
             assert!(base.contains(from), "{from}");
             assert!(Setup::from_json(&base.replace(from, to)).is_err(), "{from}");
         }
+    }
+
+    #[test]
+    fn an_item_that_shares_a_name_comes_in_renamed() {
+        let mut mine = Setup { items: vec![item("Bolt 1")], ..Default::default() };
+        let deeper = Item { depth: 2.0, ..item("Bolt 1") };
+        let theirs = Setup { items: vec![deeper.clone()], ..Default::default() };
+        assert_eq!(mine.merge(theirs.clone()), [0, 0, 0, 1], "their Bolt 1 is not my Bolt 1");
+        assert_eq!(mine.items[0], item("Bolt 1"), "mine is kept as it was");
+        assert_eq!(mine.items[1], Item { name: "Bolt 1 (2)".into(), ..deeper });
+        assert_eq!(mine.merge(theirs), [0, 0, 0, 0], "the same file again knows it as Bolt 1 (2)");
+        // A third Bolt 1, different again, takes the next free name.
+        let third = Item { depth: 3.0, ..item("Bolt 1") };
+        mine.merge(Setup { items: vec![third], ..Default::default() });
+        assert_eq!(mine.items[2].name, "Bolt 1 (3)");
     }
 }
