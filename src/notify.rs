@@ -22,6 +22,10 @@ pub fn alarm(summary: &str, body: &str, sound: bool) {
 }
 
 fn send_with(summary: &str, body: &str, urgent: bool, sound: bool) {
+    // The tests play a locked robot and the like: that must not reach the desktop as if it were real.
+    if cfg!(test) {
+        return;
+    }
     static LAST: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
     let now = crate::common::clock();
     {
